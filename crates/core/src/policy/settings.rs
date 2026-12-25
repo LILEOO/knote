@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
 use crate::error::{CoreError, CoreResult};
-use crate::policy::path_guard::{AccessMode, PathGuard};
+use crate::policy::path_guard::{normalize_segment_key, AccessMode, PathGuard};
 use crate::proposal::types::CallerRole;
 use crate::server::uds::CoreEvent;
 use crate::vault::service::atomic_write_bytes;
@@ -181,6 +181,19 @@ impl VaultSettingsService {
                         ));
                     }
                     let _ = self.guard.resolve_vault_path(&cleaned, AccessMode::List)?;
+                    if let Some(first_seg) = cleaned.split('/').find(|s| !s.is_empty()) {
+                        let first_key = normalize_segment_key(first_seg);
+                        if first_key == ".agent-kb" {
+                            return Err(CoreError::AccessDenied(
+                                "inbox_dir cannot point to '.agent-kb'".into(),
+                            ));
+                        }
+                        if first_key == "wiki" {
+                            return Err(CoreError::InvalidInput(
+                                "inbox_dir cannot point to 'wiki/'".into(),
+                            ));
+                        }
+                    }
                     Some(cleaned)
                 }
             }

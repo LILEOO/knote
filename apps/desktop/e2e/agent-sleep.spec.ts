@@ -691,6 +691,20 @@ test.describe('Task 7: MCP/Agent Panel, SettingsModal, Sleep Consolidation, /int
     );
     expect(narrowOverflow).toBe(true);
 
+    const populatedBrokenImages = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('img'))
+        .filter((img) => {
+          if (img.classList.contains('cm-widgetBuffer') && img.getAttribute('aria-hidden') === 'true') {
+            return false;
+          }
+          const style = window.getComputedStyle(img);
+          const visible = style.display !== 'none' && style.visibility !== 'hidden';
+          return visible && (!img.complete || img.naturalWidth === 0);
+        })
+        .map((img) => img.src),
+    );
+    expect(populatedBrokenImages).toEqual([]);
+
     // Empty vault smoke check
     const emptyBase = `http://127.0.0.1:${emptyCoreReady.http_port}`;
     const emptyToken = readHumanToken(emptyRuntimeDir);
@@ -699,6 +713,19 @@ test.describe('Task 7: MCP/Agent Panel, SettingsModal, Sleep Consolidation, /int
       { waitUntil: 'networkidle' },
     );
     await expect(page.locator('.knote-shell')).toBeVisible();
+    const brokenImages = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('img'))
+        .filter((img) => {
+          if (img.classList.contains('cm-widgetBuffer') && img.getAttribute('aria-hidden') === 'true') {
+            return false;
+          }
+          const style = window.getComputedStyle(img);
+          const visible = style.display !== 'none' && style.visibility !== 'hidden';
+          return visible && (!img.complete || img.naturalWidth === 0);
+        })
+        .map((img) => img.src),
+    );
+    expect(brokenImages).toEqual([]);
     expect(pageErrors, `page errors: ${pageErrors.join('\n')}`).toEqual([]);
     expect(consoleErrors, `console errors: ${consoleErrors.join('\n')}`).toEqual([]);
     expect(httpErrors, `HTTP >= 400: ${httpErrors.join('\n')}`).toEqual([]);

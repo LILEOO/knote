@@ -909,3 +909,342 @@ fn inbox_dir_triage_allows_move_and_relink_into_registered_space_only() {
         panic!("expected MoveAndRelink");
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sleep_skips_intra_vault_file_symlinks_to_ordinary_or_disabled_spaces() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (app, vault, _rt) = setup_app(&temp);
+
+    fs::create_dir_all(vault.join("space-on")).unwrap();
+    fs::create_dir_all(vault.join("space-off")).unwrap();
+    fs::create_dir_all(vault.join("ordinary")).unwrap();
+
+    fs::write(vault.join("space-on/real.md"), "# Real\nREAL_OK_CANARY\n").unwrap();
+    fs::write(vault.join("ordinary/secret.md"), "# Ordinary\nSYMLINK_ORD_CANARY\n").unwrap();
+    fs::write(vault.join("space-off/secret.md"), "# Off\nSYMLINK_OFF_CANARY\n").unwrap();
+    symlink("../ordinary/secret.md", vault.join("space-on/link-ord.md")).unwrap();
+    symlink("../space-off/secret.md", vault.join("space-on/link-off.md")).unwrap();
+
+    register_space(&app, "space-on", "space-on", true);
+    register_space(&app, "space-off", "space-off", false);
+    app.sleep()
+        .set_cursor_for_test(now_ms().saturating_sub(60_000), None)
+        .unwrap();
+
+    let state = MockLlmState::default();
+    let (base_url, handle) = start_mock_openai_server(state.clone()).await;
+    configure_mock_llm(&app, base_url);
+
+    let dry = app
+        .sleep()
+        .run_once(None, true, SleepTrigger::Manual)
+        .await
+        .unwrap();
+    assert_eq!(dry.scanned_files, vec!["space-on/real.md".to_string()]);
+
+    let run = app
+        .sleep()
+        .run_once(None, false, SleepTrigger::Manual)
+        .await
+        .unwrap();
+    assert_eq!(run.scanned_files, vec!["space-on/real.md".to_string()]);
+
+    let traffic = serde_json::to_string(&*state.captured_bodies.lock().unwrap()).unwrap();
+    assert!(traffic.contains("REAL_OK_CANARY"));
+    assert!(!traffic.contains("SYMLINK_ORD_CANARY"));
+    assert!(!traffic.contains("SYMLINK_OFF_CANARY"));
+
+    handle.abort();
+}
+
+#[test]
+fn sleep_agent_move_and_relink_blocks_glossary_yaml_relink_edit() {
+    use knote_core::proposal::types::EditFileOp;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (app, vault, _rt) = setup_app(&temp);
+
+    fs::create_dir_all(vault.join("inbox")).unwrap();
+    fs::create_dir_all(vault.join("target")).unwrap();
+    fs::create_dir_all(vault.join(".agent-kb")).unwrap();
+    fs::write(vault.join("inbox/draft.md"), "# Draft\n").unwrap();
+    let orig_glossary = "entries:\n  - canonical: 原词\n    aliases: [旧别名]\n";
+    fs::write(vault.join(".agent-kb/glossary.yaml"), orig_glossary).unwrap();
+
+    register_space(&app, "target", "target", true);
+    app.settings()
+        .update(
+            CallerRole::HumanUI,
+            VaultSettings {
+                inbox_dir: Some("inbox".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    for bad_path in [".agent-kb/glossary.yaml", "wiki/../.agent-kb/glossary.yaml"] {
+        let res = app.proposals().create(
+            CallerRole::SleepAgent,
+            CreateProposalReq {
+                title: "Overwrite glossary via relink_edits".into(),
+                rationale: "must be denied".into(),
+                ops: vec![ProposalOp::MoveAndRelink {
+                    from: "inbox/draft.md".into(),
+                    to: "target/draft.md".into(),
+                    companion_audio_moves: vec![],
+                    relink_edits: vec![EditFileOp {
+                        path: bad_path.into(),
+                        base_sha256: String::new(),
+                        new_content: "entries: []\n".into(),
+                        unified_diff: String::new(),
+                    }],
+                }],
+                source_refs: vec![],
+            },
+        );
+        assert!(
+            matches!(res, Err(CoreError::AccessDenied(_))),
+            "expected AccessDenied for relink_edits targeting '{bad_path}', got {res:?}"
+        );
+    }
+
+    assert_eq!(
+        fs::read_to_string(vault.join(".agent-kb/glossary.yaml")).unwrap(),
+        orig_glossary
+    );
+}
+
+#[tokio::test]
+async fn inbox_dir_cannot_override_nested_disabled_space_or_target_wiki_or_agent_kb() {
+    let temp = tempfile::tempdir().unwrap();
+    let (app, vault, _rt) = setup_app(&temp);
+
+    fs::create_dir_all(vault.join("wiki")).unwrap();
+    fs::create_dir_all(vault.join(".agent-kb")).unwrap();
+    fs::create_dir_all(vault.join("intake/sub-off")).unwrap();
+    fs::create_dir_all(vault.join("target")).unwrap();
+
+    fs::write(vault.join("wiki/index.md"), "# Wiki\n").unwrap();
+    fs::write(vault.join("intake/draft.md"), "# Draft\nINTAKE_OK_CANARY\n").unwrap();
+    fs::write(vault.join("intake/sub-off/secret.md"), "# SubOff\nNESTED_OFF_CANARY\n").unwrap();
+
+    // 1. VaultSettingsService rejects wiki/ and .agent-kb/ as inbox_dir.
+    for bad_inbox in ["wiki", "wiki/sub", ".agent-kb", ".agent-kb/sub"] {
+        let err = app.settings().update(
+            CallerRole::HumanUI,
+            VaultSettings {
+                inbox_dir: Some(bad_inbox.into()),
+                ..Default::default()
+            },
+        );
+        assert!(
+            err.is_err(),
+            "expected settings.update to reject inbox_dir='{bad_inbox}', got {err:?}"
+        );
+    }
+
+    register_space(&app, "target", "target", true);
+    register_space(&app, "sub-off", "intake/sub-off", false);
+
+    // 2. Hand-edited settings.yaml with inbox_dir: wiki must still fail closed in SleepAcl & SleepScheduler.
+    fs::write(vault.join(".agent-kb/settings.yaml"), "inbox_dir: wiki\n").unwrap();
+    let wiki_move = app.proposals().create(
+        CallerRole::SleepAgent,
+        CreateProposalReq {
+            title: "Move wiki index".into(),
+            rationale: "must fail".into(),
+            ops: vec![ProposalOp::MoveAndRelink {
+                from: "wiki/index.md".into(),
+                to: "target/index.md".into(),
+                companion_audio_moves: vec![],
+                relink_edits: vec![],
+            }],
+            source_refs: vec![],
+        },
+    );
+    assert!(matches!(wiki_move, Err(CoreError::AccessDenied(_))));
+    let dry_wiki_inbox = app
+        .sleep()
+        .run_once(None, true, SleepTrigger::Manual)
+        .await
+        .unwrap();
+    assert!(!dry_wiki_inbox.scanned_inbox_files.iter().any(|p| p.starts_with("wiki/")));
+
+    // 3. inbox_dir as ancestor of disabled space must NOT override disabled space ACL.
+    app.settings()
+        .update(
+            CallerRole::HumanUI,
+            VaultSettings {
+                inbox_dir: Some("intake".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    app.graph().full_reindex().unwrap();
+
+    let move_nested_off = app.proposals().create(
+        CallerRole::SleepAgent,
+        CreateProposalReq {
+            title: "Steal from disabled space inside inbox".into(),
+            rationale: "must fail".into(),
+            ops: vec![ProposalOp::MoveAndRelink {
+                from: "intake/sub-off/secret.md".into(),
+                to: "target/secret.md".into(),
+                companion_audio_moves: vec![],
+                relink_edits: vec![],
+            }],
+            source_refs: vec![],
+        },
+    );
+    assert!(matches!(move_nested_off, Err(CoreError::AccessDenied(_))));
+
+    let state = MockLlmState::default();
+    *state.responses.lock().unwrap() = vec![
+        (
+            StatusCode::OK,
+            json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [
+                            { "id": "read_suboff", "type": "function", "function": { "name": "vault__read_note", "arguments": "{\"path\":\"intake/sub-off/secret.md\"}" } },
+                            { "id": "read_intake", "type": "function", "function": { "name": "vault__read_note", "arguments": "{\"path\":\"intake/draft.md\"}" } }
+                        ]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            }),
+        ),
+        (
+            StatusCode::OK,
+            json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": "done" },
+                    "finish_reason": "stop"
+                }]
+            }),
+        ),
+    ];
+    let (base_url, handle) = start_mock_openai_server(state.clone()).await;
+    configure_mock_llm(&app, base_url);
+
+    app.agent()
+        .run_turn("s-inbox-nest", "probe", &[], CallerRole::SleepAgent)
+        .await
+        .unwrap();
+
+    let traffic = serde_json::to_string(&*state.captured_bodies.lock().unwrap()).unwrap();
+    assert!(traffic.contains("INTAKE_OK_CANARY"));
+    assert!(!traffic.contains("NESTED_OFF_CANARY"));
+    handle.abort();
+}
+
+#[tokio::test]
+async fn backfill_space_preserves_prior_cursor_on_llm_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let (app, vault, _rt) = setup_app(&temp);
+
+    fs::create_dir_all(vault.join("space-a")).unwrap();
+    fs::write(vault.join("space-a/old.md"), "# Old\nOLD_CONTENT\n").unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    register_space(&app, "space-a", "space-a", true);
+
+    let initial_cursor = app.sleep().get_state().space_cursors["space-a"].last_consolidated_at_ms;
+    assert!(initial_cursor > 0);
+
+    // Dry-run backfill previews old.md without mutating the saved cursor.
+    let dry = app.sleep().backfill_space("space-a", true).await.unwrap();
+    assert_eq!(dry.scanned_files, vec!["space-a/old.md".to_string()]);
+    assert_eq!(
+        app.sleep().get_state().space_cursors["space-a"].last_consolidated_at_ms,
+        initial_cursor
+    );
+
+    // Failed LLM call during backfill MUST preserve initial_cursor (not leave it stuck at 0).
+    let state = MockLlmState::default();
+    *state.responses.lock().unwrap() = vec![(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!({ "error": { "message": "upstream failure" } }),
+    )];
+    let (base_url, handle) = start_mock_openai_server(state).await;
+    configure_mock_llm(&app, base_url);
+
+    let err = app.sleep().backfill_space("space-a", false).await;
+    assert!(err.is_err(), "expected backfill_space to propagate LLM failure");
+    assert_eq!(
+        app.sleep().get_state().space_cursors["space-a"].last_consolidated_at_ms,
+        initial_cursor,
+        "backfill_space failure must NOT leave cursor stuck at 0"
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn subdirectory_scope_does_not_advance_parent_space_cursor_or_fetch_repo_summaries() {
+    let temp = tempfile::tempdir().unwrap();
+    let (app, vault, _rt) = setup_app(&temp);
+
+    let ext_repo = temp.path().join("ext-work");
+    init_git_repo(&ext_repo, "feat: work commit", "REPO_BODY\n");
+
+    fs::create_dir_all(vault.join("work/sub")).unwrap();
+    fs::write(vault.join("work/sub/a.md"), "# Sub A\nSUB_A_CANARY\n").unwrap();
+    fs::write(vault.join("work/other.md"), "# Other\nOTHER_CANARY\n").unwrap();
+
+    register_space(&app, "work", "work", true);
+    app.projects()
+        .bind_repo(
+            CallerRole::HumanUI,
+            BindRepoReq {
+                space_id: "work".into(),
+                repo_id: Some("ext".into()),
+                kind: Some(RepoKind::External),
+                path: ext_repo,
+                label: None,
+                allow_source_egress: false,
+                focus_paths: None,
+            },
+        )
+        .unwrap();
+
+    let earlier = now_ms().saturating_sub(3600 * 1000);
+    app.sleep()
+        .set_space_cursor_for_test("work", earlier, None)
+        .unwrap();
+
+    let state = MockLlmState::default();
+    let (base_url, handle) = start_mock_openai_server(state).await;
+    configure_mock_llm(&app, base_url);
+
+    let sub_run = app
+        .sleep()
+        .run_once(Some("work/sub"), false, SleepTrigger::Manual)
+        .await
+        .unwrap();
+    assert_eq!(sub_run.scanned_files, vec!["work/sub/a.md".to_string()]);
+    assert_eq!(
+        sub_run.repo_summaries_count, 0,
+        "subdirectory scope must not fetch parent space repo summaries"
+    );
+    assert_eq!(
+        app.sleep().get_state().space_cursors["work"].last_consolidated_at_ms,
+        earlier,
+        "subdirectory scope must not advance parent space cursor"
+    );
+
+    // Subsequent unscoped dry-run still sees work/other.md (and work/sub/a.md).
+    let full_dry = app
+        .sleep()
+        .run_once(None, true, SleepTrigger::Manual)
+        .await
+        .unwrap();
+    assert!(full_dry.scanned_files.contains(&"work/other.md".to_string()));
+    assert!(full_dry.scanned_files.contains(&"work/sub/a.md".to_string()));
+
+    handle.abort();
+}

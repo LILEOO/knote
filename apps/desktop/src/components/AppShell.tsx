@@ -2167,7 +2167,11 @@ export function AppShell() {
         open={captureOpen}
         initialTab={captureInitialTab}
         projects={projects}
-        defaultProjectId={activeProject?.vault_dir ?? null}
+        defaultProjectId={
+          activeProject && activeProject.dir_status !== 'missing'
+            ? activeProject.vault_dir
+            : null
+        }
         currentDir={activeDoc ? parentDirOf(activeDoc.path) : null}
         vaultDirs={vaultDirOptions}
         recordingState={recordingState}

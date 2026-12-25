@@ -571,6 +571,11 @@ impl ProposalService {
                 .guard
                 .resolve_vault_path(&edit.path, AccessMode::WriteAgent)?;
             let e_rel = self.guard.relative_path(&e_abs)?;
+            if is_agent_kb_rel_path(&e_rel) {
+                return Err(CoreError::AccessDenied(format!(
+                    "relink_edits may not modify '.agent-kb/' (denied '{e_rel}')"
+                )));
+            }
             self.reject_if_embedded(&e_rel)?;
             let old_content = fs::read_to_string(&e_abs).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
@@ -1330,7 +1335,11 @@ fn validate_sleep_agent_op(
                 }
             }
             for edit in relink_edits {
-                if !sleep_acl.can_read_vault_path(guard, egress, &edit.path) {
+                let e_abs = guard.resolve_vault_path(&edit.path, AccessMode::WriteAgent)?;
+                let e_rel = guard.relative_path(&e_abs)?;
+                if is_agent_kb_rel_path(&e_rel)
+                    || !sleep_acl.can_read_vault_path(guard, egress, &e_rel)
+                {
                     return Err(CoreError::AccessDenied(format!(
                         "SleepAgent relink_edit '{}' denied by sleep whitelist/egress ACL",
                         edit.path

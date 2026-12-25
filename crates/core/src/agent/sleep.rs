@@ -194,7 +194,7 @@ impl SleepAcl {
         let inbox_key = read_settings_from_disk(guard).ok().and_then(|s| {
             let raw = s.inbox_dir?;
             let key = norm_rel_dir_key(&raw);
-            if key.is_empty() {
+            if key.is_empty() || Self::is_wiki_path(&key) || Self::is_agent_kb_path(&key) {
                 return None;
             }
             match guard.resolve_vault_path(&raw, AccessMode::List) {
@@ -258,6 +258,9 @@ impl SleepAcl {
         let Some(ref inbox_key) = self.inbox_key else {
             return false;
         };
+        if Self::is_wiki_path(canonical_rel) || self.owning_space(canonical_rel).is_some() {
+            return false;
+        }
         let target_key = norm_rel_dir_key(canonical_rel);
         target_key
             .strip_prefix(inbox_key.as_str())
@@ -322,7 +325,10 @@ impl SleepAcl {
         if Self::is_wiki_path(&canonical_rel) {
             return true;
         }
-        if self.is_in_inbox(&canonical_rel) {
+        if self.is_in_inbox(&canonical_rel)
+            && !Self::is_wiki_path(&canonical_rel)
+            && self.owning_space(&canonical_rel).is_none()
+        {
             return true;
         }
         self.is_in_enabled_space(&canonical_rel)
@@ -615,7 +621,8 @@ impl SleepScheduler {
     }
 
     /// Backfills a single Special Folder's historical notes.
-    /// In `dry_run` mode, previews from cursor `0` without mutating the persisted cursor.
+    /// Passes `force_zero_cursor: true` under `run_lock` without pre-mutating disk state, so
+    /// `dry_run` and LLM failures preserve the space's prior cursor cleanly.
     pub async fn backfill_space(
         &self,
         space_id: &str,
@@ -634,10 +641,7 @@ impl SleepScheduler {
                 space.display_name
             )));
         }
-        if !dry_run {
-            self.reset_space_cursor_for_backfill(&space.id)?;
-        }
-        self.run_once_internal(Some(&space.id), dry_run, SleepTrigger::Manual, dry_run)
+        self.run_once_internal(Some(&space.id), dry_run, SleepTrigger::Manual, true)
             .await
     }
 
@@ -1040,7 +1044,10 @@ impl SleepScheduler {
         } else {
             settings.inbox_dir.as_deref().and_then(|raw| {
                 let clean = raw.trim().replace('\\', "/").trim_matches('/').to_string();
-                if clean.is_empty() {
+                if clean.is_empty()
+                    || SleepAcl::is_wiki_path(&clean)
+                    || SleepAcl::is_agent_kb_path(&clean)
+                {
                     return None;
                 }
                 let abs = self.guard.resolve_vault_path(&clean, AccessMode::List).ok()?;
@@ -1134,16 +1141,24 @@ impl SleepScheduler {
             else {
                 continue;
             };
-            // Prune every descendant special folder (whether enabled or disabled).
+            // Prune every descendant special folder (whether enabled or disabled),
+            // never strict ancestors of the target itself (so nested child spaces stay scannable).
             let prune_dir_keys: BTreeSet<String> = all_space_keys
                 .iter()
-                .filter(|k| **k != target.dir_key)
+                .filter(|k| {
+                    **k != target.dir_key
+                        && !target
+                            .dir_key
+                            .strip_prefix(k.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
                 .cloned()
                 .collect();
             let mut visited_dirs = HashSet::new();
             self.walk_incremental(
                 &abs_root,
                 &ScanOrigin::Space(target.manifest.id.clone()),
+                &target.dir_key,
                 &target.cursor,
                 sub_prefix.as_deref(),
                 &prune_dir_keys,
@@ -1156,11 +1171,13 @@ impl SleepScheduler {
 
         if let (Some(ref inbox_dir), Some(ref cur)) = (&active_inbox_dir, &inbox_cursor) {
             if let Ok(abs_inbox) = self.guard.resolve_vault_path(inbox_dir, AccessMode::List) {
+                let inbox_key = norm_rel_dir_key(inbox_dir);
                 let mut visited_dirs = HashSet::new();
                 let empty_embedded = BTreeSet::new();
                 self.walk_incremental(
                     &abs_inbox,
                     &ScanOrigin::Inbox,
+                    &inbox_key,
                     cur,
                     None,
                     &all_space_keys,
@@ -1212,21 +1229,23 @@ impl SleepScheduler {
         }
 
         let mut next_space_cursors = BTreeMap::new();
-        for target in &space_targets {
-            let origin = ScanOrigin::Space(target.manifest.id.clone());
-            if remaining_origins.contains(&origin) {
-                if let Some(partial) = last_processed_by_origin.get(&origin) {
-                    next_space_cursors.insert(target.manifest.id.clone(), partial.clone());
+        if sub_prefix.is_none() {
+            for target in &space_targets {
+                let origin = ScanOrigin::Space(target.manifest.id.clone());
+                if remaining_origins.contains(&origin) {
+                    if let Some(partial) = last_processed_by_origin.get(&origin) {
+                        next_space_cursors.insert(target.manifest.id.clone(), partial.clone());
+                    }
+                    // Otherwise zero files of this space entered the batch: keep cursor unchanged.
+                } else {
+                    next_space_cursors.insert(
+                        target.manifest.id.clone(),
+                        SleepCursor {
+                            last_consolidated_at_ms: now,
+                            last_consolidated_path: None,
+                        },
+                    );
                 }
-                // Otherwise zero files of this space entered the batch: keep cursor unchanged.
-            } else {
-                next_space_cursors.insert(
-                    target.manifest.id.clone(),
-                    SleepCursor {
-                        last_consolidated_at_ms: now,
-                        last_consolidated_path: None,
-                    },
-                );
             }
         }
 
@@ -1244,37 +1263,40 @@ impl SleepScheduler {
         };
 
         // Pull metadata-only git summaries for ALL connected external & embedded repos of enabled spaces.
+        // Skip repo summaries on partial subdirectory scopes so callers don't over-fetch or imply full-space progress.
         let mut repo_summaries = Vec::new();
-        for target in &space_targets {
-            let since_iso = ms_to_git_since(target.cursor.last_consolidated_at_ms);
-            for repo in &target.manifest.repos {
-                if repo.repo_status != RepoStatus::Connected {
-                    continue;
-                }
-                if let Ok(summary) = self.projects.git_summary(
-                    &target.manifest.id,
-                    Some(&repo.id),
-                    Some(&since_iso),
-                ) {
-                    if !summary.commits.is_empty() {
-                        let kind_label = match repo.kind {
-                            RepoKind::External => "外部代码仓",
-                            RepoKind::Embedded => "内置代码仓",
-                        };
-                        let repo_label = repo.label.as_deref().unwrap_or(&repo.id);
-                        let lines: Vec<String> = summary
-                            .commits
-                            .iter()
-                            .take(10)
-                            .map(|c| format!("- `{}` ({}) {}", c.short_hash, c.date, c.subject))
-                            .collect();
-                        repo_summaries.push(format!(
-                            "### {kind_label}元数据（只读，metadata_only）: {} / {} (分支: {})\n{}",
-                            target.manifest.display_name,
-                            repo_label,
-                            summary.branch.as_deref().unwrap_or("HEAD"),
-                            lines.join("\n")
-                        ));
+        if sub_prefix.is_none() {
+            for target in &space_targets {
+                let since_iso = ms_to_git_since(target.cursor.last_consolidated_at_ms);
+                for repo in &target.manifest.repos {
+                    if repo.repo_status != RepoStatus::Connected {
+                        continue;
+                    }
+                    if let Ok(summary) = self.projects.git_summary(
+                        &target.manifest.id,
+                        Some(&repo.id),
+                        Some(&since_iso),
+                    ) {
+                        if !summary.commits.is_empty() {
+                            let kind_label = match repo.kind {
+                                RepoKind::External => "外部代码仓",
+                                RepoKind::Embedded => "内置代码仓",
+                            };
+                            let repo_label = repo.label.as_deref().unwrap_or(&repo.id);
+                            let lines: Vec<String> = summary
+                                .commits
+                                .iter()
+                                .take(10)
+                                .map(|c| format!("- `{}` ({}) {}", c.short_hash, c.date, c.subject))
+                                .collect();
+                            repo_summaries.push(format!(
+                                "### {kind_label}元数据（只读，metadata_only）: {} / {} (分支: {})\n{}",
+                                target.manifest.display_name,
+                                repo_label,
+                                summary.branch.as_deref().unwrap_or("HEAD"),
+                                lines.join("\n")
+                            ));
+                        }
                     }
                 }
             }
@@ -1302,6 +1324,7 @@ impl SleepScheduler {
         &self,
         dir: &Path,
         origin: &ScanOrigin,
+        origin_root_key: &str,
         cursor: &SleepCursor,
         sub_prefix: Option<&str>,
         prune_dir_keys: &BTreeSet<String>,
@@ -1328,6 +1351,11 @@ impl SleepScheduler {
             let Ok(sym_meta) = fs::symlink_metadata(&raw_path) else {
                 continue;
             };
+            // Never traverse directory OR file symlinks during sleep scans to prevent
+            // intra-vault symlink escapes into unmarked dirs or disabled spaces.
+            if sym_meta.file_type().is_symlink() {
+                continue;
+            }
             let is_dir = sym_meta.file_type().is_dir();
             if VaultWalkFilter::should_skip_entry(&name, is_dir, WalkPurpose::IndexAndSleep, false) {
                 continue;
@@ -1341,13 +1369,21 @@ impl SleepScheduler {
             };
             let rel_key = norm_rel_dir_key(&rel);
 
+            let within_origin = rel_key == origin_root_key
+                || rel_key
+                    .strip_prefix(origin_root_key)
+                    .is_some_and(|rest| rest.starts_with('/'));
+            let in_pruned = prune_dir_keys.iter().any(|pk| {
+                rel_key == *pk
+                    || rel_key
+                        .strip_prefix(pk.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            });
+            if !within_origin || in_pruned {
+                continue;
+            }
+
             if safe_path.is_dir() {
-                if sym_meta.file_type().is_symlink() {
-                    continue;
-                }
-                if prune_dir_keys.contains(&rel_key) {
-                    continue;
-                }
                 if embedded_keys.contains(&rel_key)
                     || self.embedded_index.is_embedded_repo_path(&rel)
                 {
@@ -1364,6 +1400,7 @@ impl SleepScheduler {
                 self.walk_incremental(
                     &safe_path,
                     origin,
+                    origin_root_key,
                     cursor,
                     sub_prefix,
                     prune_dir_keys,

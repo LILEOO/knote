@@ -164,7 +164,17 @@ export function CaptureModal({
   useEffect(() => {
     if (!open) return;
     setTab(initialTab);
-    const fallback = defaultProjectId?.trim().replace(/^\/+|\/+$/g, '') || effectiveInboxDir;
+    const allOptions = [
+      ...spaceOptions,
+      ...(inboxOption ? [inboxOption] : []),
+      ...folderOptions,
+    ];
+    const candidate = defaultProjectId?.trim().replace(/^\/+|\/+$/g, '') ?? '';
+    const candidateKey = candidate ? normDirKey(candidate) : '';
+    const matched = candidateKey
+      ? allOptions.find((opt) => normDirKey(opt.id) === candidateKey)
+      : undefined;
+    const fallback = matched?.id ?? inboxOption?.id ?? allOptions[0]?.id ?? effectiveInboxDir;
     setUseCustomDir(false);
     setCustomDir('');
     setProjectId(fallback);

@@ -271,6 +271,35 @@ test('shouldAutoAttachAgentContext suppresses protected notes and non-egress emb
 
   // Case-insensitive NFC lookup matches embedded repo reliably
   assert.equal(findEmbeddedRepoForPath('星辰平台/MINI-APP/src/a.ts', projects)?.id, 'mini-app');
+
+  // PDFs MUST NEVER auto-attach (protected, embedded, or regular binary PDF)
+  assert.deepEqual(
+    shouldAutoAttachAgentContext({
+      activeNotePath: 'notes/secret.pdf',
+      activeNoteProtected: true,
+      activeNoteInEmbeddedRepo: false,
+      projects,
+    }),
+    { attach: false, reason: 'protected' },
+  );
+  assert.deepEqual(
+    shouldAutoAttachAgentContext({
+      activeNotePath: '星辰平台/mini-app/spec.pdf',
+      activeNoteProtected: false,
+      activeNoteInEmbeddedRepo: true,
+      projects,
+    }),
+    { attach: false, reason: 'embedded_no_egress', repoLabel: '小程序源码' },
+  );
+  assert.deepEqual(
+    shouldAutoAttachAgentContext({
+      activeNotePath: 'docs/guide.pdf',
+      activeNoteProtected: false,
+      activeNoteInEmbeddedRepo: false,
+      projects,
+    }),
+    { attach: false, reason: 'none' },
+  );
 });
 
 test('parseMarkdownHeadings extracts H1-H6 lines while skipping frontmatter and fenced code', () => {

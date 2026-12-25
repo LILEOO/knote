@@ -59,6 +59,7 @@ import { SettingsModal } from './SettingsModal';
 import {
   applyPreferencesToDom,
   collapseBreadcrumbSegments,
+  findEmbeddedRepoForPath,
   loadPreferences,
   resolveEffectiveTheme,
   savePreferences,
@@ -348,6 +349,18 @@ export function AppShell() {
     () => (activeBinaryPath ? findTreeEntry(entries, activeBinaryPath) : null),
     [entries, activeBinaryPath],
   );
+  const activeContextEntry = useMemo(
+    () => (!glossaryViewOpen && activePdfPath ? findTreeEntry(entries, activePdfPath) : null),
+    [entries, glossaryViewOpen, activePdfPath],
+  );
+  const activeContextProtected = activeDoc
+    ? Boolean(activeDoc.readonly_protected)
+    : Boolean(activeContextEntry?.readonly_protected);
+  const activeContextInEmbeddedRepo = activeDoc
+    ? Boolean(activeDoc.in_embedded_repo)
+    : activePdfPath
+      ? Boolean(findEmbeddedRepoForPath(activePdfPath, projects))
+      : false;
 
   const activeProject = useMemo(() => {
     if (projects.length === 0 || glossaryViewOpen) return null;
@@ -1197,6 +1210,11 @@ export function AppShell() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing) return;
+      if (e.key === 'Escape' && pendingSwitch) {
+        e.preventDefault();
+        if (!pendingSwitchBusy) setPendingSwitch(null);
+        return;
+      }
       if (e.key === 'Escape' && proposalsOpen && !paletteOpen) {
         e.preventDefault();
         setProposalsOpen(false);
@@ -1218,6 +1236,8 @@ export function AppShell() {
       if (e.defaultPrevented) return;
       if (
         (e.metaKey || e.ctrlKey) &&
+        !(e.metaKey && e.ctrlKey) &&
+        !e.shiftKey &&
         (e.key.toLowerCase() === 'f' || e.code === 'KeyF') &&
         activeDocRef.current &&
         !glossaryViewOpen &&
@@ -1226,7 +1246,8 @@ export function AppShell() {
         !proposalsOpen &&
         !captureOpen &&
         !spaceSheetOpen &&
-        !fileDialog
+        !fileDialog &&
+        !pendingSwitch
       ) {
         e.preventDefault();
         editorRef.current?.openSearch(e.altKey);
@@ -1263,6 +1284,8 @@ export function AppShell() {
     captureOpen,
     spaceSheetOpen,
     fileDialog,
+    pendingSwitch,
+    pendingSwitchBusy,
     glossaryViewOpen,
     toggleLeftSidebar,
     toggleRightRail,
@@ -2415,8 +2438,8 @@ export function AppShell() {
           activePath={glossaryViewOpen ? null : activeDoc?.path ?? activePdfPath}
           activeSha256={activeDoc?.sha256 ?? null}
           activeContent={activeDoc ? draft : ''}
-          activeNoteProtected={Boolean(activeDoc?.readonly_protected)}
-          activeNoteInEmbeddedRepo={Boolean(activeDoc?.in_embedded_repo)}
+          activeNoteProtected={activeContextProtected}
+          activeNoteInEmbeddedRepo={activeContextInEmbeddedRepo}
           refreshLinksTick={refreshLinksTick}
           project={activeProject}
           gitSummaries={gitSummaries}

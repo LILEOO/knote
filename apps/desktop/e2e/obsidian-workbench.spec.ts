@@ -553,9 +553,34 @@ test.describe('V0.2 Obsidian Workbench Tracer Bullet', () => {
       }
     });
 
-    // Seed fixtures: protected note, embedded .git repo with .ts & README.md, deep nested note
+    // Seed fixtures: protected note + protected PDF, embedded .git repo with .ts & README.md, deep nested note
     fs.mkdirSync(path.join(vaultDir, 'notes'), { recursive: true });
     fs.writeFileSync(path.join(vaultDir, 'notes/private.md'), '# 私有笔记\n\nPRIVATE_CANARY\n');
+    fs.writeFileSync(
+      path.join(vaultDir, 'notes/secret.pdf'),
+      (() => {
+        const objects = [
+          '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+          '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+          '3 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /MediaBox [0 0 420 260] /Contents 5 0 R >>\nendobj\n',
+          '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
+          '5 0 obj\n<< /Length 58 >>\nstream\nBT\n/F1 16 Tf\n40 160 Td\n(Protected Secret PDF) Tj\nET\nendstream\nendobj\n',
+        ];
+        let out = '%PDF-1.4\n';
+        const offsets = [0];
+        for (const obj of objects) {
+          offsets.push(Buffer.byteLength(out, 'utf8'));
+          out += obj;
+        }
+        const xrefStart = Buffer.byteLength(out, 'utf8');
+        out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+        for (let i = 1; i < offsets.length; i += 1) {
+          out += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+        }
+        out += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`;
+        return Buffer.from(out, 'utf8');
+      })(),
+    );
 
     const spaceRoot = path.join(vaultDir, '代码实验空间');
     const embeddedDir = path.join(spaceRoot, 'mini-app');
@@ -739,8 +764,19 @@ test.describe('V0.2 Obsidian Workbench Tracer Bullet', () => {
       await page.getByTestId('tree-item-代码实验空间/主说明.md').click();
       await expect(page.getByTestId('unsaved-switch-dialog')).toBeVisible();
       await expect(page.getByTestId('unsaved-save-switch-btn')).toBeVisible();
-      await page.getByTestId('unsaved-cancel-switch-btn').click();
+      // Cmd+F MUST NOT open search panel while unsaved-switch-dialog is open
+      await page.keyboard.press('Meta+f');
+      await expect(page.locator('.cm-search input[name="search"]')).toHaveCount(0);
+      // Escape cancels unsaved-switch-dialog cleanly
+      await page.keyboard.press('Escape');
+      await expect(page.getByTestId('unsaved-switch-dialog')).toBeHidden();
       expect(fs.readFileSync(embeddedTsDisk, 'utf8')).toBe(originalTs);
+
+      // Ctrl+Cmd+F (macOS fullscreen) and Cmd+Shift+F MUST NOT be intercepted by in-page search
+      await page.keyboard.press('Control+Meta+f');
+      await expect(page.locator('.cm-search input[name="search"]')).toHaveCount(0);
+      await page.keyboard.press('Meta+Shift+f');
+      await expect(page.locator('.cm-search input[name="search"]')).toHaveCount(0);
 
       // Manual Cmd+S saves to disk
       await page.keyboard.press('Meta+s');
@@ -801,8 +837,13 @@ test.describe('V0.2 Obsidian Workbench Tracer Bullet', () => {
       await page.getByTestId('agent-sessions-menu').getByText('记录会话甲').click();
       await expect(page.getByTestId('agent-messages')).toContainText('会话甲');
 
-      // Protected note MUST suppress auto-context capsule
+      // Protected note & protected PDF MUST suppress auto-context capsule
       await page.getByTestId('tree-item-notes/private.md').click();
+      await expect(page.getByTestId('agent-auto-context-pill')).toHaveCount(0);
+      await expect(page.getByTestId('agent-context-suppressed')).toContainText('保护区');
+
+      await page.getByTestId('tree-item-notes/secret.pdf').click();
+      await expect(page.getByTestId('pdf-viewer')).toBeVisible();
       await expect(page.getByTestId('agent-auto-context-pill')).toHaveCount(0);
       await expect(page.getByTestId('agent-context-suppressed')).toContainText('保护区');
 

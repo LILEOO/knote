@@ -264,6 +264,10 @@ export function shouldAutoAttachAgentContext(opts: {
     // Fail-closed when the note says it is in an embedded repo but manifest lookup missed it.
     return { attach: false, reason: 'embedded_no_egress' };
   }
+  // Binary PDFs cannot be injected as text context via vault.read_note.
+  if (/\.pdf$/i.test(opts.activeNotePath)) {
+    return { attach: false, reason: 'none' };
+  }
   return { attach: true };
 }
 

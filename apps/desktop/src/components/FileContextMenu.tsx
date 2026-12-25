@@ -109,14 +109,16 @@ export function FileContextMenu({
 
               <ContextMenu.Separator className="knote-context-menu-sep" />
 
-              <ContextMenu.Item
-                className="knote-context-menu-item"
-                data-testid="ctx-rename"
-                onSelect={() => onRename?.(entry)}
-              >
-                <Pencil size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
-                <span>重命名</span>
-              </ContextMenu.Item>
+              {onRename && (
+                <ContextMenu.Item
+                  className="knote-context-menu-item"
+                  data-testid="ctx-rename"
+                  onSelect={() => onRename(entry)}
+                >
+                  <Pencil size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
+                  <span>重命名</span>
+                </ContextMenu.Item>
+              )}
               <ContextMenu.Item
                 className="knote-context-menu-item"
                 data-testid="ctx-copy-path"
@@ -182,14 +184,16 @@ export function FileContextMenu({
 
               <ContextMenu.Separator className="knote-context-menu-sep" />
 
-              <ContextMenu.Item
-                className="knote-context-menu-item"
-                data-testid="ctx-rename"
-                onSelect={() => onRename?.(entry)}
-              >
-                <Pencil size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
-                <span>重命名</span>
-              </ContextMenu.Item>
+              {onRename && (
+                <ContextMenu.Item
+                  className="knote-context-menu-item"
+                  data-testid="ctx-rename"
+                  onSelect={() => onRename(entry)}
+                >
+                  <Pencil size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
+                  <span>重命名</span>
+                </ContextMenu.Item>
+              )}
               <ContextMenu.Item
                 className="knote-context-menu-item"
                 data-testid="ctx-copy-path"

@@ -349,41 +349,39 @@ impl CoreApp {
             rewrite_audio_frontmatter, RelinkScanOptions,
         };
 
-        let clean_from = from_rel.trim().replace('\\', "/");
-        let clean_from = clean_from.trim_matches('/');
-        let clean_to = to_rel.trim().replace('\\', "/");
-        let clean_to = clean_to.trim_matches('/');
-
-        if clean_from.is_empty() || clean_from == "." || clean_to.is_empty() || clean_to == "." {
-            return Err(CoreError::InvalidInput(
-                "move source and destination must not be empty".into(),
-            ));
-        }
+        let clean_from = normalize_move_rel_input(from_rel, "move source")?;
+        let clean_to = normalize_move_rel_input(to_rel, "move destination")?;
 
         let from_abs = self
             .guard
-            .resolve_vault_path(clean_from, AccessMode::WriteHuman)?;
-        let to_abs = self
+            .resolve_vault_path(&clean_from, AccessMode::WriteHuman)?;
+        let _to_abs = self
             .guard
-            .resolve_vault_path(clean_to, AccessMode::WriteHuman)?;
+            .resolve_vault_path(&clean_to, AccessMode::WriteHuman)?;
 
         let canonical_from = self.guard.relative_path(&from_abs)?;
-        let canonical_to = self.guard.relative_path(&to_abs)?;
+        let canonical_to = self.guard.relative_path(&_to_abs)?;
 
-        if canonical_from.is_empty() || canonical_from == "." || canonical_to.is_empty() || canonical_to == "." {
-            return Err(CoreError::InvalidInput(
-                "cannot move vault root".into(),
-            ));
+        if canonical_from.is_empty()
+            || canonical_from == "."
+            || canonical_to.is_empty()
+            || canonical_to == "."
+        {
+            return Err(CoreError::InvalidInput("cannot move vault root".into()));
         }
-        if is_agent_kb_path(&canonical_from) || is_agent_kb_path(&canonical_to) {
+        if is_agent_kb_path(&canonical_from)
+            || is_agent_kb_path(&clean_from)
+            || is_agent_kb_path(&canonical_to)
+            || is_agent_kb_path(&clean_to)
+        {
             return Err(CoreError::AccessDenied(
                 "cannot move internal '.agent-kb' directory or files".into(),
             ));
         }
 
         // Check raw lexical path too in case `clean_from` is a symlink pointing elsewhere in the vault.
-        let raw_from = self.guard.vault_root().join(clean_from);
-        let raw_to = self.guard.vault_root().join(clean_to);
+        let raw_from = self.guard.vault_root().join(&clean_from);
+        let raw_to = self.guard.vault_root().join(&clean_to);
         let from_meta = match fs::symlink_metadata(&raw_from) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -394,9 +392,19 @@ impl CoreApp {
             Err(e) => return Err(CoreError::Io(e)),
         };
 
-        if canonical_from == canonical_to {
+        let target_from_rel = if from_meta.file_type().is_symlink() {
+            clean_from.clone()
+        } else {
+            canonical_from.clone()
+        };
+        let target_to_rel = clean_to.clone();
+
+        // Compare exact casing so APFS case-only renames (e.g. `foo.md` -> `Foo.md`)
+        // proceed to the `same_inode` check and `fs::rename` instead of being falsely
+        // rejected as identical after `fs::canonicalize`.
+        if target_from_rel == target_to_rel {
             return Err(CoreError::InvalidInput(format!(
-                "move source and destination are identical: {canonical_from}"
+                "move source and destination are identical: {target_from_rel}"
             )));
         }
 
@@ -407,7 +415,7 @@ impl CoreApp {
         let is_dir = from_meta.file_type().is_dir();
         if is_dir && path_starts_with_normalized(&to_canon, &from_canon) && from_canon != to_canon {
             return Err(CoreError::InvalidInput(format!(
-                "cannot move directory '{canonical_from}' into its own subdirectory '{canonical_to}'"
+                "cannot move directory '{target_from_rel}' into its own subdirectory '{target_to_rel}'"
             )));
         }
 
@@ -427,7 +435,7 @@ impl CoreApp {
             };
             if !same_inode {
                 return Err(CoreError::Conflict(format!(
-                    "move destination already exists: {clean_to}"
+                    "move destination already exists: {target_to_rel}"
                 )));
             }
         }
@@ -436,13 +444,6 @@ impl CoreApp {
         if is_dir {
             validate_no_escaping_symlinks(self.guard.as_ref(), &raw_from)?;
         }
-
-        let target_from_rel = if from_meta.file_type().is_symlink() {
-            clean_from.to_string()
-        } else {
-            canonical_from.clone()
-        };
-        let target_to_rel = clean_to.to_string();
 
         let (relinked_files, warnings, updated_spaces, moved_audio_pairs) = {
             let _lock = self.vault.lock_write()?;
@@ -786,6 +787,38 @@ impl CoreApp {
     ) -> CoreResult<RuntimeHandle> {
         server::uds::start_server(self, runtime_dir, http_port).await
     }
+}
+
+fn normalize_move_rel_input(raw: &str, label: &str) -> CoreResult<String> {
+    if raw.contains('\0') {
+        return Err(CoreError::AccessDenied(format!(
+            "{label} path contains null byte"
+        )));
+    }
+    let replaced = raw.trim().replace('\\', "/");
+    if replaced.starts_with('/') {
+        return Err(CoreError::AccessDenied(format!(
+            "{label} must be a relative vault path: {raw}"
+        )));
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                return Err(CoreError::AccessDenied(format!(
+                    "{label} must not contain '..' segments: {raw}"
+                )));
+            }
+            other => segments.push(other),
+        }
+    }
+    if segments.is_empty() {
+        return Err(CoreError::InvalidInput(format!(
+            "{label} path must not be empty"
+        )));
+    }
+    Ok(segments.join("/"))
 }
 
 fn is_markdown_filename(path: &str) -> bool {

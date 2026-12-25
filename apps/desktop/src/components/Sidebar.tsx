@@ -730,7 +730,10 @@ export function Sidebar({
             className="knote-sidebar-filter-btn"
             data-active={filter === 'all'}
             data-testid="sidebar-filter-all"
-            onClick={() => setFilter('all')}
+            onClick={() => {
+              setRenamingPath(null);
+              setFilter('all');
+            }}
           >
             全部文件
           </button>
@@ -741,7 +744,10 @@ export function Sidebar({
             className="knote-sidebar-filter-btn"
             data-active={filter === 'spaces'}
             data-testid="sidebar-filter-spaces"
-            onClick={() => setFilter('spaces')}
+            onClick={() => {
+              setRenamingPath(null);
+              setFilter('spaces');
+            }}
           >
             <Star
               size={11}
@@ -856,6 +862,8 @@ export function Sidebar({
                 const parentHint = space.vault_dir.includes('/')
                   ? space.vault_dir
                   : null;
+                const canRename = !isMissing && dirEntry !== null;
+                const isRenaming = canRename && renamingPath === space.vault_dir;
 
                 return (
                   <div key={space.id} className="knote-space-group">
@@ -869,13 +877,14 @@ export function Sidebar({
                       onNewNote={onNewNote}
                       onNewFolder={onNewFolder}
                       onNewFile={onNewFile}
-                      onRename={(e) => setRenamingPath(e.path)}
+                      onRename={canRename ? (e) => setRenamingPath(e.path) : undefined}
                       onCopyPath={onCopyPath}
                       onRevealInFinder={onRevealInFinder}
                       onTrash={onRequestTrash}
                     >
-                      <button
-                        type="button"
+                      <div
+                        role="button"
+                        tabIndex={0}
                         className="knote-tree-row"
                         data-active={isSelected && !activePath}
                         data-space="true"
@@ -886,8 +895,20 @@ export function Sidebar({
                             : space.vault_dir
                         }
                         onClick={() => {
+                          if (isRenaming) return;
                           onSelectProject(space.id);
                           handleToggleSpaceExpand(space.id);
+                        }}
+                        onKeyDown={(e) => {
+                          if (isRenaming) return;
+                          if (e.key === 'Enter' && e.target === e.currentTarget && canRename) {
+                            e.preventDefault();
+                            setRenamingPath(syntheticEntry.path);
+                          } else if (e.key === ' ' && e.target === e.currentTarget) {
+                            e.preventDefault();
+                            onSelectProject(space.id);
+                            handleToggleSpaceExpand(space.id);
+                          }
                         }}
                       >
                         <ChevronRight
@@ -912,35 +933,45 @@ export function Sidebar({
                             style={{ flexShrink: 0, color: 'var(--accent)' }}
                           />
                         )}
-                        <div className="knote-space-row-label">
-                          <span className="knote-ellipsis" style={{ fontWeight: 540 }}>
-                            {space.display_name}
-                          </span>
-                          {parentHint && (
-                            <span className="knote-space-path-hint knote-ellipsis">
-                              {parentHint}
-                            </span>
-                          )}
-                        </div>
-                        <span className="knote-space-indicators">
-                          {repoCount > 0 && (
-                            <span className="knote-space-repo-count">{repoCount}仓</span>
-                          )}
-                          {warn && (
-                            <span
-                              className="knote-sidebar-mini-dot is-warn"
-                              title={isMissing ? '原目录已失联' : '关联代码仓状态异常'}
-                            />
-                          )}
-                          <Star
-                            size={11}
-                            strokeWidth={2}
-                            fill="currentColor"
-                            className="knote-space-star"
-                            aria-label="沉淀空间"
+                        {isRenaming ? (
+                          <InlineRenameInput
+                            entry={syntheticEntry}
+                            onCommit={(nextName) => handleCommitRename(syntheticEntry, nextName)}
+                            onCancel={() => setRenamingPath(null)}
                           />
-                        </span>
-                      </button>
+                        ) : (
+                          <>
+                            <div className="knote-space-row-label">
+                              <span className="knote-ellipsis" style={{ fontWeight: 540 }}>
+                                {space.display_name}
+                              </span>
+                              {parentHint && (
+                                <span className="knote-space-path-hint knote-ellipsis">
+                                  {parentHint}
+                                </span>
+                              )}
+                            </div>
+                            <span className="knote-space-indicators">
+                              {repoCount > 0 && (
+                                <span className="knote-space-repo-count">{repoCount}仓</span>
+                              )}
+                              {warn && (
+                                <span
+                                  className="knote-sidebar-mini-dot is-warn"
+                                  title={isMissing ? '原目录已失联' : '关联代码仓状态异常'}
+                                />
+                              )}
+                              <Star
+                                size={11}
+                                strokeWidth={2}
+                                fill="currentColor"
+                                className="knote-space-star"
+                                aria-label="沉淀空间"
+                              />
+                            </span>
+                          </>
+                        )}
+                      </div>
                     </FileContextMenu>
 
                     {isExpanded && !isMissing && dirEntry?.children && (

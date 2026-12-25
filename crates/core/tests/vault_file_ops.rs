@@ -568,3 +568,136 @@ async fn non_human_caller_cannot_invoke_human_file_ops() {
 
     handle.shutdown().await;
 }
+
+#[test]
+fn rename_note_supports_case_only_rename_on_apfs() {
+    let (_tmp, app) = setup_app();
+    let root = app.guard().vault_root();
+
+    fs::write(root.join("foo.md"), "# Foo Note\n\nBody.\n").unwrap();
+    fs::write(root.join("ref.md"), "# Ref\n\nSee [[foo]].\n").unwrap();
+    app.graph().full_reindex().unwrap();
+
+    let res = app.rename_or_move_human("foo.md", "Foo.md").unwrap();
+    assert_eq!(res.from, "foo.md");
+    assert_eq!(res.to, "Foo.md");
+
+    let names: Vec<String> = fs::read_dir(root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names.iter().any(|n| n == "Foo.md"),
+        "expected exact on-disk casing 'Foo.md', got {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n == "foo.md"),
+        "old lowercase entry 'foo.md' should not remain, got {names:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("Foo.md")).unwrap(),
+        "# Foo Note\n\nBody.\n"
+    );
+    let ref_after = fs::read_to_string(root.join("ref.md")).unwrap();
+    assert!(
+        ref_after.contains("[[Foo]]"),
+        "expected backlink casing updated to [[Foo]], got: {ref_after}"
+    );
+
+    // Case-only directory rename also succeeds
+    fs::create_dir_all(root.join("drafts")).unwrap();
+    let dir_res = app.rename_or_move_human("drafts", "Drafts").unwrap();
+    assert_eq!(dir_res.to, "Drafts");
+    let root_names: Vec<String> = fs::read_dir(root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(root_names.iter().any(|n| n == "Drafts"), "got {root_names:?}");
+}
+
+#[test]
+fn move_rejects_dotdot_and_normalizes_redundant_slashes_and_dot_segments() {
+    let (_tmp, app) = setup_app();
+    let root = app.guard().vault_root();
+
+    fs::create_dir_all(root.join("a/sub")).unwrap();
+    fs::write(root.join("a/sub/file.md"), "# sub\n").unwrap();
+    fs::create_dir_all(root.join("dst")).unwrap();
+    fs::write(root.join("b.md"), "# b\n").unwrap();
+    fs::write(root.join("linker.md"), "Link to [[b]].\n").unwrap();
+
+    // 1. `..` traversal in `to` (even targeting non-existent intermediate `a/newdir`) must be
+    // rejected upfront without creating stray `a/newdir` directories.
+    let dotdot_to = app.rename_or_move_human("a/sub", "a/newdir/../sub/nested");
+    assert!(
+        matches!(dotdot_to, Err(CoreError::AccessDenied(_))),
+        "expected AccessDenied for '..' in move target, got {dotdot_to:?}"
+    );
+    assert!(
+        !root.join("a/newdir").exists(),
+        "stray intermediate directory a/newdir must not be created"
+    );
+    assert!(root.join("a/sub/file.md").exists());
+
+    let dotdot_from = app.rename_or_move_human("a/newdir/../sub", "moved_sub");
+    assert!(
+        matches!(dotdot_from, Err(CoreError::AccessDenied(_))),
+        "expected AccessDenied for '..' in move source, got {dotdot_from:?}"
+    );
+
+    // 2. Redundant slashes & `.` segments still trigger self-nesting detection
+    let self_nest_norm = app.rename_or_move_human("a/sub", "a//./sub/nested");
+    assert!(
+        matches!(self_nest_norm, Err(CoreError::InvalidInput(_))),
+        "expected self-nesting rejection for normalized 'a//./sub/nested', got {self_nest_norm:?}"
+    );
+
+    // 3. Valid move with redundant `/` and `.` returns lexically normalized paths everywhere
+    app.projects()
+        .upsert_space(
+            CallerRole::HumanUI,
+            UpsertSpaceReq {
+                space_id: Some("norm-space".into()),
+                vault_dir: "a".into(),
+                display_name: None,
+                sleep_enabled: Some(true),
+                wiki_page: None,
+            },
+        )
+        .unwrap();
+    app.settings()
+        .update(
+            CallerRole::HumanUI,
+            VaultSettings {
+                inbox_dir: Some("a".into()),
+                ..VaultSettings::default()
+            },
+        )
+        .unwrap();
+    app.graph().full_reindex().unwrap();
+
+    let file_res = app.rename_or_move_human("./b.md", "dst//./renamed.md").unwrap();
+    assert_eq!(file_res.from, "b.md");
+    assert_eq!(file_res.to, "dst/renamed.md");
+    let linker = fs::read_to_string(root.join("linker.md")).unwrap();
+    assert!(
+        linker.contains("[[dst/renamed]]") || linker.contains("[[renamed]]"),
+        "expected clean normalized wikilink rewrite, got: {linker}"
+    );
+    assert!(!linker.contains("//") && !linker.contains("/./"), "leaked unnormalized path: {linker}");
+
+    let dir_res = app.rename_or_move_human("./a", "a_clean//.").unwrap();
+    assert_eq!(dir_res.from, "a");
+    assert_eq!(dir_res.to, "a_clean");
+    assert_eq!(
+        app.projects().get("norm-space").unwrap().vault_dir,
+        "a_clean"
+    );
+    assert_eq!(
+        app.settings().load().unwrap().inbox_dir.as_deref(),
+        Some("a_clean")
+    );
+}
+

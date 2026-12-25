@@ -423,14 +423,35 @@ test.describe('V0.2 Obsidian Workbench Tracer Bullet', () => {
     await page.getByTestId('binary-open-external-btn').click();
     await expect(page.getByTestId('binary-file-notice')).toContainText('桌面端');
 
-    // 5. Mark temporary folder as Special Folder, capture context-menu screenshot for HITL, then Trash it
+    // 5. Mark temporary folder as Special Folder, verify inline rename in 沉淀空间 tab,
+    // capture context-menu screenshot for HITL, then Trash it
     const trashDirRow = page.getByTestId(`tree-item-${trashSpaceName}`);
     await trashDirRow.click({ button: 'right' });
     await page.getByTestId('ctx-mark-space').click();
     await expect(page.getByTestId(`space-star-${trashSpaceName}`)).toBeVisible();
 
-    await trashDirRow.click({ button: 'right' });
-    await expect(page.getByTestId(`context-menu-${trashSpaceName}`)).toBeVisible();
+    // Switch to 沉淀空间 tab and rename directly there
+    const renamedSpaceName = `${trashSpaceName}-已重命名`;
+    await page.getByTestId('sidebar-filter-spaces').click();
+    const spaceTabRow = page.getByTestId(`space-item-${trashSpaceName}`);
+    await expect(spaceTabRow).toBeVisible();
+    await spaceTabRow.click({ button: 'right' });
+    await page.getByTestId('ctx-rename').click();
+    const spaceRenameInput = spaceTabRow.getByTestId('tree-rename-input');
+    await expect(spaceRenameInput).toBeVisible();
+    await spaceRenameInput.fill(renamedSpaceName);
+    await spaceRenameInput.press('Enter');
+    await expect(page.getByTestId(`space-item-${renamedSpaceName}`)).toBeVisible();
+
+    // Reload to confirm space rename persisted, and ensure no leaked inline rename input appears in 全部文件
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.getByTestId('sidebar-filter-all').click();
+    await expect(page.getByTestId('tree-rename-input')).toHaveCount(0);
+
+    const renamedTrashDirRow = page.getByTestId(`tree-item-${renamedSpaceName}`);
+    await expect(renamedTrashDirRow).toBeVisible();
+    await renamedTrashDirRow.click({ button: 'right' });
+    await expect(page.getByTestId(`context-menu-${renamedSpaceName}`)).toBeVisible();
     fs.mkdirSync(path.dirname(TASK2_SCREENSHOT_PATH), { recursive: true });
     await page.screenshot({ path: TASK2_SCREENSHOT_PATH, fullPage: true });
 
@@ -439,12 +460,12 @@ test.describe('V0.2 Obsidian Workbench Tracer Bullet', () => {
     await expect(page.getByTestId('trash-space-warning')).toBeVisible();
     await page.getByTestId('trash-confirm-btn').click();
 
-    await expect(page.getByTestId(`tree-item-${trashSpaceName}`)).toHaveCount(0);
+    await expect(page.getByTestId(`tree-item-${renamedSpaceName}`)).toHaveCount(0);
     await expect(page.getByTestId('sidebar-filter-spaces')).toContainText('沉淀空间 (1)');
 
     // Cleanup the trashed folder from ~/.Trash so test runs leave zero residue
     const home = os.homedir();
-    const trashedCopy = path.join(home, '.Trash', trashSpaceName);
+    const trashedCopy = path.join(home, '.Trash', renamedSpaceName);
     if (fs.existsSync(trashedCopy)) {
       fs.rmSync(trashedCopy, { recursive: true, force: true });
     }

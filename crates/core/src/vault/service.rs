@@ -15,6 +15,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::policy::path_guard::{AccessMode, PathGuard};
 use crate::policy::settings::VaultSettingsService;
 use crate::policy::walk_filter::{VaultWalkFilter, WalkPurpose};
+use crate::proposal::types::ProposalWarning;
 use crate::server::uds::CoreEvent;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -45,6 +46,21 @@ pub struct NoteDocument {
     pub content: String,
     pub sha256: String,
     pub readonly_protected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MoveOpResult {
+    pub from: String,
+    pub to: String,
+    pub relinked_files: Vec<String>,
+    pub warnings: Vec<ProposalWarning>,
+    pub updated_spaces: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrashOpResult {
+    pub path: String,
+    pub removed_spaces: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +142,99 @@ impl VaultService {
         self.write_lock
             .lock()
             .map_err(|_| CoreError::Internal("vault write lock poisoned".into()))
+    }
+
+    /// Creates a directory inside the Vault for `HumanUI`.
+    /// Rejects vault root, `.agent-kb/`, hard-deny zones, escaping symlinks, and existing paths.
+    pub fn create_folder(&self, rel_dir: &str) -> CoreResult<String> {
+        let trimmed = rel_dir.trim().replace('\\', "/");
+        let trimmed = trimmed.trim_matches('/');
+        if trimmed.is_empty() || trimmed == "." {
+            return Err(CoreError::InvalidInput("folder path must not be empty".into()));
+        }
+        let abs_path = self
+            .guard
+            .resolve_vault_path(trimmed, AccessMode::WriteHuman)?;
+        let canonical_rel = self.guard.relative_path(&abs_path)?;
+        if canonical_rel.is_empty() || canonical_rel == "." {
+            return Err(CoreError::InvalidInput("folder path must not be empty".into()));
+        }
+        if is_agent_kb_path(&canonical_rel) {
+            return Err(CoreError::AccessDenied(format!(
+                "cannot create folder inside internal '.agent-kb' directory: '{canonical_rel}'"
+            )));
+        }
+
+        let _lock = self.lock_write()?;
+        if fs::symlink_metadata(&abs_path).is_ok() {
+            return Err(CoreError::Conflict(format!(
+                "path already exists: '{canonical_rel}'"
+            )));
+        }
+        fs::create_dir_all(&abs_path)?;
+
+        if let Some(tx) = &self.event_tx {
+            let _ = tx.send(CoreEvent::VaultChanged);
+        }
+        Ok(canonical_rel)
+    }
+
+    /// Creates a brand-new UTF-8 file (`.md`, `.txt`, `.json`, etc.) for `HumanUI`.
+    /// Rejects overwriting existing files/symlinks, `.agent-kb/`, and hard-deny zones.
+    pub fn create_file_human(&self, rel_path: &str, content: &str) -> CoreResult<NoteDocument> {
+        let trimmed = rel_path.trim().replace('\\', "/");
+        let trimmed = trimmed.trim_matches('/');
+        if trimmed.is_empty() || trimmed == "." {
+            return Err(CoreError::InvalidInput("file path must not be empty".into()));
+        }
+        if rel_path.trim().ends_with('/') || rel_path.trim().ends_with('\\') {
+            return Err(CoreError::InvalidInput("file path must not end with separator".into()));
+        }
+        let abs_path = self
+            .guard
+            .resolve_vault_path(trimmed, AccessMode::WriteHuman)?;
+        let canonical_rel = self.guard.relative_path(&abs_path)?;
+        if canonical_rel.is_empty() || canonical_rel == "." {
+            return Err(CoreError::InvalidInput("file path must not be empty".into()));
+        }
+        if is_agent_kb_path(&canonical_rel) {
+            return Err(CoreError::AccessDenied(format!(
+                "cannot create file inside internal '.agent-kb' directory: '{canonical_rel}'"
+            )));
+        }
+
+        let _lock = self.lock_write()?;
+        if fs::symlink_metadata(&abs_path).is_ok() {
+            return Err(CoreError::Conflict(format!(
+                "file already exists: '{canonical_rel}'"
+            )));
+        }
+        let parent = abs_path
+            .parent()
+            .ok_or_else(|| CoreError::InvalidInput("target path has no parent directory".into()))?;
+        if !parent.exists() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let new_bytes = content.as_bytes();
+        let new_sha = sha256_hex(new_bytes);
+        atomic_write_bytes(parent, &abs_path, new_bytes)?;
+        let readonly_protected = self.guard.is_protected(&abs_path);
+
+        if let Some(tx) = &self.event_tx {
+            let _ = tx.send(CoreEvent::NoteUpdated {
+                path: canonical_rel.clone(),
+                sha256: new_sha.clone(),
+            });
+            let _ = tx.send(CoreEvent::VaultChanged);
+        }
+
+        Ok(NoteDocument {
+            path: canonical_rel,
+            content: content.to_string(),
+            sha256: new_sha,
+            readonly_protected,
+        })
     }
 
     /// Safe additive creation used by InteractiveAgent (`vault.create_note`).
@@ -624,6 +733,15 @@ impl VaultService {
 
         Ok(entries)
     }
+}
+
+pub(crate) fn is_agent_kb_path(rel_path: &str) -> bool {
+    use unicode_normalization::UnicodeNormalization;
+    let Some(first) = rel_path.split('/').find(|s| !s.is_empty()) else {
+        return false;
+    };
+    let key: String = first.nfc().flat_map(char::to_lowercase).collect();
+    key == ".agent-kb"
 }
 
 fn is_restricted_agent_create_path(rel_path: &str) -> bool {

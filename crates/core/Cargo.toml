@@ -22,6 +22,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
+trash.workspace = true
 unicode-normalization.workspace = true
 uuid.workspace = true
 

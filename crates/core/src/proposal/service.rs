@@ -465,8 +465,13 @@ impl ProposalService {
         }
 
         // Auto-discover companion audio files referenced by YAML frontmatter `audio:`.
-        let discovered_audio =
-            self.discover_companion_audio_moves(&from_rel, &to_rel, &source_content);
+        let discovered_audio = discover_companion_audio_moves(
+            &self.guard,
+            &from_rel,
+            &to_rel,
+            &source_content,
+            AccessMode::WriteAgent,
+        );
         for (af_rel, at_rel) in discovered_audio {
             if seen_audio_from.contains(&af_rel) {
                 continue;
@@ -529,74 +534,23 @@ impl ProposalService {
             );
         }
 
-        // Scan backlinks from Task 2's MarkdownGraphEngine.
-        let mut warnings = Vec::new();
-        let link_graph = self.graph.get_links(&from_rel)?;
-        let mut editable_refs: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
-
-        for backlink in link_graph.backlinks {
-            if backlink.src_path == from_rel {
-                continue;
-            }
-            if backlink.readonly_protected || self.guard.is_protected_rel(&backlink.src_path) {
-                warnings.push(ProposalWarning::ProtectedBacklinkWarning {
-                    path: backlink.src_path.clone(),
-                    line: backlink.line,
-                    raw_target: backlink.raw_target.clone(),
-                    message: format!(
-                        "只读保护区文件 '{}'（第 {} 行）引用了 [[{}]]，已跳过自动改写。",
-                        backlink.src_path, backlink.line, backlink.raw_target
-                    ),
-                });
-                continue;
-            }
-            if relink_map.contains_key(&backlink.src_path) {
-                continue;
-            }
-            if let Some(ref egress) = sleep_egress {
-                if !matches!(
-                    egress.check_vault_path(&backlink.src_path, EgressContext::SleepScheduled),
-                    Ok(EgressDecision::Allow)
-                ) {
-                    warnings.push(ProposalWarning::ProtectedBacklinkWarning {
-                        path: backlink.src_path.clone(),
-                        line: backlink.line,
-                        raw_target: backlink.raw_target.clone(),
-                        message: format!(
-                            "睡眠受限区域文件 '{}'（第 {} 行）引用了 [[{}]]，已跳过读取与自动改写。",
-                            backlink.src_path, backlink.line, backlink.raw_target
-                        ),
-                    });
-                    continue;
-                }
-            }
-            editable_refs
-                .entry(backlink.src_path)
-                .or_default()
-                .push((backlink.line, backlink.raw_target));
-        }
-
-        for (src_rel, refs) in editable_refs {
-            let Ok(src_abs) = self.guard.resolve_vault_path(&src_rel, AccessMode::WriteAgent) else {
-                continue;
-            };
-            let Ok(old_content) = fs::read_to_string(&src_abs) else {
-                continue;
-            };
-            let new_content = rewrite_wikilinks_for_move(&old_content, &from_rel, &to_rel, &refs);
-            if new_content != old_content {
-                let base_sha256 = sha256_hex(old_content.as_bytes());
-                let unified_diff = compute_unified_diff(&src_rel, &old_content, &new_content);
-                relink_map.insert(
-                    src_rel.clone(),
-                    EditFileOp {
-                        path: src_rel,
-                        base_sha256,
-                        new_content,
-                        unified_diff,
-                    },
-                );
-            }
+        // Scan backlinks via the shared canonical helper so ProposalService and human rename/move stay aligned.
+        let skip_paths: HashSet<String> = relink_map.keys().cloned().collect();
+        let mut staged_contents: BTreeMap<String, String> = BTreeMap::new();
+        let (auto_edits, warnings) = collect_backlink_relink_edits(
+            RelinkScanOptions {
+                guard: &self.guard,
+                graph: &self.graph,
+                from_rel: &from_rel,
+                to_rel: &to_rel,
+                access_mode: AccessMode::WriteAgent,
+                skip_paths: &skip_paths,
+                sleep_egress: sleep_egress.as_ref(),
+            },
+            &mut staged_contents,
+        )?;
+        for edit in auto_edits {
+            relink_map.insert(edit.path.clone(), edit);
         }
 
         let op = ProposalOp::MoveAndRelink {
@@ -607,84 +561,6 @@ impl ProposalService {
         };
 
         Ok((op, warnings, locks))
-    }
-
-    fn discover_companion_audio_moves(
-        &self,
-        from_rel: &str,
-        to_rel: &str,
-        content: &str,
-    ) -> Vec<(String, String)> {
-        let fm = parse_frontmatter(content);
-        let Some(serde_json::Value::Object(map)) = fm.data else {
-            return Vec::new();
-        };
-        let Some(audio_val) = map.get("audio") else {
-            return Vec::new();
-        };
-
-        let raw_entries: Vec<String> = match audio_val {
-            serde_json::Value::String(s) => vec![s.clone()],
-            serde_json::Value::Array(arr) => arr
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect(),
-            _ => Vec::new(),
-        };
-
-        let from_parent = parent_rel(from_rel);
-        let to_parent = parent_rel(to_rel);
-        let mut moves = Vec::new();
-
-        for raw in raw_entries {
-            let cleaned = strip_wikilink_wrappers(raw.trim());
-            if cleaned.is_empty() || cleaned.contains("://") {
-                continue;
-            }
-            let normalized_audio = cleaned.strip_prefix("./").unwrap_or(cleaned);
-
-            let candidate_rel = if !from_parent.is_empty() {
-                let beside = normalize_rel_join(&from_parent, normalized_audio);
-                if self
-                    .guard
-                    .resolve_vault_path(&beside, AccessMode::WriteAgent)
-                    .map(|p| p.is_file())
-                    .unwrap_or(false)
-                {
-                    beside
-                } else {
-                    normalized_audio.to_string()
-                }
-            } else {
-                normalized_audio.to_string()
-            };
-
-            let Ok(af_abs) = self
-                .guard
-                .resolve_vault_path(&candidate_rel, AccessMode::WriteAgent)
-            else {
-                continue;
-            };
-            if !af_abs.is_file() {
-                continue;
-            }
-            let Ok(af_rel) = self.guard.relative_path(&af_abs) else {
-                continue;
-            };
-            let Some(file_name) = Path::new(&af_rel).file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let at_rel = if to_parent.is_empty() {
-                file_name.to_string()
-            } else {
-                format!("{to_parent}/{file_name}")
-            };
-            if af_rel != at_rel {
-                moves.push((af_rel, at_rel));
-            }
-        }
-
-        moves
     }
 
     fn build_commit_plan(&self, proposal: &Proposal) -> CoreResult<CommitPlan> {
@@ -1449,7 +1325,178 @@ fn strip_wikilink_wrappers(raw: &str) -> &str {
     }
 }
 
-fn rewrite_wikilinks_for_move(
+pub(crate) struct RelinkScanOptions<'a> {
+    pub guard: &'a PathGuard,
+    pub graph: &'a MarkdownGraphEngine,
+    pub from_rel: &'a str,
+    pub to_rel: &'a str,
+    pub access_mode: AccessMode,
+    pub skip_paths: &'a HashSet<String>,
+    pub sleep_egress: Option<&'a EgressPolicy>,
+}
+
+/// Canonical backlink scan and wikilink rewrite helper shared by `ProposalService`
+/// and `CoreApp::rename_or_move_human`. Never edits read-only protected backlinks;
+/// instead skips them and emits `ProposalWarning::ProtectedBacklinkWarning`.
+///
+/// `staged_contents` allows cumulative rewrites when moving a whole directory where
+/// one external note references multiple moved files.
+pub(crate) fn collect_backlink_relink_edits(
+    opts: RelinkScanOptions<'_>,
+    staged_contents: &mut BTreeMap<String, String>,
+) -> CoreResult<(Vec<EditFileOp>, Vec<ProposalWarning>)> {
+    let mut warnings = Vec::new();
+    let link_graph = opts.graph.get_links(opts.from_rel)?;
+    let mut editable_refs: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
+
+    for backlink in link_graph.backlinks {
+        if backlink.src_path == opts.from_rel {
+            continue;
+        }
+        if backlink.readonly_protected || opts.guard.is_protected_rel(&backlink.src_path) {
+            warnings.push(ProposalWarning::ProtectedBacklinkWarning {
+                path: backlink.src_path.clone(),
+                line: backlink.line,
+                raw_target: backlink.raw_target.clone(),
+                message: format!(
+                    "只读保护区文件 '{}'（第 {} 行）引用了 [[{}]]，已跳过自动改写。",
+                    backlink.src_path, backlink.line, backlink.raw_target
+                ),
+            });
+            continue;
+        }
+        if opts.skip_paths.contains(&backlink.src_path) {
+            continue;
+        }
+        if let Some(egress) = opts.sleep_egress {
+            if !matches!(
+                egress.check_vault_path(&backlink.src_path, EgressContext::SleepScheduled),
+                Ok(EgressDecision::Allow)
+            ) {
+                warnings.push(ProposalWarning::ProtectedBacklinkWarning {
+                    path: backlink.src_path.clone(),
+                    line: backlink.line,
+                    raw_target: backlink.raw_target.clone(),
+                    message: format!(
+                        "睡眠受限区域文件 '{}'（第 {} 行）引用了 [[{}]]，已跳过读取与自动改写。",
+                        backlink.src_path, backlink.line, backlink.raw_target
+                    ),
+                });
+                continue;
+            }
+        }
+        editable_refs
+            .entry(backlink.src_path)
+            .or_default()
+            .push((backlink.line, backlink.raw_target));
+    }
+
+    let mut edits = Vec::new();
+    for (src_rel, refs) in editable_refs {
+        let Ok(src_abs) = opts.guard.resolve_vault_path(&src_rel, opts.access_mode) else {
+            continue;
+        };
+        let Ok(disk_content) = fs::read_to_string(&src_abs) else {
+            continue;
+        };
+        let base_content = staged_contents
+            .get(&src_rel)
+            .cloned()
+            .unwrap_or_else(|| disk_content.clone());
+        let new_content =
+            rewrite_wikilinks_for_move(&base_content, opts.from_rel, opts.to_rel, &refs);
+        if new_content != base_content {
+            let base_sha256 = sha256_hex(disk_content.as_bytes());
+            let unified_diff = compute_unified_diff(&src_rel, &disk_content, &new_content);
+            staged_contents.insert(src_rel.clone(), new_content.clone());
+            edits.push(EditFileOp {
+                path: src_rel,
+                base_sha256,
+                new_content,
+                unified_diff,
+            });
+        }
+    }
+
+    Ok((edits, warnings))
+}
+
+pub(crate) fn discover_companion_audio_moves(
+    guard: &PathGuard,
+    from_rel: &str,
+    to_rel: &str,
+    content: &str,
+    access_mode: AccessMode,
+) -> Vec<(String, String)> {
+    let fm = parse_frontmatter(content);
+    let Some(serde_json::Value::Object(map)) = fm.data else {
+        return Vec::new();
+    };
+    let Some(audio_val) = map.get("audio") else {
+        return Vec::new();
+    };
+
+    let raw_entries: Vec<String> = match audio_val {
+        serde_json::Value::String(s) => vec![s.clone()],
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    };
+
+    let from_parent = parent_rel(from_rel);
+    let to_parent = parent_rel(to_rel);
+    let mut moves = Vec::new();
+
+    for raw in raw_entries {
+        let cleaned = strip_wikilink_wrappers(raw.trim());
+        if cleaned.is_empty() || cleaned.contains("://") {
+            continue;
+        }
+        let normalized_audio = cleaned.strip_prefix("./").unwrap_or(cleaned);
+
+        let candidate_rel = if !from_parent.is_empty() {
+            let beside = normalize_rel_join(&from_parent, normalized_audio);
+            if guard
+                .resolve_vault_path(&beside, access_mode)
+                .map(|p| p.is_file())
+                .unwrap_or(false)
+            {
+                beside
+            } else {
+                normalized_audio.to_string()
+            }
+        } else {
+            normalized_audio.to_string()
+        };
+
+        let Ok(af_abs) = guard.resolve_vault_path(&candidate_rel, access_mode) else {
+            continue;
+        };
+        if !af_abs.is_file() {
+            continue;
+        }
+        let Ok(af_rel) = guard.relative_path(&af_abs) else {
+            continue;
+        };
+        let Some(file_name) = Path::new(&af_rel).file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let at_rel = if to_parent.is_empty() {
+            file_name.to_string()
+        } else {
+            format!("{to_parent}/{file_name}")
+        };
+        if af_rel != at_rel {
+            moves.push((af_rel, at_rel));
+        }
+    }
+
+    moves
+}
+
+pub(crate) fn rewrite_wikilinks_for_move(
     content: &str,
     from_rel: &str,
     to_rel: &str,
@@ -1557,7 +1604,7 @@ fn rewrite_line_wikilinks(
     result
 }
 
-fn rewrite_audio_frontmatter(
+pub(crate) fn rewrite_audio_frontmatter(
     content: &str,
     from_rel: &str,
     to_rel: &str,

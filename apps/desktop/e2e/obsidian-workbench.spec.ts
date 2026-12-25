@@ -21,6 +21,10 @@ const SCREENSHOT_PATH = path.join(
   REPO_ROOT,
   '.superpowers/sdd/2026-12-26-obsidian-workbench-spaces-plan/task-1-screenshot.png',
 );
+const TASK2_SCREENSHOT_PATH = path.join(
+  REPO_ROOT,
+  '.superpowers/sdd/2026-12-26-obsidian-workbench-spaces-plan/task-2-screenshot.png',
+);
 
 function readHumanToken(runtimeDir: string): string {
   const raw = fs.readFileSync(path.join(runtimeDir, 'human-runtime.json'), 'utf8');
@@ -324,6 +328,126 @@ test.describe('V0.2 Obsidian Workbench Tracer Bullet', () => {
     const finalBodyText = await page.locator('body').innerText();
     expect(finalBodyText).not.toContain('.omx');
     expect(finalBodyText).not.toContain('ch03_ocr');
+
+    // Hard-gate assertions
+    await assertMediaIntact(page);
+    expect(unexpectedHttpErrors, `unexpected HTTP >= 400: ${unexpectedHttpErrors.join(', ')}`).toEqual([]);
+    expect(consoleErrors, `console errors: ${consoleErrors.join('\n')}`).toEqual([]);
+    expect(pageErrors, `page errors: ${pageErrors.join('\n')}`).toEqual([]);
+  });
+
+  test('supports full file CRUD: create folder/md/json, H1 rename with wikilink relink, drag-drop move, binary card, and Trash cleanup', async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    const unexpectedHttpErrors: string[] = [];
+
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('response', (res) => {
+      if (res.status() >= 400) {
+        unexpectedHttpErrors.push(`${res.status()} ${res.url()}`);
+      }
+    });
+
+    // Seed a referencing note and a binary file in the temp vault
+    const refNotePath = path.join(vaultDir, '2026网站复刻交接/交接说明.md');
+    fs.writeFileSync(
+      refNotePath,
+      '# 2026网站复刻交接\n\n关联文档：[[待改名文档|初始别名]]。\n',
+    );
+    const binPath = path.join(vaultDir, '2026网站复刻交接/演示文稿.docx');
+    fs.writeFileSync(binPath, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x00]));
+    const trashSpaceName = `临时空间-${Date.now()}`;
+    fs.mkdirSync(path.join(vaultDir, trashSpaceName), { recursive: true });
+    fs.writeFileSync(path.join(vaultDir, trashSpaceName, 'scratch.md'), '# 临时记录\n');
+
+    const appUrl = `${viteUrl}/?api=${encodeURIComponent(
+      `http://127.0.0.1:${coreReady.http_port}`,
+    )}&token=${encodeURIComponent(readHumanToken(runtimeDir))}`;
+    await page.goto(appUrl, { waitUntil: 'networkidle' });
+
+    // 1. Sidebar topbar one-click new folder
+    await page.getByTestId('new-folder-btn').click();
+    await expect(page.getByTestId('file-dialog-new_folder')).toBeVisible();
+    await page.getByTestId('file-dialog-input').fill('目标归档夹');
+    await page.getByTestId('file-dialog-submit').click();
+    await expect(page.getByTestId('tree-item-目标归档夹')).toBeVisible();
+
+    // 2. Right-click folder -> create `.md` note and `.json` file
+    await page.getByTestId('tree-item-2026网站复刻交接').click({ button: 'right' });
+    await page.getByTestId('ctx-new-note').click();
+    await expect(page.getByTestId('file-dialog-new_note')).toBeVisible();
+    await page.getByTestId('file-dialog-input').fill('待改名文档');
+    await page.getByTestId('file-dialog-submit').click();
+    await expect(page.getByTestId('tree-item-2026网站复刻交接/待改名文档.md')).toBeVisible();
+    await expect(page.getByTestId('note-title')).toContainText('待改名文档');
+
+    await page.getByTestId('tree-item-2026网站复刻交接').click({ button: 'right' });
+    await page.getByTestId('ctx-new-file').click();
+    await expect(page.getByTestId('file-dialog-new_file')).toBeVisible();
+    await page.getByTestId('file-dialog-input').fill('config.json');
+    await page.getByTestId('file-dialog-submit').click();
+    await expect(page.getByTestId('tree-item-2026网站复刻交接/config.json')).toBeVisible();
+
+    // 3. Re-open the markdown note, click H1 title to rename, verify referring wikilink updated automatically
+    await page.getByTestId('tree-item-2026网站复刻交接/待改名文档.md').click();
+    await expect(page.getByTestId('note-title')).toContainText('待改名文档');
+    await page.getByTestId('note-title').click();
+    const h1Input = page.getByTestId('note-title-input');
+    await expect(h1Input).toBeVisible();
+    await h1Input.fill('最终命名文档');
+    await h1Input.press('Enter');
+
+    await expect(page.getByTestId('note-title')).toContainText('最终命名文档');
+    await expect(page.getByTestId('tree-item-2026网站复刻交接/最终命名文档.md')).toBeVisible();
+    await expect
+      .poll(() => fs.readFileSync(refNotePath, 'utf8'))
+      .toContain('最终命名文档');
+
+    // 4. Drag-and-drop renamed note into target folder and verify persistence across reload
+    const dragSrc = page.getByTestId('tree-item-2026网站复刻交接/最终命名文档.md');
+    const dropDst = page.getByTestId('tree-item-目标归档夹');
+    await dragSrc.dragTo(dropDst);
+    await expect(page.getByTestId('tree-item-目标归档夹/最终命名文档.md')).toBeVisible();
+    await page.reload({ waitUntil: 'networkidle' });
+    await expect(page.getByTestId('tree-item-目标归档夹/最终命名文档.md')).toBeVisible();
+
+    // Open binary `.docx` card and verify friendly browser notice on opener click
+    await page.getByTestId('tree-item-2026网站复刻交接/演示文稿.docx').click();
+    await expect(page.getByTestId('binary-file-view')).toBeVisible();
+    await expect(page.getByTestId('binary-file-title')).toContainText('演示文稿.docx');
+    await page.getByTestId('binary-open-external-btn').click();
+    await expect(page.getByTestId('binary-file-notice')).toContainText('桌面端');
+
+    // 5. Mark temporary folder as Special Folder, capture context-menu screenshot for HITL, then Trash it
+    const trashDirRow = page.getByTestId(`tree-item-${trashSpaceName}`);
+    await trashDirRow.click({ button: 'right' });
+    await page.getByTestId('ctx-mark-space').click();
+    await expect(page.getByTestId(`space-star-${trashSpaceName}`)).toBeVisible();
+
+    await trashDirRow.click({ button: 'right' });
+    await expect(page.getByTestId(`context-menu-${trashSpaceName}`)).toBeVisible();
+    fs.mkdirSync(path.dirname(TASK2_SCREENSHOT_PATH), { recursive: true });
+    await page.screenshot({ path: TASK2_SCREENSHOT_PATH, fullPage: true });
+
+    await page.getByTestId('ctx-trash').click();
+    await expect(page.getByTestId('trash-confirm-dialog')).toBeVisible();
+    await expect(page.getByTestId('trash-space-warning')).toBeVisible();
+    await page.getByTestId('trash-confirm-btn').click();
+
+    await expect(page.getByTestId(`tree-item-${trashSpaceName}`)).toHaveCount(0);
+    await expect(page.getByTestId('sidebar-filter-spaces')).toContainText('沉淀空间 (1)');
+
+    // Cleanup the trashed folder from ~/.Trash so test runs leave zero residue
+    const home = os.homedir();
+    const trashedCopy = path.join(home, '.Trash', trashSpaceName);
+    if (fs.existsSync(trashedCopy)) {
+      fs.rmSync(trashedCopy, { recursive: true, force: true });
+    }
 
     // Hard-gate assertions
     await assertMediaIntact(page);

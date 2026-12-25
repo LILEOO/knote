@@ -46,7 +46,9 @@ use crate::proposal::types::{
     ApproveResult, CallerRole, CreateProposalReq, GlossaryEntry, Proposal, ProposalStatus,
 };
 use crate::vault::graph::{LinkGraph, MarkdownGraphEngine, SearchHit};
-use crate::vault::service::{GitignoreStatus, NoteDocument, TreeEntry, VaultService};
+use crate::vault::service::{
+    GitignoreStatus, MoveOpResult, NoteDocument, TrashOpResult, TreeEntry, VaultService,
+};
 use crate::CoreApp;
 
 pub const RUNTIME_JSON_NAME: &str = "runtime.json";
@@ -345,6 +347,10 @@ fn build_router(state: ServerState) -> Router {
         .route("/api/v1/vault/tree", get(vault_tree_handler))
         .route("/api/v1/vault/note", get(vault_read_note_handler))
         .route("/api/v1/vault/note", put(vault_write_note_handler))
+        .route("/api/v1/vault/folder", post(vault_create_folder_handler))
+        .route("/api/v1/vault/file", post(vault_create_file_handler))
+        .route("/api/v1/vault/move", post(vault_move_handler))
+        .route("/api/v1/vault/trash", post(vault_trash_handler))
         .route("/api/v1/vault/search", get(vault_search_handler))
         .route("/api/v1/vault/links", get(vault_links_handler))
         .route("/api/v1/vault/resolve", get(vault_resolve_link_handler))
@@ -596,6 +602,120 @@ async fn vault_write_note_handler(
         tracing::warn!(path = %doc.path, error = %err, "failed to refresh shadow index after save");
     }
     Ok(Json(doc))
+}
+
+#[derive(Deserialize)]
+struct CreateFolderRequest {
+    path: String,
+}
+
+#[derive(Serialize)]
+struct CreateFolderResponse {
+    path: String,
+}
+
+async fn vault_create_folder_handler(
+    State(state): State<ServerState>,
+    Extension(scope): Extension<AuthScope>,
+    headers: HeaderMap,
+    Json(req): Json<CreateFolderRequest>,
+) -> Result<Json<CreateFolderResponse>, ApiError> {
+    let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
+    if caller != CallerRole::HumanUI {
+        return Err(CoreError::AccessDenied(
+            "only HumanUI token may invoke POST /api/v1/vault/folder".into(),
+        )
+        .into());
+    }
+    let vault = Arc::clone(&state.vault);
+    let path = req.path;
+    let created = run_blocking(move || vault.create_folder(&path)).await?;
+    Ok(Json(CreateFolderResponse { path: created }))
+}
+
+#[derive(Deserialize)]
+struct CreateFileRequest {
+    path: String,
+    #[serde(default)]
+    content: String,
+}
+
+async fn vault_create_file_handler(
+    State(state): State<ServerState>,
+    Extension(scope): Extension<AuthScope>,
+    headers: HeaderMap,
+    Json(req): Json<CreateFileRequest>,
+) -> Result<Json<NoteDocument>, ApiError> {
+    let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
+    if caller != CallerRole::HumanUI {
+        return Err(CoreError::AccessDenied(
+            "only HumanUI token may invoke POST /api/v1/vault/file".into(),
+        )
+        .into());
+    }
+    let vault = Arc::clone(&state.vault);
+    let graph = Arc::clone(&state.graph);
+    let path = req.path;
+    let content = req.content;
+    let doc = run_blocking(move || {
+        let doc = vault.create_file_human(&path, &content)?;
+        if let Err(err) = graph.index_file(&doc.path) {
+            tracing::warn!(path = %doc.path, error = %err, "failed to index created file");
+        }
+        Ok(doc)
+    })
+    .await?;
+    Ok(Json(doc))
+}
+
+#[derive(Deserialize)]
+struct MoveItemRequest {
+    from: String,
+    to: String,
+}
+
+async fn vault_move_handler(
+    State(state): State<ServerState>,
+    Extension(scope): Extension<AuthScope>,
+    headers: HeaderMap,
+    Json(req): Json<MoveItemRequest>,
+) -> Result<Json<MoveOpResult>, ApiError> {
+    let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
+    if caller != CallerRole::HumanUI {
+        return Err(CoreError::AccessDenied(
+            "only HumanUI token may invoke POST /api/v1/vault/move".into(),
+        )
+        .into());
+    }
+    let app = state.app.clone();
+    let from = req.from;
+    let to = req.to;
+    let res = run_blocking(move || app.rename_or_move_human(&from, &to)).await?;
+    Ok(Json(res))
+}
+
+#[derive(Deserialize)]
+struct TrashItemRequest {
+    path: String,
+}
+
+async fn vault_trash_handler(
+    State(state): State<ServerState>,
+    Extension(scope): Extension<AuthScope>,
+    headers: HeaderMap,
+    Json(req): Json<TrashItemRequest>,
+) -> Result<Json<TrashOpResult>, ApiError> {
+    let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
+    if caller != CallerRole::HumanUI {
+        return Err(CoreError::AccessDenied(
+            "only HumanUI token may invoke POST /api/v1/vault/trash".into(),
+        )
+        .into());
+    }
+    let app = state.app.clone();
+    let path = req.path;
+    let res = run_blocking(move || app.trash_item_human(&path)).await?;
+    Ok(Json(res))
 }
 
 #[derive(Deserialize)]

@@ -6,17 +6,19 @@ use std::sync::{Arc, Mutex};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use knote_core::{
-    AgentProposalBadge, AgentSession, AgentSessionSummary, ApproveResult, CallerRole, CaptureJob,
-    CaptureMode, CoreApp, CoreError, CoreErrorPayload, CoreEvent, CreateProposalReq, GitSummary,
-    GitignoreStatus, GlossaryEntry, ImportResult, ImportTranscriptReq, IndexStatus,
-    KeychainSecretStore, LinkGraph, LlmProviderKind, LlmStatus, MemsearchConfig, NoteDocument,
-    PermissionStatus, ProjectManifest, Proposal, ProposalStatus, RecordingSession, RecordingState,
-    RecordingStatus, ReindexResult, RelatedNoteHit, RepoFileContent, RepoTreeEntry, RuntimeHandle,
-    SearchHit, SearchMode, SleepRunReport, SleepState, SleepTrigger, TranscriptPreview, TreeEntry,
-    UpdateSleepConfigReq, UpsertProjectBindingReq, UpsertSpaceReq, WatcherHandle,
+    AccessMode, AgentProposalBadge, AgentSession, AgentSessionSummary, ApproveResult, CallerRole,
+    CaptureJob, CaptureMode, CoreApp, CoreError, CoreErrorPayload, CoreEvent, CreateProposalReq,
+    GitSummary, GitignoreStatus, GlossaryEntry, ImportResult, ImportTranscriptReq, IndexStatus,
+    KeychainSecretStore, LinkGraph, LlmProviderKind, LlmStatus, MemsearchConfig, MoveOpResult,
+    NoteDocument, PermissionStatus, ProjectManifest, Proposal, ProposalStatus, RecordingSession,
+    RecordingState, RecordingStatus, ReindexResult, RelatedNoteHit, RepoFileContent, RepoTreeEntry,
+    RuntimeHandle, SearchHit, SearchMode, SleepRunReport, SleepState, SleepTrigger,
+    TranscriptPreview, TrashOpResult, TreeEntry, UpdateSleepConfigReq, UpsertProjectBindingReq,
+    UpsertSpaceReq, WatcherHandle,
 };
 use serde::Serialize;
 use tauri::{Emitter, Manager, RunEvent, State};
+use tauri_plugin_opener::OpenerExt;
 
 struct AppState {
     core: CoreApp,
@@ -96,6 +98,119 @@ fn vault_write_note_human(
         tracing::warn!(path = %doc.path, error = %err, "failed to refresh shadow index after save");
     }
     Ok(doc)
+}
+
+#[tauri::command]
+async fn vault_create_folder(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<String, CoreErrorPayload> {
+    let vault = state.core.vault().clone();
+    tauri::async_runtime::spawn_blocking(move || vault.create_folder(&path))
+        .await
+        .map_err(|e| {
+            CoreError::Internal(format!("vault_create_folder task failed: {e}")).to_payload()
+        })?
+        .map_err(|e| e.to_payload())
+}
+
+#[tauri::command]
+async fn vault_create_file_human(
+    state: State<'_, AppState>,
+    path: String,
+    content: String,
+) -> Result<NoteDocument, CoreErrorPayload> {
+    let vault = state.core.vault().clone();
+    let graph = state.core.graph().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let doc = vault.create_file_human(&path, &content)?;
+        if let Err(err) = graph.index_file(&doc.path) {
+            tracing::warn!(path = %doc.path, error = %err, "failed to index created file");
+        }
+        Ok(doc)
+    })
+    .await
+    .map_err(|e| {
+        CoreError::Internal(format!("vault_create_file_human task failed: {e}")).to_payload()
+    })?
+    .map_err(|e: CoreError| e.to_payload())
+}
+
+#[tauri::command]
+async fn vault_rename_or_move(
+    state: State<'_, AppState>,
+    from: String,
+    to: String,
+) -> Result<MoveOpResult, CoreErrorPayload> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || core.rename_or_move_human(&from, &to))
+        .await
+        .map_err(|e| {
+            CoreError::Internal(format!("vault_rename_or_move task failed: {e}")).to_payload()
+        })?
+        .map_err(|e| e.to_payload())
+}
+
+#[tauri::command]
+async fn vault_trash_item(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<TrashOpResult, CoreErrorPayload> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || core.trash_item_human(&path))
+        .await
+        .map_err(|e| {
+            CoreError::Internal(format!("vault_trash_item task failed: {e}")).to_payload()
+        })?
+        .map_err(|e| e.to_payload())
+}
+
+#[tauri::command]
+fn vault_reveal_in_finder(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<(), CoreErrorPayload> {
+    let trimmed = path.trim();
+    let abs = if trimmed.is_empty() || trimmed == "." {
+        state
+            .core
+            .guard()
+            .resolve_vault_path(".", AccessMode::List)
+            .map_err(|e| e.to_payload())?
+    } else {
+        state
+            .core
+            .guard()
+            .resolve_vault_path(trimmed, AccessMode::Read)
+            .map_err(|e| e.to_payload())?
+    };
+    if !abs.exists() {
+        return Err(CoreError::NotFound(format!("path not found: {path}")).to_payload());
+    }
+    app.opener()
+        .reveal_item_in_dir(&abs)
+        .map_err(|e| CoreError::Internal(format!("failed to reveal in Finder: {e}")).to_payload())
+}
+
+#[tauri::command]
+fn vault_open_external(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<(), CoreErrorPayload> {
+    let abs = state
+        .core
+        .guard()
+        .resolve_vault_path(path.trim(), AccessMode::Read)
+        .map_err(|e| e.to_payload())?;
+    if !abs.exists() {
+        return Err(CoreError::NotFound(format!("path not found: {path}")).to_payload());
+    }
+    let path_str = abs.to_string_lossy().into_owned();
+    app.opener()
+        .open_path(path_str, None::<&str>)
+        .map_err(|e| CoreError::Internal(format!("failed to open with default app: {e}")).to_payload())
 }
 
 #[derive(Serialize)]
@@ -882,6 +997,7 @@ pub fn run() {
     };
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
         .manage(state)
         .setup(move |app| {
             #[cfg(target_os = "macos")]
@@ -978,6 +1094,12 @@ pub fn run() {
             vault_list_tree,
             vault_read_note,
             vault_write_note_human,
+            vault_create_folder,
+            vault_create_file_human,
+            vault_rename_or_move,
+            vault_trash_item,
+            vault_reveal_in_finder,
+            vault_open_external,
             vault_search,
             vault_get_links,
             vault_resolve_link,

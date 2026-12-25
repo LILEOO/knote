@@ -1,12 +1,15 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ChevronRight,
   FileAudio,
+  FileCode2,
+  FilePlus,
   FileText,
   FileType,
   Folder,
   FolderOpen,
+  FolderPlus,
   Image as ImageIcon,
   Lock,
   PanelLeftClose,
@@ -16,7 +19,7 @@ import {
   Tag,
 } from 'lucide-react';
 import type { ProjectManifest, TreeEntry } from '../lib/coreClient';
-import { FileContextMenu } from './FileContextMenu';
+import { FileContextMenu, VaultBlankContextMenu } from './FileContextMenu';
 
 type SidebarFilter = 'all' | 'spaces';
 
@@ -39,6 +42,16 @@ interface SidebarProps {
   onOpenGlossary: () => void;
   onRefresh: () => void;
   onCollapse: () => void;
+  onNewNote: (parentDir: string) => void;
+  onNewFolder: (parentDir: string) => void;
+  onNewFile: (parentDir: string) => void;
+  onRenameEntry: (fromPath: string, toPath: string) => void;
+  onMoveEntry: (sourcePath: string, targetDir: string) => void;
+  onCopyPath: (path: string) => void;
+  onCopyWikilink: (entry: TreeEntry) => void;
+  onRevealInFinder: (path: string) => void;
+  onOpenExternal: (path: string) => void;
+  onRequestTrash: (entry: TreeEntry) => void;
 }
 
 function normRelKey(s: string): string {
@@ -48,6 +61,23 @@ function normRelKey(s: string): string {
     .filter((seg) => seg.length > 0 && seg !== '.')
     .map((seg) => seg.normalize('NFC').toLowerCase())
     .join('/');
+}
+
+function parentDirOf(relPath: string): string {
+  const idx = relPath.lastIndexOf('/');
+  return idx === -1 ? '' : relPath.slice(0, idx);
+}
+
+function canDropIntoDir(sourcePath: string | null, targetDir: string): boolean {
+  if (!sourcePath) return false;
+  const normSrc = normRelKey(sourcePath);
+  const normTarget = normRelKey(targetDir);
+  const normSrcParent = normRelKey(parentDirOf(sourcePath));
+  if (!normSrc) return false;
+  if (normTarget === normSrc) return false;
+  if (normTarget && normTarget.startsWith(`${normSrc}/`)) return false;
+  if (normTarget === normSrcParent) return false;
+  return true;
 }
 
 function fileIcon(name: string, isActive: boolean) {
@@ -87,6 +117,18 @@ function fileIcon(name: string, isActive: boolean) {
       />
     );
   }
+  if (/\.(json|ya?ml|toml|ts|tsx|js|jsx|py|rs|go|sh|sql|css|html|xml)$/i.test(name)) {
+    return (
+      <FileCode2
+        size={13.5}
+        strokeWidth={1.7}
+        style={{
+          flexShrink: 0,
+          color: isActive ? 'var(--accent)' : 'var(--text-secondary)',
+        }}
+      />
+    );
+  }
   return (
     <FileText
       size={13.5}
@@ -118,6 +160,72 @@ function findNestedEntry(entries: TreeEntry[], relPath: string): TreeEntry | nul
   return null;
 }
 
+function InlineRenameInput({
+  entry,
+  onCommit,
+  onCancel,
+}: {
+  entry: TreeEntry;
+  onCommit: (nextName: string) => void;
+  onCancel: () => void;
+}) {
+  const [value, setValue] = useState(entry.name);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const doneRef = useRef(false);
+
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      if (entry.kind === 'file') {
+        const dot = el.value.lastIndexOf('.');
+        el.setSelectionRange(0, dot > 0 ? dot : el.value.length);
+      } else {
+        el.select();
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [entry.kind, entry.name]);
+
+  const finishCommit = () => {
+    if (doneRef.current) return;
+    doneRef.current = true;
+    const trimmed = value.trim();
+    if (!trimmed || trimmed === entry.name || /[\\/]/.test(trimmed)) {
+      onCancel();
+      return;
+    }
+    onCommit(trimmed);
+  };
+
+  return (
+    <input
+      ref={inputRef}
+      type="text"
+      className="knote-tree-rename-input"
+      data-testid="tree-rename-input"
+      value={value}
+      onClick={(e) => e.stopPropagation()}
+      onChange={(e) => setValue(e.target.value)}
+      onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing) return;
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          e.stopPropagation();
+          finishCommit();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          doneRef.current = true;
+          onCancel();
+        }
+      }}
+      onBlur={() => finishCommit()}
+    />
+  );
+}
+
 function TreeNode({
   entry,
   depth,
@@ -125,9 +233,25 @@ function TreeNode({
   dirtyPaths,
   expandedDirs,
   spaceByDirKey,
+  renamingPath,
+  dragSourceRef,
+  dropTargetDir,
+  setDropTargetDir,
   onToggleDir,
   onSelectNote,
   onToggleSpace,
+  onNewNote,
+  onNewFolder,
+  onNewFile,
+  onStartRename,
+  onCommitRename,
+  onCancelRename,
+  onMoveEntry,
+  onCopyPath,
+  onCopyWikilink,
+  onRevealInFinder,
+  onOpenExternal,
+  onRequestTrash,
 }: {
   entry: TreeEntry;
   depth: number;
@@ -135,17 +259,35 @@ function TreeNode({
   dirtyPaths: Set<string>;
   expandedDirs: Set<string>;
   spaceByDirKey: Map<string, ProjectManifest>;
+  renamingPath: string | null;
+  dragSourceRef: React.MutableRefObject<string | null>;
+  dropTargetDir: string | null;
+  setDropTargetDir: (dir: string | null) => void;
   onToggleDir: (path: string) => void;
   onSelectNote: (path: string, opts?: { split?: boolean }) => void;
   onToggleSpace: (entry: TreeEntry, currentSpace: ProjectManifest | null) => void;
+  onNewNote: (parentDir: string) => void;
+  onNewFolder: (parentDir: string) => void;
+  onNewFile: (parentDir: string) => void;
+  onStartRename: (entry: TreeEntry) => void;
+  onCommitRename: (entry: TreeEntry, nextName: string) => void;
+  onCancelRename: () => void;
+  onMoveEntry: (sourcePath: string, targetDir: string) => void;
+  onCopyPath: (path: string) => void;
+  onCopyWikilink: (entry: TreeEntry) => void;
+  onRevealInFinder: (path: string) => void;
+  onOpenExternal: (path: string) => void;
+  onRequestTrash: (entry: TreeEntry) => void;
 }) {
   const isDir = entry.kind === 'dir';
   const isExpanded = expandedDirs.has(entry.path);
   const isActive = activePath === entry.path;
   const isDirty = dirtyPaths.has(entry.path);
+  const isRenaming = renamingPath === entry.path;
   const directSpace = isDir ? (spaceByDirKey.get(normRelKey(entry.path)) ?? null) : null;
   const repoCount = directSpace?.repos.length ?? 0;
   const warn = directSpace ? hasSpaceWarning(directSpace) : false;
+  const isDropTarget = isDir && dropTargetDir === entry.path;
 
   const displayName =
     entry.kind === 'file' ? entry.name.replace(/\.md$/i, '') : entry.name;
@@ -157,12 +299,24 @@ function TreeNode({
         space={directSpace}
         onToggleSpace={onToggleSpace}
         onOpenNote={onSelectNote}
+        onNewNote={onNewNote}
+        onNewFolder={onNewFolder}
+        onNewFile={onNewFile}
+        onRename={onStartRename}
+        onCopyPath={onCopyPath}
+        onCopyWikilink={onCopyWikilink}
+        onRevealInFinder={onRevealInFinder}
+        onOpenExternal={onOpenExternal}
+        onTrash={onRequestTrash}
       >
-        <button
-          type="button"
+        <div
+          role="button"
+          tabIndex={0}
+          draggable={!isRenaming}
           className="knote-tree-row"
           data-active={isActive}
           data-space={directSpace ? 'true' : undefined}
+          data-drop-target={isDropTarget ? 'true' : undefined}
           data-testid={`tree-item-${entry.path}`}
           style={{ paddingLeft: `${8 + depth * 12}px` }}
           title={
@@ -173,11 +327,60 @@ function TreeNode({
                 : entry.path
           }
           onClick={() => {
+            if (isRenaming) return;
             if (isDir) {
               onToggleDir(entry.path);
             } else {
               onSelectNote(entry.path);
             }
+          }}
+          onKeyDown={(e) => {
+            if (isRenaming) return;
+            if (e.key === 'Enter' && e.target === e.currentTarget) {
+              e.preventDefault();
+              onStartRename(entry);
+            } else if (e.key === ' ' && e.target === e.currentTarget) {
+              e.preventDefault();
+              if (isDir) onToggleDir(entry.path);
+              else onSelectNote(entry.path);
+            }
+          }}
+          onDragStart={(e) => {
+            dragSourceRef.current = entry.path;
+            e.dataTransfer.setData('text/plain', entry.path);
+            e.dataTransfer.effectAllowed = 'move';
+          }}
+          onDragEnd={() => {
+            dragSourceRef.current = null;
+            setDropTargetDir(null);
+          }}
+          onDragOver={(e) => {
+            if (!isDir) return;
+            const src = dragSourceRef.current;
+            if (!canDropIntoDir(src, entry.path)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            e.dataTransfer.dropEffect = 'move';
+            if (dropTargetDir !== entry.path) {
+              setDropTargetDir(entry.path);
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!isDir) return;
+            if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+            if (dropTargetDir === entry.path) {
+              setDropTargetDir(null);
+            }
+          }}
+          onDrop={(e) => {
+            if (!isDir) return;
+            const src = dragSourceRef.current || e.dataTransfer.getData('text/plain');
+            setDropTargetDir(null);
+            dragSourceRef.current = null;
+            if (!canDropIntoDir(src, entry.path)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            onMoveEntry(src, entry.path);
           }}
         >
           {isDir ? (
@@ -211,10 +414,18 @@ function TreeNode({
               {fileIcon(entry.name, isActive)}
             </>
           )}
-          <span className="knote-ellipsis" style={{ flex: 1 }}>
-            {displayName}
-          </span>
-          {directSpace && (
+          {isRenaming ? (
+            <InlineRenameInput
+              entry={entry}
+              onCommit={(nextName) => onCommitRename(entry, nextName)}
+              onCancel={onCancelRename}
+            />
+          ) : (
+            <span className="knote-ellipsis" style={{ flex: 1 }}>
+              {displayName}
+            </span>
+          )}
+          {directSpace && !isRenaming && (
             <span className="knote-space-indicators">
               {repoCount > 0 && (
                 <span className="knote-space-repo-count" title={`关联 ${repoCount} 个代码仓`}>
@@ -241,7 +452,7 @@ function TreeNode({
               />
             </span>
           )}
-          {entry.readonly_protected && !directSpace && (
+          {entry.readonly_protected && !directSpace && !isRenaming && (
             <Lock
               size={11}
               strokeWidth={1.9}
@@ -249,7 +460,7 @@ function TreeNode({
               style={{ flexShrink: 0, color: 'var(--semantic-orange)', opacity: 0.9 }}
             />
           )}
-          {isDirty && (
+          {isDirty && !isRenaming && (
             <span
               aria-label="未保存更改"
               style={{
@@ -261,7 +472,7 @@ function TreeNode({
               }}
             />
           )}
-        </button>
+        </div>
       </FileContextMenu>
 
       {isDir && isExpanded && entry.children && entry.children.length > 0 && (
@@ -275,9 +486,25 @@ function TreeNode({
               dirtyPaths={dirtyPaths}
               expandedDirs={expandedDirs}
               spaceByDirKey={spaceByDirKey}
+              renamingPath={renamingPath}
+              dragSourceRef={dragSourceRef}
+              dropTargetDir={dropTargetDir}
+              setDropTargetDir={setDropTargetDir}
               onToggleDir={onToggleDir}
               onSelectNote={onSelectNote}
               onToggleSpace={onToggleSpace}
+              onNewNote={onNewNote}
+              onNewFolder={onNewFolder}
+              onNewFile={onNewFile}
+              onStartRename={onStartRename}
+              onCommitRename={onCommitRename}
+              onCancelRename={onCancelRename}
+              onMoveEntry={onMoveEntry}
+              onCopyPath={onCopyPath}
+              onCopyWikilink={onCopyWikilink}
+              onRevealInFinder={onRevealInFinder}
+              onOpenExternal={onOpenExternal}
+              onRequestTrash={onRequestTrash}
             />
           ))}
         </div>
@@ -305,10 +532,23 @@ export function Sidebar({
   onOpenGlossary,
   onRefresh,
   onCollapse,
+  onNewNote,
+  onNewFolder,
+  onNewFile,
+  onRenameEntry,
+  onMoveEntry,
+  onCopyPath,
+  onCopyWikilink,
+  onRevealInFinder,
+  onOpenExternal,
+  onRequestTrash,
 }: SidebarProps) {
   const [filter, setFilter] = useState<SidebarFilter>('all');
   const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(new Set());
   const [collapsedSpaces, setCollapsedSpaces] = useState<Set<string>>(new Set());
+  const [renamingPath, setRenamingPath] = useState<string | null>(null);
+  const [dropTargetDir, setDropTargetDir] = useState<string | null>(null);
+  const dragSourceRef = useRef<string | null>(null);
 
   const visibleEntries = useMemo(
     () => entries.filter((e) => e.name !== '.agent-kb'),
@@ -361,6 +601,17 @@ export function Sidebar({
     });
   };
 
+  const handleCommitRename = (entry: TreeEntry, nextName: string) => {
+    setRenamingPath(null);
+    const parent = parentDirOf(entry.path);
+    const nextPath = parent ? `${parent}/${nextName}` : nextName;
+    if (nextPath !== entry.path) {
+      onRenameEntry(entry.path, nextPath);
+    }
+  };
+
+  const targetCreateDir = activePath ? parentDirOf(activePath) : '';
+
   return (
     <aside
       className={`knote-sidebar${collapsed ? ' knote-sidebar-collapsed' : ''}`}
@@ -406,16 +657,26 @@ export function Sidebar({
           </span>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 1 }}>
           <button
             type="button"
             className="knote-btn knote-btn-icon"
-            title="绑定代码仓 / 管理空间"
-            aria-label="绑定项目"
-            data-testid="add-project-binding-btn"
-            onClick={() => onOpenProjectSettings(null)}
+            title="新建笔记 (⌘N)"
+            aria-label="新建笔记"
+            data-testid="new-note-btn"
+            onClick={() => onNewNote(targetCreateDir)}
           >
-            <Plus size={14} strokeWidth={2} />
+            <FilePlus size={14} strokeWidth={1.85} />
+          </button>
+          <button
+            type="button"
+            className="knote-btn knote-btn-icon"
+            title="新建文件夹 (⌘⇧N)"
+            aria-label="新建文件夹"
+            data-testid="new-folder-btn"
+            onClick={() => onNewFolder(targetCreateDir)}
+          >
+            <FolderPlus size={14} strokeWidth={1.85} />
           </button>
           <button
             type="button"
@@ -424,7 +685,7 @@ export function Sidebar({
             aria-label="刷新目录"
             onClick={onRefresh}
           >
-            <RefreshCw size={14} strokeWidth={1.8} />
+            <RefreshCw size={13.5} strokeWidth={1.8} />
           </button>
           <button
             type="button"
@@ -433,16 +694,26 @@ export function Sidebar({
             aria-label="收起侧栏"
             onClick={onCollapse}
           >
-            <PanelLeftClose size={15} strokeWidth={1.75} />
+            <PanelLeftClose size={14.5} strokeWidth={1.75} />
           </button>
         </div>
       </div>
 
       {/* Vault Space Label */}
       <div className="knote-sidebar-vault-row">
-        <span className="knote-ellipsis" title={vaultName}>
+        <span className="knote-ellipsis" title={vaultName} style={{ flex: 1 }}>
           {vaultName || 'Vault'}
         </span>
+        <button
+          type="button"
+          className="knote-btn knote-btn-icon knote-sidebar-bind-btn"
+          title="绑定代码仓 / 管理空间"
+          aria-label="绑定项目"
+          data-testid="add-project-binding-btn"
+          onClick={() => onOpenProjectSettings(null)}
+        >
+          <Plus size={12.5} strokeWidth={2.1} />
+        </button>
       </div>
 
       {/* 0ms Instant Filter Capsule: 全部文件 / ★沉淀空间 (N) */}
@@ -486,174 +757,247 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* Single Obsidian-style Real File Tree */}
-      <nav data-testid="vault-tree" className="knote-sidebar-nav">
-        {loading && visibleEntries.length === 0 ? (
-          <div className="knote-sidebar-empty">正在读取 Vault…</div>
-        ) : filter === 'all' ? (
-          visibleEntries.length === 0 ? (
-            <div className="knote-sidebar-empty">当前 Vault 为空</div>
-          ) : (
-            <div className="knote-nav-section-body">
-              {visibleEntries.map((entry) => (
-                <TreeNode
-                  key={entry.path}
-                  entry={entry}
-                  depth={0}
-                  activePath={activePath}
-                  dirtyPaths={dirtyPaths}
-                  expandedDirs={expandedDirs}
-                  spaceByDirKey={spaceByDirKey}
-                  onToggleDir={handleToggleDir}
-                  onSelectNote={onSelectNote}
-                  onToggleSpace={onToggleSpace}
-                />
-              ))}
+      {/* Single Obsidian-style Real File Tree with blank-area context menu & root drop zone */}
+      <VaultBlankContextMenu
+        onNewNote={onNewNote}
+        onNewFolder={onNewFolder}
+        onNewFile={onNewFile}
+        onRevealVault={() => onRevealInFinder('')}
+      >
+        <nav
+          data-testid="vault-tree"
+          className="knote-sidebar-nav"
+          data-drop-target={dropTargetDir === '' ? 'true' : undefined}
+          onDragOver={(e) => {
+            const src = dragSourceRef.current;
+            if (!canDropIntoDir(src, '')) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'move';
+            if (dropTargetDir !== '') {
+              setDropTargetDir('');
+            }
+          }}
+          onDragLeave={(e) => {
+            if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+            if (dropTargetDir === '') {
+              setDropTargetDir(null);
+            }
+          }}
+          onDrop={(e) => {
+            const src = dragSourceRef.current || e.dataTransfer.getData('text/plain');
+            setDropTargetDir(null);
+            dragSourceRef.current = null;
+            if (!canDropIntoDir(src, '')) return;
+            e.preventDefault();
+            onMoveEntry(src, '');
+          }}
+        >
+          {loading && visibleEntries.length === 0 ? (
+            <div className="knote-sidebar-empty">正在读取 Vault…</div>
+          ) : filter === 'all' ? (
+            visibleEntries.length === 0 ? (
+              <div className="knote-sidebar-empty">当前 Vault 为空</div>
+            ) : (
+              <div className="knote-nav-section-body">
+                {visibleEntries.map((entry) => (
+                  <TreeNode
+                    key={entry.path}
+                    entry={entry}
+                    depth={0}
+                    activePath={activePath}
+                    dirtyPaths={dirtyPaths}
+                    expandedDirs={expandedDirs}
+                    spaceByDirKey={spaceByDirKey}
+                    renamingPath={renamingPath}
+                    dragSourceRef={dragSourceRef}
+                    dropTargetDir={dropTargetDir}
+                    setDropTargetDir={setDropTargetDir}
+                    onToggleDir={handleToggleDir}
+                    onSelectNote={onSelectNote}
+                    onToggleSpace={onToggleSpace}
+                    onNewNote={onNewNote}
+                    onNewFolder={onNewFolder}
+                    onNewFile={onNewFile}
+                    onStartRename={(e) => setRenamingPath(e.path)}
+                    onCommitRename={handleCommitRename}
+                    onCancelRename={() => setRenamingPath(null)}
+                    onMoveEntry={onMoveEntry}
+                    onCopyPath={onCopyPath}
+                    onCopyWikilink={onCopyWikilink}
+                    onRevealInFinder={onRevealInFinder}
+                    onOpenExternal={onOpenExternal}
+                    onRequestTrash={onRequestTrash}
+                  />
+                ))}
+              </div>
+            )
+          ) : projects.length === 0 ? (
+            <div className="knote-sidebar-empty" data-testid="sidebar-spaces-empty">
+              暂无已标记的沉淀空间。
+              <br />
+              在「全部文件」中右键任意文件夹即可设为特殊文件夹。
             </div>
-          )
-        ) : projects.length === 0 ? (
-          <div className="knote-sidebar-empty" data-testid="sidebar-spaces-empty">
-            暂无已标记的沉淀空间。
-            <br />
-            在「全部文件」中右键任意文件夹即可设为特殊文件夹。
-          </div>
-        ) : (
-          <div className="knote-nav-section-body" data-testid="sidebar-spaces-list">
-            {projects.map((space) => {
-              const isExpanded = !collapsedSpaces.has(space.id);
-              const isSelected = activeProjectId === space.id;
-              const isMissing = space.dir_status === 'missing';
-              const dirEntry = isMissing
-                ? null
-                : findNestedEntry(visibleEntries, space.vault_dir);
-              const repoCount = space.repos.length;
-              const warn = hasSpaceWarning(space);
-              const syntheticEntry: TreeEntry = dirEntry ?? {
-                name: space.display_name,
-                path: space.vault_dir,
-                kind: 'dir',
-              };
-              const parentHint = space.vault_dir.includes('/')
-                ? space.vault_dir
-                : null;
+          ) : (
+            <div className="knote-nav-section-body" data-testid="sidebar-spaces-list">
+              {projects.map((space) => {
+                const isExpanded = !collapsedSpaces.has(space.id);
+                const isSelected = activeProjectId === space.id;
+                const isMissing = space.dir_status === 'missing';
+                const dirEntry = isMissing
+                  ? null
+                  : findNestedEntry(visibleEntries, space.vault_dir);
+                const repoCount = space.repos.length;
+                const warn = hasSpaceWarning(space);
+                const syntheticEntry: TreeEntry = dirEntry ?? {
+                  name: space.display_name,
+                  path: space.vault_dir,
+                  kind: 'dir',
+                };
+                const parentHint = space.vault_dir.includes('/')
+                  ? space.vault_dir
+                  : null;
 
-              return (
-                <div key={space.id} className="knote-space-group">
-                  <FileContextMenu
-                    entry={syntheticEntry}
-                    space={space}
-                    onToggleSpace={(_e, cur) => {
-                      if (cur) onRemoveSpaceById(cur.id);
-                    }}
-                    onOpenNote={onSelectNote}
-                  >
-                    <button
-                      type="button"
-                      className="knote-tree-row"
-                      data-active={isSelected && !activePath}
-                      data-space="true"
-                      data-testid={`space-item-${space.vault_dir}`}
-                      title={
-                        isMissing
-                          ? `${space.vault_dir}（原目录已失联）`
-                          : space.vault_dir
-                      }
-                      onClick={() => {
-                        onSelectProject(space.id);
-                        handleToggleSpaceExpand(space.id);
+                return (
+                  <div key={space.id} className="knote-space-group">
+                    <FileContextMenu
+                      entry={syntheticEntry}
+                      space={space}
+                      onToggleSpace={(_e, cur) => {
+                        if (cur) onRemoveSpaceById(cur.id);
                       }}
+                      onOpenNote={onSelectNote}
+                      onNewNote={onNewNote}
+                      onNewFolder={onNewFolder}
+                      onNewFile={onNewFile}
+                      onRename={(e) => setRenamingPath(e.path)}
+                      onCopyPath={onCopyPath}
+                      onRevealInFinder={onRevealInFinder}
+                      onTrash={onRequestTrash}
                     >
-                      <ChevronRight
-                        size={12}
-                        strokeWidth={2}
-                        style={{
-                          flexShrink: 0,
-                          color: 'var(--text-tertiary)',
-                          transform: isExpanded ? 'rotate(90deg)' : 'rotate(0deg)',
+                      <button
+                        type="button"
+                        className="knote-tree-row"
+                        data-active={isSelected && !activePath}
+                        data-space="true"
+                        data-testid={`space-item-${space.vault_dir}`}
+                        title={
+                          isMissing
+                            ? `${space.vault_dir}（原目录已失联）`
+                            : space.vault_dir
+                        }
+                        onClick={() => {
+                          onSelectProject(space.id);
+                          handleToggleSpaceExpand(space.id);
                         }}
-                      />
-                      {isMissing ? (
-                        <AlertTriangle
-                          size={13.5}
-                          strokeWidth={1.9}
-                          style={{ flexShrink: 0, color: 'var(--semantic-orange)' }}
+                      >
+                        <ChevronRight
+                          size={12}
+                          strokeWidth={2}
+                          style={{
+                            flexShrink: 0,
+                            color: 'var(--text-tertiary)',
+                            transform: isExpanded ? 'rotate(90deg)' : 'rotate(0deg)',
+                          }}
                         />
-                      ) : (
-                        <Folder
-                          size={14}
-                          strokeWidth={1.8}
-                          style={{ flexShrink: 0, color: 'var(--accent)' }}
-                        />
-                      )}
-                      <div className="knote-space-row-label">
-                        <span className="knote-ellipsis" style={{ fontWeight: 540 }}>
-                          {space.display_name}
-                        </span>
-                        {parentHint && (
-                          <span className="knote-space-path-hint knote-ellipsis">
-                            {parentHint}
-                          </span>
-                        )}
-                      </div>
-                      <span className="knote-space-indicators">
-                        {repoCount > 0 && (
-                          <span className="knote-space-repo-count">{repoCount}仓</span>
-                        )}
-                        {warn && (
-                          <span
-                            className="knote-sidebar-mini-dot is-warn"
-                            title={isMissing ? '原目录已失联' : '关联代码仓状态异常'}
+                        {isMissing ? (
+                          <AlertTriangle
+                            size={13.5}
+                            strokeWidth={1.9}
+                            style={{ flexShrink: 0, color: 'var(--semantic-orange)' }}
+                          />
+                        ) : (
+                          <Folder
+                            size={14}
+                            strokeWidth={1.8}
+                            style={{ flexShrink: 0, color: 'var(--accent)' }}
                           />
                         )}
-                        <Star
-                          size={11}
-                          strokeWidth={2}
-                          fill="currentColor"
-                          className="knote-space-star"
-                          aria-label="沉淀空间"
-                        />
-                      </span>
-                    </button>
-                  </FileContextMenu>
+                        <div className="knote-space-row-label">
+                          <span className="knote-ellipsis" style={{ fontWeight: 540 }}>
+                            {space.display_name}
+                          </span>
+                          {parentHint && (
+                            <span className="knote-space-path-hint knote-ellipsis">
+                              {parentHint}
+                            </span>
+                          )}
+                        </div>
+                        <span className="knote-space-indicators">
+                          {repoCount > 0 && (
+                            <span className="knote-space-repo-count">{repoCount}仓</span>
+                          )}
+                          {warn && (
+                            <span
+                              className="knote-sidebar-mini-dot is-warn"
+                              title={isMissing ? '原目录已失联' : '关联代码仓状态异常'}
+                            />
+                          )}
+                          <Star
+                            size={11}
+                            strokeWidth={2}
+                            fill="currentColor"
+                            className="knote-space-star"
+                            aria-label="沉淀空间"
+                          />
+                        </span>
+                      </button>
+                    </FileContextMenu>
 
-                  {isExpanded && !isMissing && dirEntry?.children && (
-                    <div className="knote-space-children">
-                      {dirEntry.children.map((child) => (
-                        <TreeNode
-                          key={child.path}
-                          entry={child}
-                          depth={1}
-                          activePath={activePath}
-                          dirtyPaths={dirtyPaths}
-                          expandedDirs={expandedDirs}
-                          spaceByDirKey={spaceByDirKey}
-                          onToggleDir={handleToggleDir}
-                          onSelectNote={onSelectNote}
-                          onToggleSpace={onToggleSpace}
-                        />
-                      ))}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
+                    {isExpanded && !isMissing && dirEntry?.children && (
+                      <div className="knote-space-children">
+                        {dirEntry.children.map((child) => (
+                          <TreeNode
+                            key={child.path}
+                            entry={child}
+                            depth={1}
+                            activePath={activePath}
+                            dirtyPaths={dirtyPaths}
+                            expandedDirs={expandedDirs}
+                            spaceByDirKey={spaceByDirKey}
+                            renamingPath={renamingPath}
+                            dragSourceRef={dragSourceRef}
+                            dropTargetDir={dropTargetDir}
+                            setDropTargetDir={setDropTargetDir}
+                            onToggleDir={handleToggleDir}
+                            onSelectNote={onSelectNote}
+                            onToggleSpace={onToggleSpace}
+                            onNewNote={onNewNote}
+                            onNewFolder={onNewFolder}
+                            onNewFile={onNewFile}
+                            onStartRename={(e) => setRenamingPath(e.path)}
+                            onCommitRename={handleCommitRename}
+                            onCancelRename={() => setRenamingPath(null)}
+                            onMoveEntry={onMoveEntry}
+                            onCopyPath={onCopyPath}
+                            onCopyWikilink={onCopyWikilink}
+                            onRevealInFinder={onRevealInFinder}
+                            onOpenExternal={onOpenExternal}
+                            onRequestTrash={onRequestTrash}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
 
-        <div className="knote-sidebar-divider" />
-        <button
-          type="button"
-          className="knote-tree-row knote-glossary-nav-btn"
-          data-active={glossaryOpen}
-          data-testid="open-glossary-btn"
-          onClick={onOpenGlossary}
-        >
-          <Tag size={14} strokeWidth={1.85} style={{ flexShrink: 0, color: 'var(--accent)' }} />
-          <span className="knote-ellipsis" style={{ flex: 1, fontWeight: 520 }}>
-            术语纠偏表
-          </span>
-        </button>
-      </nav>
+          <div className="knote-sidebar-divider" />
+          <button
+            type="button"
+            className="knote-tree-row knote-glossary-nav-btn"
+            data-active={glossaryOpen}
+            data-testid="open-glossary-btn"
+            onClick={onOpenGlossary}
+          >
+            <Tag size={14} strokeWidth={1.85} style={{ flexShrink: 0, color: 'var(--accent)' }} />
+            <span className="knote-ellipsis" style={{ flex: 1, fontWeight: 520 }}>
+              术语纠偏表
+            </span>
+          </button>
+        </nav>
+      </VaultBlankContextMenu>
 
       {/* Bottom Status Footer */}
       <div

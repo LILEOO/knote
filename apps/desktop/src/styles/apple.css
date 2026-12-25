@@ -4469,3 +4469,273 @@ html:not(.is-tauri) .knote-titlebar-drag {
   font-size: 13px;
   color: var(--text-tertiary);
 }
+
+/* Task 2: Context menu separators & danger item, inline rename, drag-drop highlight */
+.knote-context-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--hairline);
+}
+
+.knote-context-menu-item.is-danger {
+  color: var(--semantic-red);
+}
+
+.knote-context-menu-item.is-danger[data-highlighted] {
+  background: rgba(255, 59, 48, 0.12);
+  color: var(--semantic-red);
+}
+
+.knote-sidebar-bind-btn {
+  width: 20px;
+  height: 20px;
+  opacity: 0.68;
+}
+
+.knote-sidebar-bind-btn:hover {
+  opacity: 1;
+}
+
+.knote-tree-rename-input {
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1.5px solid var(--accent);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  outline: none;
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.knote-tree-row[data-drop-target="true"] {
+  background: var(--accent-soft) !important;
+  outline: 1.5px solid var(--accent);
+  outline-offset: -1.5px;
+  color: var(--accent);
+}
+
+.knote-sidebar-nav[data-drop-target="true"] {
+  outline: 1.5px dashed var(--accent);
+  outline-offset: -4px;
+  background: rgba(0, 122, 255, 0.04);
+}
+
+/* Editor H1 inline rename */
+.knote-note-title-editable {
+  cursor: text;
+  border-radius: 6px;
+  transition: background-color 120ms var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .knote-note-title-editable:hover {
+    background: var(--bg-hover);
+  }
+}
+
+.knote-note-title-input {
+  width: 100%;
+  margin: 0 0 8px;
+  padding: 0 4px;
+  margin-left: -4px;
+  border: 1.5px solid var(--accent);
+  border-radius: 7px;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-display);
+  font-size: 21px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  line-height: 1.3;
+  outline: none;
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+/* Non-error status/warning notice banner */
+.knote-notice-banner {
+  margin: 12px 24px 0;
+  padding: 9px 14px;
+  border-radius: 12px;
+  background: rgba(0, 122, 255, 0.08);
+  border: 1px solid rgba(0, 122, 255, 0.22);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  line-height: 1.45;
+}
+
+/* File action dialog (new note/folder/file & trash confirm) */
+.knote-file-dialog {
+  width: min(400px, calc(100vw - 32px));
+  padding: 18px 20px 16px;
+  border-radius: 16px;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.24);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.knote-file-dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.knote-file-dialog-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 640;
+  color: var(--text-primary);
+}
+
+.knote-file-dialog-desc {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--text-primary);
+}
+
+.knote-file-dialog-path {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  padding: 6px 10px;
+  word-break: break-all;
+}
+
+.knote-file-dialog-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: rgba(255, 149, 0, 0.12);
+  border: 1px solid rgba(255, 149, 0, 0.28);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  line-height: 1.48;
+}
+
+.knote-file-dialog-error {
+  font-size: 12.5px;
+  color: var(--semantic-red);
+  background: rgba(255, 59, 48, 0.08);
+  border-radius: 8px;
+  padding: 7px 10px;
+}
+
+.knote-file-dialog-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+/* Binary file detail card */
+.knote-binary-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 36px 24px;
+  background: var(--bg-canvas);
+}
+
+.knote-binary-card {
+  width: min(460px, 100%);
+  padding: 30px 28px;
+  border-radius: 18px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+}
+
+.knote-binary-icon {
+  width: 58px;
+  height: 58px;
+  border-radius: 16px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.knote-binary-title {
+  margin: 2px 0 0;
+  font-family: var(--font-display);
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.knote-binary-meta {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.knote-binary-path {
+  max-width: 100%;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  background: var(--bg-canvas);
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  padding: 5px 10px;
+  word-break: break-all;
+  user-select: all;
+}
+
+.knote-binary-hint {
+  margin: 2px 0 4px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.knote-binary-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.knote-binary-notice {
+  width: 100%;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  background: var(--accent-soft);
+  border-radius: 9px;
+  padding: 7px 11px;
+}

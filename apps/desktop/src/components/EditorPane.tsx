@@ -33,6 +33,7 @@ interface EditorPaneProps {
   onChangeDraft: (next: string) => void;
   onSave: () => void;
   onReloadFromDisk: () => void;
+  onRenameTitle?: (nextTitle: string) => void;
   onOpenTarget: (rawTarget: string, opts: { split: boolean }) => void;
   onAttachmentError: (msg: string) => void;
   onRegisterAttachmentTrigger?: (fn: ((file: File) => void) | null) => void;
@@ -135,17 +136,22 @@ export function EditorPane({
   onChangeDraft,
   onSave,
   onReloadFromDisk,
+  onRenameTitle,
   onOpenTarget,
   onAttachmentError,
   onRegisterAttachmentTrigger,
 }: EditorPaneProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const titleCommitDoneRef = useRef(false);
   const themeCompartmentRef = useRef(new Compartment());
   const richCompartmentRef = useRef(new Compartment());
   const audioSyncCompartmentRef = useRef(new Compartment());
   const seekSeqRef = useRef(0);
   const [seekRequest, setSeekRequest] = useState<{ sec: number; seq: number } | null>(null);
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState('');
 
   const parsedFrontmatter = useMemo(() => parseFrontmatterDraft(draft), [draft]);
   const audioRefPath = useMemo(() => {
@@ -181,7 +187,19 @@ export function EditorPane({
 
   useEffect(() => {
     setSeekRequest(null);
+    setEditingTitle(false);
   }, [doc?.path]);
+
+  useEffect(() => {
+    if (!editingTitle) return;
+    const raf = requestAnimationFrame(() => {
+      const el = titleInputRef.current;
+      if (!el) return;
+      el.focus();
+      el.select();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [editingTitle]);
 
   const richOptions = () => ({
     getActivePath: () => activePathRef.current,
@@ -432,21 +450,67 @@ export function EditorPane({
 
       <div className="knote-editor-scroll">
         <div className="knote-editor-column">
-          <h1
-            data-testid={readOnly ? 'split-note-title' : 'note-title'}
-            style={{
-              margin: '0 0 8px',
-              fontFamily: 'var(--font-display)',
-              fontSize: 21,
-              fontWeight: 650,
-              letterSpacing: '-0.02em',
-              lineHeight: 1.3,
-              color: 'var(--text-primary)',
-              wordBreak: 'break-word',
-            }}
-          >
-            {fileTitleFromPath(doc.path)}
-          </h1>
+          {!readOnly && editingTitle ? (
+            <input
+              ref={titleInputRef}
+              type="text"
+              className="knote-note-title-input"
+              data-testid="note-title-input"
+              value={titleDraft}
+              aria-label="重命名文件"
+              onChange={(e) => setTitleDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing) return;
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  if (titleCommitDoneRef.current) return;
+                  titleCommitDoneRef.current = true;
+                  const next = titleDraft.trim();
+                  setEditingTitle(false);
+                  if (next && next !== fileTitleFromPath(doc.path) && !/[\\/]/.test(next)) {
+                    onRenameTitle?.(next);
+                  }
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  titleCommitDoneRef.current = true;
+                  setEditingTitle(false);
+                }
+              }}
+              onBlur={() => {
+                if (titleCommitDoneRef.current) return;
+                titleCommitDoneRef.current = true;
+                const next = titleDraft.trim();
+                setEditingTitle(false);
+                if (next && next !== fileTitleFromPath(doc.path) && !/[\\/]/.test(next)) {
+                  onRenameTitle?.(next);
+                }
+              }}
+            />
+          ) : (
+            <h1
+              data-testid={readOnly ? 'split-note-title' : 'note-title'}
+              className={!readOnly && onRenameTitle ? 'knote-note-title-editable' : undefined}
+              title={!readOnly && onRenameTitle ? '点击重命名文件' : undefined}
+              onClick={() => {
+                if (readOnly || !onRenameTitle) return;
+                titleCommitDoneRef.current = false;
+                setTitleDraft(fileTitleFromPath(doc.path));
+                setEditingTitle(true);
+              }}
+              style={{
+                margin: '0 0 8px',
+                fontFamily: 'var(--font-display)',
+                fontSize: 21,
+                fontWeight: 650,
+                letterSpacing: '-0.02em',
+                lineHeight: 1.3,
+                color: 'var(--text-primary)',
+                wordBreak: 'break-word',
+              }}
+            >
+              {fileTitleFromPath(doc.path)}
+            </h1>
+          )}
 
           <div className="knote-note-meta">
             <span className="knote-pill" data-testid={readOnly ? undefined : 'note-sha'}>

@@ -23,6 +23,19 @@ export interface NoteDocument {
   readonly_protected: boolean;
 }
 
+export interface MoveOpResult {
+  from: string;
+  to: string;
+  relinked_files: string[];
+  warnings: ProposalWarning[];
+  updated_spaces: string[];
+}
+
+export interface TrashOpResult {
+  path: string;
+  removed_spaces: string[];
+}
+
 export interface HealthInfo {
   ok: boolean;
   pid: number;
@@ -718,6 +731,73 @@ export const coreClient = {
         expected_sha256: expectedSha256,
       }),
     });
+  },
+
+  async createFolder(path: string): Promise<string> {
+    if (isTauriRuntime()) {
+      return invokeCore<string>('vault_create_folder', { path });
+    }
+    const res = await httpRequest<{ path: string }>('/api/v1/vault/folder', {
+      method: 'POST',
+      headers: { 'X-Knote-Caller': 'human' },
+      body: JSON.stringify({ path }),
+    });
+    return res.path;
+  },
+
+  async createFileHuman(path: string, content = ''): Promise<NoteDocument> {
+    if (isTauriRuntime()) {
+      return invokeCore<NoteDocument>('vault_create_file_human', { path, content });
+    }
+    return httpRequest<NoteDocument>('/api/v1/vault/file', {
+      method: 'POST',
+      headers: { 'X-Knote-Caller': 'human' },
+      body: JSON.stringify({ path, content }),
+    });
+  },
+
+  async renameOrMove(from: string, to: string): Promise<MoveOpResult> {
+    if (isTauriRuntime()) {
+      return invokeCore<MoveOpResult>('vault_rename_or_move', { from, to });
+    }
+    return httpRequest<MoveOpResult>('/api/v1/vault/move', {
+      method: 'POST',
+      headers: { 'X-Knote-Caller': 'human' },
+      body: JSON.stringify({ from, to }),
+    });
+  },
+
+  async trashItem(path: string): Promise<TrashOpResult> {
+    if (isTauriRuntime()) {
+      return invokeCore<TrashOpResult>('vault_trash_item', { path });
+    }
+    return httpRequest<TrashOpResult>('/api/v1/vault/trash', {
+      method: 'POST',
+      headers: { 'X-Knote-Caller': 'human' },
+      body: JSON.stringify({ path }),
+    });
+  },
+
+  async revealInFinder(path: string): Promise<void> {
+    if (!isTauriRuntime()) {
+      throw new CoreApiError(
+        '「在 Finder 中显示」仅在 Knote 桌面端（Tauri）可用。',
+        0,
+        'desktop_only',
+      );
+    }
+    await invokeCore<void>('vault_reveal_in_finder', { path });
+  },
+
+  async openExternal(path: string): Promise<void> {
+    if (!isTauriRuntime()) {
+      throw new CoreApiError(
+        '「用系统默认应用打开」仅在 Knote 桌面端（Tauri）可用。',
+        0,
+        'desktop_only',
+      );
+    }
+    await invokeCore<void>('vault_open_external', { path });
   },
 
   async search(

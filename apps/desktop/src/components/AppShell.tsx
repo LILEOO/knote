@@ -45,6 +45,8 @@ import { EditorPane } from './EditorPane';
 import { CommandPalette } from './CommandPalette';
 import { ImageViewer } from './ImageViewer';
 import { PdfViewer } from './PdfViewer';
+import { BinaryFileView } from './BinaryFileView';
+import { FileActionDialog, type FileActionDialogState } from './FileActionDialog';
 import { ProposalWorkbench } from './ProposalWorkbench';
 import { RightContextRail } from './RightContextRail';
 import { WelcomePane } from './WelcomePane';
@@ -70,6 +72,54 @@ function isPdfPath(path: string): boolean {
 
 function isImagePath(path: string): boolean {
   return /\.(png|jpe?g|gif|webp|svg|bmp|ico)$/i.test(path);
+}
+
+const EDITABLE_TEXT_EXT_RE =
+  /\.(md|markdown|txt|json|ya?ml|toml|csv|tsv|html?|css|scss|less|js|jsx|mjs|cjs|ts|tsx|py|rs|go|java|c|h|cc|cpp|hpp|swift|kt|sh|zsh|bash|sql|xml|ini|conf|cfg|log|env|gitignore|diff|patch)$/i;
+
+function isEditableTextPath(path: string): boolean {
+  const name = path.split('/').pop() ?? path;
+  if (EDITABLE_TEXT_EXT_RE.test(name)) return true;
+  if (/^(Makefile|Dockerfile|LICENSE|README|CHANGELOG)$/i.test(name)) return true;
+  return false;
+}
+
+function isBinaryPath(path: string): boolean {
+  return !isPdfPath(path) && !isImagePath(path) && !isEditableTextPath(path);
+}
+
+function parentDirOf(relPath: string): string {
+  const idx = relPath.lastIndexOf('/');
+  return idx === -1 ? '' : relPath.slice(0, idx);
+}
+
+function remapMovedPath(path: string, fromPath: string, toPath: string): string {
+  const normP = normRelKey(path);
+  const normF = normRelKey(fromPath);
+  if (normP === normF) return toPath;
+  if (normP.startsWith(`${normF}/`)) {
+    const fromSegs = fromPath.split('/').filter(Boolean).length;
+    const rest = path.split('/').filter(Boolean).slice(fromSegs).join('/');
+    return `${toPath}/${rest}`;
+  }
+  return path;
+}
+
+function isSameOrChildPath(path: string, target: string): boolean {
+  const normP = normRelKey(path);
+  const normT = normRelKey(target);
+  return normP === normT || normP.startsWith(`${normT}/`);
+}
+
+function findTreeEntry(entries: TreeEntry[], target: string): TreeEntry | null {
+  for (const entry of entries) {
+    if (entry.path === target) return entry;
+    if (entry.kind === 'dir' && entry.children) {
+      const found = findTreeEntry(entry.children, target);
+      if (found) return found;
+    }
+  }
+  return null;
 }
 
 function normRelKey(s: string): string {
@@ -164,10 +214,16 @@ export function AppShell() {
   const [loadingTree, setLoadingTree] = useState(true);
   const [entries, setEntries] = useState<TreeEntry[]>([]);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [noticeBanner, setNoticeBanner] = useState<string | null>(null);
+  const [fileDialog, setFileDialog] = useState<FileActionDialogState | null>(null);
+  const [fileDialogBusy, setFileDialogBusy] = useState(false);
+  const [fileDialogError, setFileDialogError] = useState<string | null>(null);
 
   const [tabs, setTabs] = useState<string[]>([]);
   const [activePath, setActivePath] = useState<string | null>(null);
   const [activePdfPath, setActivePdfPath] = useState<string | null>(null);
+  const [activeBinaryPath, setActiveBinaryPath] = useState<string | null>(null);
+  const [binaryNotice, setBinaryNotice] = useState<string | null>(null);
   const [splitPath, setSplitPath] = useState<string | null>(null);
   const [splitDoc, setSplitDoc] = useState<NoteDocument | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -241,7 +297,11 @@ export function AppShell() {
     [entries],
   );
 
-  const currentDisplayPath = activePdfPath ?? activeDoc?.path ?? null;
+  const currentDisplayPath = activeBinaryPath ?? activePdfPath ?? activeDoc?.path ?? null;
+  const activeBinaryEntry = useMemo(
+    () => (activeBinaryPath ? findTreeEntry(entries, activeBinaryPath) : null),
+    [entries, activeBinaryPath],
+  );
 
   const activeProject = useMemo(() => {
     if (projects.length === 0 || glossaryViewOpen) return null;
@@ -307,7 +367,7 @@ export function AppShell() {
   }, []);
 
   useEffect(() => {
-    if (!splitPath || isPdfPath(splitPath) || isImagePath(splitPath)) {
+    if (!splitPath || isPdfPath(splitPath) || isImagePath(splitPath) || isBinaryPath(splitPath)) {
       setSplitDoc(null);
       return;
     }
@@ -423,6 +483,8 @@ export function AppShell() {
           draftRef.current = '';
           setActiveDoc(null);
           setDraft('');
+          setActiveBinaryPath(null);
+          setBinaryNotice(null);
           setActivePdfPath(path);
           setActivePath(path);
           setGlossaryViewOpen(false);
@@ -450,8 +512,51 @@ export function AppShell() {
         return true;
       }
 
+      if (isBinaryPath(path)) {
+        const seq = ++openSeqRef.current;
+        pendingNavRef.current = true;
+        try {
+          while (inFlightSaveRef.current?.epoch === docEpochRef.current || isBufferDirty()) {
+            const ok = await handleSave();
+            if (openSeqRef.current !== seq) return false;
+            if (!ok) {
+              pendingNavRef.current = false;
+              return false;
+            }
+          }
+          docEpochRef.current += 1;
+          inFlightSaveRef.current = null;
+          setSaving(false);
+          activeDocRef.current = null;
+          draftRef.current = '';
+          setActiveDoc(null);
+          setDraft('');
+          setActivePdfPath(null);
+          setActiveBinaryPath(path);
+          setBinaryNotice(null);
+          setActivePath(path);
+          setGlossaryViewOpen(false);
+          setErrorBanner(null);
+          setConflictMessage(null);
+          setSaveBadge('idle');
+          addTab(path);
+          pendingNavRef.current = false;
+          try {
+            window.sessionStorage.setItem('knote.last_note', path);
+          } catch {
+            // Ignore storage error.
+          }
+          return true;
+        } catch (err) {
+          if (openSeqRef.current !== seq) return false;
+          pendingNavRef.current = false;
+          setErrorBanner(err instanceof Error ? err.message : '打开文件失败');
+          return false;
+        }
+      }
+
       const current = activeDocRef.current;
-      if (!forceReload && current?.path === path && !activePdfPath) {
+      if (!forceReload && current?.path === path && !activePdfPath && !activeBinaryPath) {
         openSeqRef.current += 1;
         pendingNavRef.current = false;
         addTab(path);
@@ -493,6 +598,8 @@ export function AppShell() {
         draftRef.current = normalized.text;
         eolRef.current = normalized.eol;
         setActivePdfPath(null);
+        setActiveBinaryPath(null);
+        setBinaryNotice(null);
         setActivePath(doc.path);
         setActiveDoc(doc);
         setDraft(normalized.text);
@@ -521,7 +628,7 @@ export function AppShell() {
         return false;
       }
     },
-    [handleSave, isBufferDirty, addTab, activePdfPath],
+    [handleSave, isBufferDirty, addTab, activePdfPath, activeBinaryPath],
   );
 
   const closeTab = useCallback(
@@ -548,6 +655,8 @@ export function AppShell() {
           draftRef.current = '';
           setActiveDoc(null);
           setActivePdfPath(null);
+          setActiveBinaryPath(null);
+          setBinaryNotice(null);
           setActivePath(null);
           setDraft('');
           setSaveBadge('idle');
@@ -811,6 +920,7 @@ export function AppShell() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
       if (e.key === 'Escape' && proposalsOpen && !paletteOpen) {
         e.preventDefault();
         setProposalsOpen(false);
@@ -822,7 +932,17 @@ export function AppShell() {
         return;
       }
       if (e.defaultPrevented) return;
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        const dir = currentDisplayPath ? parentDirOf(currentDisplayPath) : '';
+        setFileDialogError(null);
+        setFileDialog({ kind: e.shiftKey ? 'new_folder' : 'new_note', parentDir: dir });
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'w') {
+        if (currentDisplayPath) {
+          e.preventDefault();
+          void closeTab(currentDisplayPath);
+        }
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
         e.preventDefault();
         toggleLeftSidebar();
       } else if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
@@ -835,7 +955,15 @@ export function AppShell() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleSave, proposalsOpen, paletteOpen, toggleLeftSidebar, toggleRightRail]);
+  }, [
+    handleSave,
+    proposalsOpen,
+    paletteOpen,
+    toggleLeftSidebar,
+    toggleRightRail,
+    currentDisplayPath,
+    closeTab,
+  ]);
 
   const handleApproveProposal = useCallback(
     async (id: string) => {
@@ -967,6 +1095,286 @@ export function AppShell() {
     [refreshProjects, selectedProjectId],
   );
 
+  const openCreateDialog = useCallback(
+    (kind: 'new_note' | 'new_folder' | 'new_file', parentDir: string) => {
+      setFileDialogError(null);
+      setFileDialog({ kind, parentDir });
+    },
+    [],
+  );
+
+  const handleSubmitCreate = useCallback(
+    async (
+      kind: 'new_note' | 'new_folder' | 'new_file',
+      parentDir: string,
+      rawName: string,
+    ) => {
+      const cleanName = rawName.trim().replace(/^\/+|\/+$/g, '');
+      if (!cleanName || cleanName === '.' || cleanName.includes('..')) {
+        setFileDialogError('名称无效，请勿包含 .. 或留空');
+        return;
+      }
+      let finalName = cleanName;
+      if (kind === 'new_note' && !/\.(md|markdown)$/i.test(finalName)) {
+        finalName = `${finalName}.md`;
+      }
+      const relPath = parentDir ? `${parentDir}/${finalName}` : finalName;
+
+      setFileDialogBusy(true);
+      setFileDialogError(null);
+      try {
+        if (kind === 'new_folder') {
+          await coreClient.createFolder(relPath);
+          setFileDialog(null);
+          await refreshTree(false);
+          setNoticeBanner(`已新建文件夹：${relPath}`);
+        } else {
+          const title = finalName.replace(/\.(md|markdown)$/i, '');
+          const initialContent =
+            kind === 'new_note'
+              ? `# ${title}\n\n`
+              : finalName.toLowerCase().endsWith('.json')
+                ? '{\n  \n}\n'
+                : '';
+          const doc = await coreClient.createFileHuman(relPath, initialContent);
+          setFileDialog(null);
+          await refreshTree(false);
+          setRefreshLinksTick((t) => t + 1);
+          setGlossaryViewOpen(false);
+          await openNote(doc.path, { forceReload: true });
+        }
+      } catch (err) {
+        setFileDialogError(err instanceof Error ? err.message : '创建失败');
+      } finally {
+        setFileDialogBusy(false);
+      }
+    },
+    [refreshTree, openNote],
+  );
+
+  const handleRenameOrMove = useCallback(
+    async (fromPath: string, toPath: string) => {
+      if (fromPath === toPath) return;
+      try {
+        // Flush any dirty edit on the active note before moving it (or its parent folder).
+        if (activeDocRef.current && isSameOrChildPath(activeDocRef.current.path, fromPath)) {
+          while (inFlightSaveRef.current?.epoch === docEpochRef.current || isBufferDirty()) {
+            const ok = await handleSave();
+            if (!ok) return;
+          }
+        }
+
+        setErrorBanner(null);
+        const res = await coreClient.renameOrMove(fromPath, toPath);
+
+        setTabs((prev) => prev.map((p) => remapMovedPath(p, res.from, res.to)));
+        if (splitPath && isSameOrChildPath(splitPath, res.from)) {
+          setSplitPath(remapMovedPath(splitPath, res.from, res.to));
+        }
+        if (activePdfPath && isSameOrChildPath(activePdfPath, res.from)) {
+          setActivePdfPath(remapMovedPath(activePdfPath, res.from, res.to));
+        }
+        if (activeBinaryPath && isSameOrChildPath(activeBinaryPath, res.from)) {
+          setActiveBinaryPath(remapMovedPath(activeBinaryPath, res.from, res.to));
+        }
+        if (activePath && isSameOrChildPath(activePath, res.from)) {
+          setActivePath(remapMovedPath(activePath, res.from, res.to));
+        }
+        try {
+          const lastNote = window.sessionStorage.getItem('knote.last_note');
+          if (lastNote && isSameOrChildPath(lastNote, res.from)) {
+            window.sessionStorage.setItem(
+              'knote.last_note',
+              remapMovedPath(lastNote, res.from, res.to),
+            );
+          }
+        } catch {
+          // Ignore storage error.
+        }
+
+        await refreshTree(false);
+        await refreshProjects();
+        setRefreshLinksTick((t) => t + 1);
+
+        const current = activeDocRef.current;
+        if (current && isSameOrChildPath(current.path, res.from)) {
+          const nextPath = remapMovedPath(current.path, res.from, res.to);
+          await openNote(nextPath, { forceReload: true });
+        } else if (current && res.relinked_files.includes(current.path) && !isBufferDirty()) {
+          await openNote(current.path, { forceReload: true });
+        }
+
+        if (res.warnings.length > 0) {
+          setNoticeBanner(res.warnings.map((w) => w.message).join('；'));
+        } else if (res.relinked_files.length > 0) {
+          setNoticeBanner(
+            `已移动至 ${res.to}，并自动更新 ${res.relinked_files.length} 处双链引用`,
+          );
+        } else {
+          setNoticeBanner(`已重命名 / 移动至 ${res.to}`);
+        }
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : '移动或重命名失败');
+      }
+    },
+    [
+      handleSave,
+      isBufferDirty,
+      splitPath,
+      activePdfPath,
+      activeBinaryPath,
+      activePath,
+      refreshTree,
+      refreshProjects,
+      openNote,
+    ],
+  );
+
+  const handleMoveEntry = useCallback(
+    (sourcePath: string, targetDir: string) => {
+      const name = sourcePath.split('/').pop() ?? sourcePath;
+      const destPath = targetDir ? `${targetDir}/${name}` : name;
+      void handleRenameOrMove(sourcePath, destPath);
+    },
+    [handleRenameOrMove],
+  );
+
+  const handleRenameActiveTitle = useCallback(
+    (nextTitle: string) => {
+      const doc = activeDocRef.current;
+      if (!doc) return;
+      const trimmed = nextTitle.trim();
+      if (!trimmed || /[\\/]/.test(trimmed)) return;
+      const parent = parentDirOf(doc.path);
+      const oldName = doc.path.split('/').pop() ?? doc.path;
+      const mdExtMatch = oldName.match(/\.(md|markdown)$/i);
+      const finalName =
+        mdExtMatch && !/\.(md|markdown)$/i.test(trimmed)
+          ? `${trimmed}${mdExtMatch[0]}`
+          : trimmed;
+      const nextPath = parent ? `${parent}/${finalName}` : finalName;
+      if (nextPath !== doc.path) {
+        void handleRenameOrMove(doc.path, nextPath);
+      }
+    },
+    [handleRenameOrMove],
+  );
+
+  const handleRequestTrash = useCallback(
+    (entry: TreeEntry) => {
+      const affectedSpaces = projects.filter((p) => isSameOrChildPath(p.vault_dir, entry.path));
+      setFileDialogError(null);
+      setFileDialog({ kind: 'trash_confirm', entry, affectedSpaces });
+    },
+    [projects],
+  );
+
+  const handleConfirmTrash = useCallback(
+    async (entry: TreeEntry) => {
+      setFileDialogBusy(true);
+      setFileDialogError(null);
+      try {
+        const res = await coreClient.trashItem(entry.path);
+        setFileDialog(null);
+
+        const nextTabs = tabs.filter((p) => !isSameOrChildPath(p, res.path));
+        setTabs(nextTabs);
+        if (splitPath && isSameOrChildPath(splitPath, res.path)) {
+          setSplitPath(null);
+        }
+        if (selectedProjectId && res.removed_spaces.includes(selectedProjectId)) {
+          setSelectedProjectId(null);
+        }
+
+        const activeWasTrashed = activePath !== null && isSameOrChildPath(activePath, res.path);
+        if (activeWasTrashed) {
+          docEpochRef.current += 1;
+          inFlightSaveRef.current = null;
+          setSaving(false);
+          activeDocRef.current = null;
+          draftRef.current = '';
+          setActiveDoc(null);
+          setActivePdfPath(null);
+          setActiveBinaryPath(null);
+          setBinaryNotice(null);
+          setActivePath(null);
+          setDraft('');
+          setSaveBadge('idle');
+          setConflictMessage(null);
+          const fallback = nextTabs[nextTabs.length - 1] ?? null;
+          if (fallback) {
+            void openNote(fallback, { forceReload: true });
+          }
+        }
+
+        await refreshTree(false);
+        await refreshProjects();
+        setRefreshLinksTick((t) => t + 1);
+        setNoticeBanner(
+          res.removed_spaces.length > 0
+            ? `已移入废纸篓，并清理 ${res.removed_spaces.length} 个沉淀空间配置`
+            : `已移入废纸篓：${res.path}`,
+        );
+      } catch (err) {
+        setFileDialogError(err instanceof Error ? err.message : '移入废纸篓失败');
+      } finally {
+        setFileDialogBusy(false);
+      }
+    },
+    [tabs, splitPath, selectedProjectId, activePath, openNote, refreshTree, refreshProjects],
+  );
+
+  const handleCopyText = useCallback(async (text: string, label: string) => {
+    try {
+      await navigator.clipboard?.writeText(text);
+    } catch {
+      // Clipboard API may be unavailable in restricted contexts; still surface copied value.
+    }
+    setNoticeBanner(`已复制${label}：${text}`);
+  }, []);
+
+  const handleCopyWikilink = useCallback(
+    (entry: TreeEntry) => {
+      const target = entry.path.replace(/\.(md|markdown)$/i, '');
+      void handleCopyText(`[[${target}]]`, '双链');
+    },
+    [handleCopyText],
+  );
+
+  const handleRevealInFinder = useCallback(async (path: string, fromBinaryCard = false) => {
+    try {
+      await coreClient.revealInFinder(path);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '在 Finder 中显示失败';
+      if (err instanceof CoreApiError && err.code === 'desktop_only') {
+        if (fromBinaryCard) {
+          setBinaryNotice(msg);
+        } else {
+          setNoticeBanner(msg);
+        }
+      } else {
+        setErrorBanner(msg);
+      }
+    }
+  }, []);
+
+  const handleOpenExternal = useCallback(async (path: string, fromBinaryCard = false) => {
+    try {
+      await coreClient.openExternal(path);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '用系统默认应用打开失败';
+      if (err instanceof CoreApiError && err.code === 'desktop_only') {
+        if (fromBinaryCard) {
+          setBinaryNotice(msg);
+        } else {
+          setNoticeBanner(msg);
+        }
+      } else {
+        setErrorBanner(msg);
+      }
+    }
+  }, []);
+
   const breadcrumbParts = glossaryViewOpen
     ? ['术语纠偏表']
     : currentDisplayPath
@@ -1022,6 +1430,16 @@ export function AppShell() {
             onOpenGlossary={() => setGlossaryViewOpen(true)}
             onRefresh={() => void refreshTree(false)}
             onCollapse={toggleLeftSidebar}
+            onNewNote={(dir) => openCreateDialog('new_note', dir)}
+            onNewFolder={(dir) => openCreateDialog('new_folder', dir)}
+            onNewFile={(dir) => openCreateDialog('new_file', dir)}
+            onRenameEntry={(from, to) => void handleRenameOrMove(from, to)}
+            onMoveEntry={handleMoveEntry}
+            onCopyPath={(p) => void handleCopyText(p, '路径')}
+            onCopyWikilink={handleCopyWikilink}
+            onRevealInFinder={(p) => void handleRevealInFinder(p)}
+            onOpenExternal={(p) => void handleOpenExternal(p)}
+            onRequestTrash={handleRequestTrash}
           />
         </Panel>
 
@@ -1338,6 +1756,24 @@ export function AppShell() {
           </div>
         )}
 
+        {noticeBanner && (
+          <div
+            role="status"
+            data-testid="notice-banner"
+            className="knote-notice-banner"
+          >
+            <span>{noticeBanner}</span>
+            <button
+              type="button"
+              className="knote-btn knote-btn-icon"
+              aria-label="关闭提示"
+              onClick={() => setNoticeBanner(null)}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
+
         <div className={`knote-workspace-panes${splitPath && !glossaryViewOpen ? ' is-split' : ''}`}>
           <div className="knote-pane-primary">
             {glossaryViewOpen ? (
@@ -1351,6 +1787,15 @@ export function AppShell() {
               />
             ) : activePdfPath ? (
               <PdfViewer path={activePdfPath} />
+            ) : activeBinaryPath ? (
+              <BinaryFileView
+                path={activeBinaryPath}
+                sizeBytes={activeBinaryEntry?.size_bytes}
+                modifiedMs={activeBinaryEntry?.modified_ms}
+                notice={binaryNotice}
+                onOpenExternal={(p) => void handleOpenExternal(p, true)}
+                onRevealInFinder={(p) => void handleRevealInFinder(p, true)}
+              />
             ) : !activeDoc ? (
               <WelcomePane
                 vaultName={vaultName}
@@ -1387,6 +1832,7 @@ export function AppShell() {
                 onReloadFromDisk={() => {
                   if (activeDoc) void openNote(activeDoc.path, { forceReload: true });
                 }}
+                onRenameTitle={handleRenameActiveTitle}
                 onOpenTarget={(raw, opts) => void openTarget(raw, opts)}
                 onAttachmentError={(msg) => setErrorBanner(msg)}
                 onRegisterAttachmentTrigger={(fn) => {
@@ -1541,6 +1987,17 @@ export function AppShell() {
         project={editingProject}
         onClose={() => setProjectSheetOpen(false)}
         onSave={handleSaveProjectBinding}
+      />
+
+      <FileActionDialog
+        dialog={fileDialog}
+        busy={fileDialogBusy}
+        error={fileDialogError}
+        onClose={() => {
+          if (!fileDialogBusy) setFileDialog(null);
+        }}
+        onSubmitCreate={(kind, dir, name) => void handleSubmitCreate(kind, dir, name)}
+        onConfirmTrash={(entry) => void handleConfirmTrash(entry)}
       />
 
       <CaptureModal

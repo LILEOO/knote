@@ -850,6 +850,169 @@ impl ProjectRegistry {
         idx.replace_entries(refs);
     }
 
+    /// Computes updated `.agent-kb/projects.yaml` bytes when a file or folder moves `from_rel -> to_rel`.
+    /// Caller must hold `vault.lock_write()`. Returns `(previous_bytes, Option<next_bytes>, updated_space_ids)`.
+    pub(crate) fn plan_move_migration_unlocked(
+        &self,
+        from_rel: &str,
+        to_rel: &str,
+    ) -> CoreResult<(Option<Vec<u8>>, Option<Vec<u8>>, Vec<String>)> {
+        let abs = self
+            .guard
+            .resolve_vault_path(PROJECTS_REL_PATH, AccessMode::Read)?;
+        let prev_bytes = match fs::read(&abs) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((None, None, Vec::new())),
+            Err(e) => return Err(CoreError::Io(e)),
+        };
+        let Some(ref raw) = prev_bytes else {
+            return Ok((None, None, Vec::new()));
+        };
+        let mut doc = parse_projects_yaml(raw)?;
+        let mut updated_spaces = Vec::new();
+
+        for (space_id, entry) in doc.spaces.iter_mut() {
+            let mut changed = false;
+            if let Some(next_dir) = replace_rel_prefix(&entry.vault_dir, from_rel, to_rel) {
+                entry.vault_dir = next_dir;
+                changed = true;
+            }
+            if let Some(ref wp) = entry.wiki_page {
+                if let Some(next_wp) = replace_rel_prefix(wp, from_rel, to_rel) {
+                    entry.wiki_page = Some(next_wp);
+                    changed = true;
+                }
+            }
+            for repo in &mut entry.repos {
+                if repo.kind == RepoKind::Embedded {
+                    let repo_rel = path_to_forward_slashes(&repo.path);
+                    if let Some(next_repo) = replace_rel_prefix(&repo_rel, from_rel, to_rel) {
+                        repo.path = PathBuf::from(next_repo);
+                        changed = true;
+                    }
+                }
+            }
+            for ignored in &mut entry.ignored_embedded_repos {
+                if let Some(next_ignored) = replace_rel_prefix(ignored, from_rel, to_rel) {
+                    *ignored = next_ignored;
+                    changed = true;
+                }
+            }
+            if changed {
+                updated_spaces.push(space_id.clone());
+            }
+        }
+
+        if updated_spaces.is_empty() {
+            return Ok((prev_bytes, None, Vec::new()));
+        }
+
+        doc.version = 2;
+        let yaml = serde_yaml::to_string(&doc)
+            .map_err(|e| CoreError::Internal(format!("failed to serialize projects.yaml: {e}")))?;
+        Ok((prev_bytes, Some(yaml.into_bytes()), updated_spaces))
+    }
+
+    /// Writes `.agent-kb/projects.yaml` atomically and refreshes `embedded_index`.
+    /// Caller must hold `vault.lock_write()`.
+    pub(crate) fn write_projects_yaml_unlocked(&self, bytes: &[u8]) -> CoreResult<()> {
+        let abs = self
+            .guard
+            .resolve_vault_path(PROJECTS_REL_PATH, AccessMode::WriteHuman)?;
+        let parent = abs
+            .parent()
+            .ok_or_else(|| CoreError::InvalidInput("projects.yaml has no parent dir".into()))?;
+        if !parent.exists() {
+            fs::create_dir_all(parent)?;
+        }
+        atomic_write_bytes(parent, &abs, bytes)?;
+        if let Ok(doc) = parse_projects_yaml(bytes) {
+            self.refresh_embedded_index(&doc);
+        }
+        Ok(())
+    }
+
+    /// Restores or removes `.agent-kb/projects.yaml` during move rollback.
+    /// Caller must hold `vault.lock_write()`.
+    pub(crate) fn restore_projects_yaml_unlocked(&self, prev: Option<&[u8]>) -> CoreResult<()> {
+        let abs = self
+            .guard
+            .resolve_vault_path(PROJECTS_REL_PATH, AccessMode::WriteHuman)?;
+        match prev {
+            Some(bytes) => self.write_projects_yaml_unlocked(bytes),
+            None => {
+                let _ = fs::remove_file(&abs);
+                self.refresh_embedded_index(&ProjectsFile::default());
+                Ok(())
+            }
+        }
+    }
+
+    /// Removes spaces (and embedded repo / wiki references) whose path equals or sits inside `trashed_rel`.
+    /// Caller must hold `vault.lock_write()`.
+    pub(crate) fn prune_for_trash_unlocked(&self, trashed_rel: &str) -> CoreResult<Vec<String>> {
+        let abs = self
+            .guard
+            .resolve_vault_path(PROJECTS_REL_PATH, AccessMode::Read)?;
+        let bytes = match fs::read(&abs) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(CoreError::Io(e)),
+        };
+
+        let mut doc = parse_projects_yaml(&bytes)?;
+        let mut removed_spaces = Vec::new();
+        let mut modified = false;
+
+        let keys_to_remove: Vec<String> = doc
+            .spaces
+            .iter()
+            .filter(|(_, entry)| is_same_or_child_rel(&entry.vault_dir, trashed_rel))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in keys_to_remove {
+            doc.spaces.remove(&id);
+            removed_spaces.push(id);
+            modified = true;
+        }
+
+        for entry in doc.spaces.values_mut() {
+            if entry
+                .wiki_page
+                .as_deref()
+                .is_some_and(|wp| is_same_or_child_rel(wp, trashed_rel))
+            {
+                entry.wiki_page = None;
+                modified = true;
+            }
+            let prev_repos_len = entry.repos.len();
+            entry.repos.retain(|r| {
+                !(r.kind == RepoKind::Embedded
+                    && is_same_or_child_rel(&path_to_forward_slashes(&r.path), trashed_rel))
+            });
+            if entry.repos.len() != prev_repos_len {
+                modified = true;
+            }
+            let prev_ignored_len = entry.ignored_embedded_repos.len();
+            entry
+                .ignored_embedded_repos
+                .retain(|p| !is_same_or_child_rel(p, trashed_rel));
+            if entry.ignored_embedded_repos.len() != prev_ignored_len {
+                modified = true;
+            }
+        }
+
+        if modified {
+            doc.version = 2;
+            let yaml = serde_yaml::to_string(&doc).map_err(|e| {
+                CoreError::Internal(format!("failed to serialize projects.yaml: {e}"))
+            })?;
+            self.write_projects_yaml_unlocked(yaml.as_bytes())?;
+        }
+
+        Ok(removed_spaces)
+    }
+
     fn build_manifest(&self, id: &str, entry: &SpaceEntry) -> ProjectManifest {
         let display_name = entry
             .display_name
@@ -1436,13 +1599,53 @@ fn resolve_auto_space_id(doc: &ProjectsFile, clean_dir: &str, dir_key: &str) -> 
     }
 }
 
-fn norm_rel_dir_key(s: &str) -> String {
+pub(crate) fn norm_rel_dir_key(s: &str) -> String {
     s.replace('\\', "/")
         .split('/')
         .filter(|seg| !seg.is_empty() && *seg != ".")
         .map(normalize_segment_key)
         .collect::<Vec<_>>()
         .join("/")
+}
+
+pub(crate) fn is_same_or_child_rel(candidate: &str, prefix: &str) -> bool {
+    let cand_key = norm_rel_dir_key(candidate);
+    let prefix_key = norm_rel_dir_key(prefix);
+    if cand_key.is_empty() || prefix_key.is_empty() {
+        return false;
+    }
+    cand_key == prefix_key
+        || cand_key
+            .strip_prefix(&prefix_key)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub(crate) fn replace_rel_prefix(candidate: &str, from_rel: &str, to_rel: &str) -> Option<String> {
+    let cand_segs: Vec<&str> = candidate
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let from_segs: Vec<&str> = from_rel
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if from_segs.is_empty() || cand_segs.len() < from_segs.len() {
+        return None;
+    }
+    for (c_seg, f_seg) in cand_segs.iter().zip(from_segs.iter()) {
+        if normalize_segment_key(c_seg) != normalize_segment_key(f_seg) {
+            return None;
+        }
+    }
+    let clean_to = to_rel.trim_matches('/');
+    let rest = &cand_segs[from_segs.len()..];
+    if rest.is_empty() {
+        Some(clean_to.to_string())
+    } else if clean_to.is_empty() {
+        Some(rest.join("/"))
+    } else {
+        Some(format!("{clean_to}/{}", rest.join("/")))
+    }
 }
 
 fn parse_git_log_stat(raw: &str) -> Vec<GitCommitSummary> {

@@ -1,6 +1,19 @@
 import type { ReactNode } from 'react';
 import * as ContextMenu from '@radix-ui/react-context-menu';
-import { Columns2, FileText, Star, StarOff } from 'lucide-react';
+import {
+  Columns2,
+  Copy,
+  ExternalLink,
+  FilePlus,
+  FileText,
+  FolderOpen,
+  FolderPlus,
+  Link2,
+  Pencil,
+  Star,
+  StarOff,
+  Trash2,
+} from 'lucide-react';
 import type { ProjectManifest, TreeEntry } from '../lib/coreClient';
 
 interface FileContextMenuProps {
@@ -9,6 +22,15 @@ interface FileContextMenuProps {
   children: ReactNode;
   onToggleSpace: (entry: TreeEntry, currentSpace: ProjectManifest | null) => void;
   onOpenNote?: (path: string, opts?: { split?: boolean }) => void;
+  onNewNote?: (parentDir: string) => void;
+  onNewFolder?: (parentDir: string) => void;
+  onNewFile?: (parentDir: string) => void;
+  onRename?: (entry: TreeEntry) => void;
+  onCopyPath?: (path: string) => void;
+  onCopyWikilink?: (entry: TreeEntry) => void;
+  onRevealInFinder?: (path: string) => void;
+  onOpenExternal?: (path: string) => void;
+  onTrash?: (entry: TreeEntry) => void;
 }
 
 export function FileContextMenu({
@@ -17,6 +39,15 @@ export function FileContextMenu({
   children,
   onToggleSpace,
   onOpenNote,
+  onNewNote,
+  onNewFolder,
+  onNewFile,
+  onRename,
+  onCopyPath,
+  onCopyWikilink,
+  onRevealInFinder,
+  onOpenExternal,
+  onTrash,
 }: FileContextMenuProps) {
   const isDir = entry.kind === 'dir';
 
@@ -30,23 +61,90 @@ export function FileContextMenu({
           onCloseAutoFocus={(e) => e.preventDefault()}
         >
           {isDir ? (
-            <ContextMenu.Item
-              className="knote-context-menu-item"
-              data-testid={space ? 'ctx-unmark-space' : 'ctx-mark-space'}
-              onSelect={() => onToggleSpace(entry, space)}
-            >
-              {space ? (
-                <>
-                  <StarOff size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
-                  <span>取消特殊文件夹</span>
-                </>
-              ) : (
-                <>
-                  <Star size={13.5} strokeWidth={1.9} style={{ color: 'var(--accent)' }} />
-                  <span>设为特殊文件夹</span>
-                </>
-              )}
-            </ContextMenu.Item>
+            <>
+              <ContextMenu.Item
+                className="knote-context-menu-item"
+                data-testid="ctx-new-note"
+                onSelect={() => onNewNote?.(entry.path)}
+              >
+                <FilePlus size={13.5} strokeWidth={1.85} style={{ color: 'var(--accent)' }} />
+                <span>新建笔记 (.md)</span>
+              </ContextMenu.Item>
+              <ContextMenu.Item
+                className="knote-context-menu-item"
+                data-testid="ctx-new-folder"
+                onSelect={() => onNewFolder?.(entry.path)}
+              >
+                <FolderPlus size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
+                <span>新建文件夹</span>
+              </ContextMenu.Item>
+              <ContextMenu.Item
+                className="knote-context-menu-item"
+                data-testid="ctx-new-file"
+                onSelect={() => onNewFile?.(entry.path)}
+              >
+                <FileText size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
+                <span>新建文件…</span>
+              </ContextMenu.Item>
+
+              <ContextMenu.Separator className="knote-context-menu-sep" />
+
+              <ContextMenu.Item
+                className="knote-context-menu-item"
+                data-testid={space ? 'ctx-unmark-space' : 'ctx-mark-space'}
+                onSelect={() => onToggleSpace(entry, space)}
+              >
+                {space ? (
+                  <>
+                    <StarOff size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
+                    <span>取消特殊文件夹</span>
+                  </>
+                ) : (
+                  <>
+                    <Star size={13.5} strokeWidth={1.9} style={{ color: 'var(--accent)' }} />
+                    <span>设为特殊文件夹</span>
+                  </>
+                )}
+              </ContextMenu.Item>
+
+              <ContextMenu.Separator className="knote-context-menu-sep" />
+
+              <ContextMenu.Item
+                className="knote-context-menu-item"
+                data-testid="ctx-rename"
+                onSelect={() => onRename?.(entry)}
+              >
+                <Pencil size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
+                <span>重命名</span>
+              </ContextMenu.Item>
+              <ContextMenu.Item
+                className="knote-context-menu-item"
+                data-testid="ctx-copy-path"
+                onSelect={() => onCopyPath?.(entry.path)}
+              >
+                <Copy size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
+                <span>复制路径</span>
+              </ContextMenu.Item>
+              <ContextMenu.Item
+                className="knote-context-menu-item"
+                data-testid="ctx-reveal-finder"
+                onSelect={() => onRevealInFinder?.(entry.path)}
+              >
+                <FolderOpen size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
+                <span>在 Finder 中显示</span>
+              </ContextMenu.Item>
+
+              <ContextMenu.Separator className="knote-context-menu-sep" />
+
+              <ContextMenu.Item
+                className="knote-context-menu-item is-danger"
+                data-testid="ctx-trash"
+                onSelect={() => onTrash?.(entry)}
+              >
+                <Trash2 size={13.5} strokeWidth={1.9} />
+                <span>移入废纸篓</span>
+              </ContextMenu.Item>
+            </>
           ) : (
             <>
               <ContextMenu.Item
@@ -65,8 +163,125 @@ export function FileContextMenu({
                 <Columns2 size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
                 <span>在分屏中打开</span>
               </ContextMenu.Item>
+              <ContextMenu.Item
+                className="knote-context-menu-item"
+                data-testid="ctx-open-external"
+                onSelect={() => onOpenExternal?.(entry.path)}
+              >
+                <ExternalLink size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
+                <span>用系统默认应用打开</span>
+              </ContextMenu.Item>
+              <ContextMenu.Item
+                className="knote-context-menu-item"
+                data-testid="ctx-reveal-finder"
+                onSelect={() => onRevealInFinder?.(entry.path)}
+              >
+                <FolderOpen size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
+                <span>在 Finder 中显示</span>
+              </ContextMenu.Item>
+
+              <ContextMenu.Separator className="knote-context-menu-sep" />
+
+              <ContextMenu.Item
+                className="knote-context-menu-item"
+                data-testid="ctx-rename"
+                onSelect={() => onRename?.(entry)}
+              >
+                <Pencil size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
+                <span>重命名</span>
+              </ContextMenu.Item>
+              <ContextMenu.Item
+                className="knote-context-menu-item"
+                data-testid="ctx-copy-path"
+                onSelect={() => onCopyPath?.(entry.path)}
+              >
+                <Copy size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
+                <span>复制路径</span>
+              </ContextMenu.Item>
+              <ContextMenu.Item
+                className="knote-context-menu-item"
+                data-testid="ctx-copy-wikilink"
+                onSelect={() => onCopyWikilink?.(entry)}
+              >
+                <Link2 size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
+                <span>复制 [[双链]]</span>
+              </ContextMenu.Item>
+
+              <ContextMenu.Separator className="knote-context-menu-sep" />
+
+              <ContextMenu.Item
+                className="knote-context-menu-item is-danger"
+                data-testid="ctx-trash"
+                onSelect={() => onTrash?.(entry)}
+              >
+                <Trash2 size={13.5} strokeWidth={1.9} />
+                <span>移入废纸篓</span>
+              </ContextMenu.Item>
             </>
           )}
+        </ContextMenu.Content>
+      </ContextMenu.Portal>
+    </ContextMenu.Root>
+  );
+}
+
+interface VaultBlankContextMenuProps {
+  children: ReactNode;
+  onNewNote: (parentDir: string) => void;
+  onNewFolder: (parentDir: string) => void;
+  onNewFile: (parentDir: string) => void;
+  onRevealVault: () => void;
+}
+
+export function VaultBlankContextMenu({
+  children,
+  onNewNote,
+  onNewFolder,
+  onNewFile,
+  onRevealVault,
+}: VaultBlankContextMenuProps) {
+  return (
+    <ContextMenu.Root>
+      <ContextMenu.Trigger asChild>{children}</ContextMenu.Trigger>
+      <ContextMenu.Portal>
+        <ContextMenu.Content
+          className="knote-context-menu"
+          data-testid="context-menu-root"
+          onCloseAutoFocus={(e) => e.preventDefault()}
+        >
+          <ContextMenu.Item
+            className="knote-context-menu-item"
+            data-testid="ctx-root-new-note"
+            onSelect={() => onNewNote('')}
+          >
+            <FilePlus size={13.5} strokeWidth={1.85} style={{ color: 'var(--accent)' }} />
+            <span>新建笔记 (.md)</span>
+          </ContextMenu.Item>
+          <ContextMenu.Item
+            className="knote-context-menu-item"
+            data-testid="ctx-root-new-folder"
+            onSelect={() => onNewFolder('')}
+          >
+            <FolderPlus size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
+            <span>新建文件夹</span>
+          </ContextMenu.Item>
+          <ContextMenu.Item
+            className="knote-context-menu-item"
+            data-testid="ctx-root-new-file"
+            onSelect={() => onNewFile('')}
+          >
+            <FileText size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
+            <span>新建文件…</span>
+          </ContextMenu.Item>
+          <ContextMenu.Separator className="knote-context-menu-sep" />
+          <ContextMenu.Item
+            className="knote-context-menu-item"
+            data-testid="ctx-root-reveal-vault"
+            onSelect={onRevealVault}
+          >
+            <FolderOpen size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
+            <span>在 Finder 中打开 Vault</span>
+          </ContextMenu.Item>
         </ContextMenu.Content>
       </ContextMenu.Portal>
     </ContextMenu.Root>

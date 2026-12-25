@@ -1176,6 +1176,25 @@ export function AppShell() {
     [refreshProjects, selectedProjectId],
   );
 
+  const handleBackfillSleep = useCallback(
+    async (space: ProjectManifest) => {
+      try {
+        setErrorBanner(null);
+        setNoticeBanner(`正在全量回扫空间「${space.display_name}」…`);
+        const report = await coreClient.backfillSpaceSleep(space.id, false);
+        await refreshProposals();
+        setNoticeBanner(
+          report.created_proposals.length > 0
+            ? `已回扫「${space.display_name}」（${report.scanned_files.length} 篇），新提案 ${report.created_proposals.length} 条`
+            : `已回扫「${space.display_name}」（${report.scanned_files.length} 篇）：${report.summary}`,
+        );
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : '全量沉淀回扫失败');
+      }
+    },
+    [refreshProposals],
+  );
+
   const handleRemoveSpaceById = useCallback(
     async (spaceId: string) => {
       try {
@@ -1471,6 +1490,39 @@ export function AppShell() {
     }
   }, []);
 
+  const vaultDirOptions = useMemo(() => {
+    const embeddedKeys = new Set<string>();
+    for (const p of projects) {
+      for (const r of p.repos) {
+        if (r.kind === 'embedded' && r.repo_status !== 'missing') {
+          embeddedKeys.add(r.path.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').normalize('NFC').toLowerCase());
+        }
+      }
+    }
+    const out: string[] = [];
+    const walk = (list: TreeEntry[]) => {
+      for (const e of list) {
+        if (e.kind !== 'dir') continue;
+        const norm = e.path.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').normalize('NFC').toLowerCase();
+        const top = norm.split('/')[0] ?? '';
+        if (
+          e.readonly_protected ||
+          embeddedKeys.has(norm) ||
+          top === '.agent-kb' ||
+          top === 'wiki' ||
+          top === 'notes' ||
+          top === 'private'
+        ) {
+          continue;
+        }
+        out.push(e.path);
+        if (e.children) walk(e.children);
+      }
+    };
+    walk(entries);
+    return out;
+  }, [entries, projects]);
+
   const breadcrumbParts = glossaryViewOpen
     ? ['术语纠偏表']
     : currentDisplayPath
@@ -1525,6 +1577,7 @@ export function AppShell() {
               setSpaceSheetOpen(true);
             }}
             onBindRepo={openSpaceSheetForEntry}
+            onBackfillSleep={(space) => void handleBackfillSleep(space)}
             onToggleEmbeddedCodeDir={(space, entry, enabled) => {
               void handleSetEmbeddedCodeDir(space.id, entry.path, enabled).catch((err) => {
                 setErrorBanner(err instanceof Error ? err.message : '更新本地代码目录失败');
@@ -2114,7 +2167,9 @@ export function AppShell() {
         open={captureOpen}
         initialTab={captureInitialTab}
         projects={projects}
-        defaultProjectId={activeProject?.vault_dir ?? projects[0]?.vault_dir ?? null}
+        defaultProjectId={activeProject?.vault_dir ?? null}
+        currentDir={activeDoc ? parentDirOf(activeDoc.path) : null}
+        vaultDirs={vaultDirOptions}
         recordingState={recordingState}
         recordingStatus={recordingStatus}
         jobs={captureJobs}

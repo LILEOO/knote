@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::agent::llm::{LlmManager, LlmMessage, LlmRequest, LlmRole};
 use crate::agent::mcp::llm_tool_defs_for_role;
 use crate::agent::registry::ToolRegistry;
+use crate::agent::sleep::SleepAcl;
 use crate::error::{CoreError, CoreResult};
 use crate::policy::egress::{EgressContext, EgressDecision, EgressPolicy};
 use crate::proposal::types::CallerRole;
@@ -570,6 +571,76 @@ impl AgentRuntime {
             );
         }
 
+        // Load live SleepAgent whitelist/inbox ACL snapshot when running as SleepAgent.
+        let sleep_acl = (role == CallerRole::SleepAgent)
+            .then(|| SleepAcl::load_live(self.egress.guard().as_ref()));
+
+        // Pre-check vault.read_note / vault.get_links / vault.list_tree / project.* before dispatch.
+        if let Some(ref acl) = sleep_acl {
+            match tool {
+                "vault.read_note" | "vault.get_links" => {
+                    let rel = args
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .map(normalize_rel)
+                        .unwrap_or_default();
+                    if !acl.can_read_vault_path(self.egress.guard().as_ref(), &self.egress, &rel) {
+                        let payload = json!({
+                            "code": "access_denied",
+                            "status": 403,
+                            "message": format!("SleepAgent is not permitted to access '{rel}' (outside sleep-enabled spaces, inbox_dir, wiki/, or glossary.yaml)")
+                        });
+                        return (
+                            false,
+                            payload.to_string(),
+                            format!("已拦截睡眠越界访问: {rel}"),
+                            true,
+                            None,
+                        );
+                    }
+                }
+                "vault.list_tree" => {
+                    let dir = args
+                        .get("dir")
+                        .and_then(|v| v.as_str())
+                        .map(normalize_rel)
+                        .unwrap_or_default();
+                    if !acl.can_list_vault_dir(self.egress.guard().as_ref(), &self.egress, &dir) {
+                        let payload = json!({
+                            "code": "access_denied",
+                            "status": 403,
+                            "message": format!("SleepAgent is not permitted to list directory '{dir}'")
+                        });
+                        return (
+                            false,
+                            payload.to_string(),
+                            format!("已拦截睡眠越界列目录: {dir}"),
+                            true,
+                            None,
+                        );
+                    }
+                }
+                "project.git_summary" | "project.list_repo_tree" => {
+                    let id = args.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+                    if !acl.is_space_sleep_enabled(id) {
+                        let payload = json!({
+                            "code": "access_denied",
+                            "status": 403,
+                            "message": format!("SleepAgent is not permitted to inspect non-enabled space '{id}'")
+                        });
+                        return (
+                            false,
+                            payload.to_string(),
+                            format!("已拦截睡眠访问未启用空间: {id}"),
+                            true,
+                            None,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
         // Pre-check vault.read_note before content is ever fetched or serialized.
         if tool == "vault.read_note" {
             let rel = args
@@ -642,6 +713,15 @@ impl AgentRuntime {
                             } else {
                                 EgressContext::InteractiveAuto
                             };
+                            if let Some(ref acl) = sleep_acl {
+                                if !acl.can_read_vault_path(
+                                    self.egress.guard().as_ref(),
+                                    &self.egress,
+                                    &norm,
+                                ) {
+                                    return false;
+                                }
+                            }
                             matches!(
                                 self.egress.check_vault_path(&norm, mode),
                                 Ok(EgressDecision::Allow)
@@ -675,7 +755,13 @@ impl AgentRuntime {
                     let dropped = if let Some(entries) =
                         val.get_mut("entries").and_then(|v| v.as_array_mut())
                     {
-                        filter_tree_entries_for_egress(entries, &self.egress, role, explicit_set)
+                        filter_tree_entries_for_egress(
+                            entries,
+                            &self.egress,
+                            role,
+                            explicit_set,
+                            sleep_acl.as_ref(),
+                        )
                     } else {
                         0
                     };
@@ -701,6 +787,15 @@ impl AgentRuntime {
                             if let Some(rp) = item.get("resolved_path").and_then(|v| v.as_str()) {
                                 let norm = normalize_rel(rp);
                                 let mode = egress_ctx_for(role, &norm, explicit_set);
+                                if let Some(ref acl) = sleep_acl {
+                                    if !acl.can_read_vault_path(
+                                        self.egress.guard().as_ref(),
+                                        &self.egress,
+                                        &norm,
+                                    ) {
+                                        return false;
+                                    }
+                                }
                                 matches!(
                                     self.egress.check_vault_path(&norm, mode),
                                     Ok(EgressDecision::Allow)
@@ -709,6 +804,15 @@ impl AgentRuntime {
                                 item.get("raw_target").and_then(|v| v.as_str())
                             {
                                 let norm = normalize_rel(raw);
+                                if let Some(ref acl) = sleep_acl {
+                                    if !acl.can_read_vault_path(
+                                        self.egress.guard().as_ref(),
+                                        &self.egress,
+                                        &norm,
+                                    ) {
+                                        return false;
+                                    }
+                                }
                                 !matches!(
                                     self.egress
                                         .check_vault_path(&norm, egress_ctx_for(role, &norm, explicit_set)),
@@ -730,6 +834,15 @@ impl AgentRuntime {
                             };
                             let norm = normalize_rel(sp);
                             let mode = egress_ctx_for(role, &norm, explicit_set);
+                            if let Some(ref acl) = sleep_acl {
+                                if !acl.can_read_vault_path(
+                                    self.egress.guard().as_ref(),
+                                    &self.egress,
+                                    &norm,
+                                ) {
+                                    return false;
+                                }
+                            }
                             matches!(
                                 self.egress.check_vault_path(&norm, mode),
                                 Ok(EgressDecision::Allow)
@@ -746,6 +859,15 @@ impl AgentRuntime {
                                 return false;
                             };
                             let norm = normalize_rel(raw);
+                            if let Some(ref acl) = sleep_acl {
+                                if !acl.can_read_vault_path(
+                                    self.egress.guard().as_ref(),
+                                    &self.egress,
+                                    &norm,
+                                ) {
+                                    return false;
+                                }
+                            }
                             !matches!(
                                 self.egress
                                     .check_vault_path(&norm, egress_ctx_for(role, &norm, explicit_set)),
@@ -804,6 +926,7 @@ fn filter_tree_entries_for_egress(
     egress: &EgressPolicy,
     role: CallerRole,
     explicit_set: &HashSet<String>,
+    sleep_acl: Option<&SleepAcl>,
 ) -> usize {
     let mut dropped = 0usize;
     let mut kept = Vec::with_capacity(entries.len());
@@ -827,13 +950,19 @@ fn filter_tree_entries_for_egress(
                 dropped += 1;
                 continue;
             }
+            let dir_allowed_for_sleep = sleep_acl.map_or(true, |acl| {
+                acl.can_read_vault_path(egress.guard().as_ref(), egress, &norm)
+            });
             if let Some(children) = entry.get_mut("children").and_then(|v| v.as_array_mut()) {
-                dropped += filter_tree_entries_for_egress(children, egress, role, explicit_set);
-                if dir_decision == EgressDecision::Skip && children.is_empty() {
+                dropped +=
+                    filter_tree_entries_for_egress(children, egress, role, explicit_set, sleep_acl);
+                if (dir_decision == EgressDecision::Skip || !dir_allowed_for_sleep)
+                    && children.is_empty()
+                {
                     dropped += 1;
                     continue;
                 }
-            } else if dir_decision == EgressDecision::Skip {
+            } else if dir_decision == EgressDecision::Skip || !dir_allowed_for_sleep {
                 dropped += 1;
                 continue;
             }
@@ -842,7 +971,10 @@ fn filter_tree_entries_for_egress(
             let decision = egress
                 .check_vault_path(&norm, egress_ctx_for(role, &norm, explicit_set))
                 .unwrap_or(EgressDecision::Deny);
-            if decision == EgressDecision::Allow {
+            let file_allowed_for_sleep = sleep_acl.map_or(true, |acl| {
+                acl.can_read_vault_path(egress.guard().as_ref(), egress, &norm)
+            });
+            if decision == EgressDecision::Allow && file_allowed_for_sleep {
                 kept.push(entry);
             } else {
                 dropped += 1;

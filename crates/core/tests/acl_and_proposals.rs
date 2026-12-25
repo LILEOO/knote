@@ -125,7 +125,22 @@ fn interactive_agent_cannot_bind_host_dir_or_approve_proposal() {
     );
     assert!(matches!(sleep_approve, Err(CoreError::AccessDenied(_))));
 
-    // SleepAgent CAN create a wiki proposal with valid SleepScheduled source_refs.
+    // Register `projects` as a sleep-enabled special folder for the whitelist SleepAgent ACL.
+    fs::create_dir_all(app.guard().vault_root().join("projects")).unwrap();
+    app.projects()
+        .upsert_space(
+            CallerRole::HumanUI,
+            knote_core::UpsertSpaceReq {
+                space_id: Some("projects".into()),
+                vault_dir: "projects".into(),
+                display_name: None,
+                sleep_enabled: Some(true),
+                wiki_page: None,
+            },
+        )
+        .unwrap();
+
+    // SleepAgent CAN create a wiki proposal with valid SleepScheduled source_refs inside an enabled space.
     let sleep_prop = registry.dispatch(
         CallerRole::SleepAgent,
         "proposal.create",
@@ -329,6 +344,7 @@ fn wiki_proposal_bundles_lightweight_index_and_log_without_vault_meta() {
     let proposals = app.proposals();
 
     fs::create_dir_all(root.join("wiki/areas")).unwrap();
+    fs::create_dir_all(root.join("work")).unwrap();
     let career_old = "# Career\n\nInitial state.\n";
     let index_old = "# Wiki Index\n";
     let log_old = "# Wiki Log\n";
@@ -336,6 +352,19 @@ fn wiki_proposal_bundles_lightweight_index_and_log_without_vault_meta() {
     fs::write(root.join("wiki/areas/career.md"), career_old).unwrap();
     fs::write(root.join("wiki/index.md"), index_old).unwrap();
     fs::write(root.join("wiki/log.md"), log_old).unwrap();
+    fs::write(root.join("work/career-notes.md"), "# Career Notes\nShipped Knote v0.1.\n").unwrap();
+    app.projects()
+        .upsert_space(
+            CallerRole::HumanUI,
+            knote_core::UpsertSpaceReq {
+                space_id: Some("work".into()),
+                vault_dir: "work".into(),
+                display_name: None,
+                sleep_enabled: Some(true),
+                wiki_page: None,
+            },
+        )
+        .unwrap();
     app.graph().full_reindex().unwrap();
 
     let prop = proposals
@@ -373,7 +402,7 @@ fn wiki_proposal_bundles_lightweight_index_and_log_without_vault_meta() {
                     },
                 ],
                 source_refs: vec![SourceRef {
-                    path: "wiki/areas/career.md".into(),
+                    path: "work/career-notes.md".into(),
                     line: Some(1),
                     excerpt: Some("Career".into()),
                 }],
@@ -850,14 +879,40 @@ fn sleep_agent_move_and_relink_validates_companion_audio_and_destination() {
     let root = app.guard().vault_root();
     let proposals = app.proposals();
 
+    fs::create_dir_all(root.join("inbox")).unwrap();
+    fs::create_dir_all(root.join("target")).unwrap();
     fs::create_dir_all(root.join("归档")).unwrap();
     fs::create_dir_all(root.join("notes")).unwrap();
     fs::create_dir_all(root.join(".agent-kb")).unwrap();
 
-    fs::write(root.join("loose.md"), "# Loose Note\n").unwrap();
-    fs::write(root.join("loose.m4a"), b"LOOSE_AUDIO").unwrap();
+    fs::write(root.join("inbox/loose.md"), "# Loose Note\n").unwrap();
+    fs::write(root.join("inbox/loose.m4a"), b"LOOSE_AUDIO").unwrap();
     fs::write(root.join("归档/old.m4a"), b"ARCHIVED_AUDIO").unwrap();
-    fs::write(root.join("loose-with-archived-audio.md"), "---\naudio: 归档/old.m4a\n---\n# Loose\n")
+    fs::write(
+        root.join("inbox/loose-with-archived-audio.md"),
+        "---\naudio: 归档/old.m4a\n---\n# Loose\n",
+    )
+    .unwrap();
+    app.projects()
+        .upsert_space(
+            CallerRole::HumanUI,
+            knote_core::UpsertSpaceReq {
+                space_id: Some("target".into()),
+                vault_dir: "target".into(),
+                display_name: None,
+                sleep_enabled: Some(true),
+                wiki_page: None,
+            },
+        )
+        .unwrap();
+    app.settings()
+        .update(
+            CallerRole::HumanUI,
+            knote_core::VaultSettings {
+                inbox_dir: Some("inbox".into()),
+                ..Default::default()
+            },
+        )
         .unwrap();
     app.graph().full_reindex().unwrap();
 
@@ -868,9 +923,9 @@ fn sleep_agent_move_and_relink_validates_companion_audio_and_destination() {
             title: "Steal archived audio".into(),
             rationale: "Test companion audio source gate".into(),
             ops: vec![ProposalOp::MoveAndRelink {
-                from: "loose.md".into(),
-                to: "归档/loose.md".into(),
-                companion_audio_moves: vec![("归档/old.m4a".into(), "归档/renamed.m4a".into())],
+                from: "inbox/loose.md".into(),
+                to: "target/loose.md".into(),
+                companion_audio_moves: vec![("归档/old.m4a".into(), "target/renamed.m4a".into())],
                 relink_edits: vec![],
             }],
             source_refs: vec![],
@@ -888,7 +943,7 @@ fn sleep_agent_move_and_relink_validates_companion_audio_and_destination() {
             title: "Overwrite projects.yaml".into(),
             rationale: "Test .agent-kb destination gate".into(),
             ops: vec![ProposalOp::MoveAndRelink {
-                from: "loose.md".into(),
+                from: "inbox/loose.md".into(),
                 to: ".agent-kb/projects.yaml".into(),
                 companion_audio_moves: vec![],
                 relink_edits: vec![],
@@ -908,9 +963,9 @@ fn sleep_agent_move_and_relink_validates_companion_audio_and_destination() {
             title: "Audio into .agent-kb".into(),
             rationale: "Test companion dest gate".into(),
             ops: vec![ProposalOp::MoveAndRelink {
-                from: "loose.md".into(),
-                to: "归档/loose.md".into(),
-                companion_audio_moves: vec![("loose.m4a".into(), ".agent-kb/loose.m4a".into())],
+                from: "inbox/loose.md".into(),
+                to: "target/loose.md".into(),
+                companion_audio_moves: vec![("inbox/loose.m4a".into(), ".agent-kb/loose.m4a".into())],
                 relink_edits: vec![],
             }],
             source_refs: vec![],
@@ -928,7 +983,7 @@ fn sleep_agent_move_and_relink_validates_companion_audio_and_destination() {
             title: "Move into protected".into(),
             rationale: "Test protected dest gate".into(),
             ops: vec![ProposalOp::MoveAndRelink {
-                from: "loose.md".into(),
+                from: "inbox/loose.md".into(),
                 to: "notes/loose.md".into(),
                 companion_audio_moves: vec![],
                 relink_edits: vec![],
@@ -941,39 +996,39 @@ fn sleep_agent_move_and_relink_validates_companion_audio_and_destination() {
         "expected AccessDenied for notes/loose.md dest, got {err_protected_dest:?}"
     );
 
-    // 5. Archiving a loose root note (and its loose root audio) INTO 归档/ IS allowed.
+    // 5. Moving an inbox note (and its inbox audio) INTO a registered space IS allowed.
     let allowed = proposals
         .create(
             CallerRole::SleepAgent,
             CreateProposalReq {
-                title: "Archive loose root note".into(),
-                rationale: "Clean up Vault root".into(),
+                title: "Triage inbox note".into(),
+                rationale: "Route into registered space".into(),
                 ops: vec![ProposalOp::MoveAndRelink {
-                    from: "loose.md".into(),
-                    to: "归档/loose.md".into(),
-                    companion_audio_moves: vec![("loose.m4a".into(), "归档/loose.m4a".into())],
+                    from: "inbox/loose.md".into(),
+                    to: "target/loose.md".into(),
+                    companion_audio_moves: vec![("inbox/loose.m4a".into(), "target/loose.m4a".into())],
                     relink_edits: vec![],
                 }],
                 source_refs: vec![],
             },
         )
-        .expect("archiving loose root file into 归档/ should succeed");
+        .expect("moving inbox note into registered space should succeed");
     proposals.approve(CallerRole::HumanUI, &allowed.id).unwrap();
-    assert!(root.join("归档/loose.md").exists());
-    assert!(root.join("归档/loose.m4a").exists());
-    assert!(!root.join("loose.md").exists());
-    assert!(!root.join("loose.m4a").exists());
+    assert!(root.join("target/loose.md").exists());
+    assert!(root.join("target/loose.m4a").exists());
+    assert!(!root.join("inbox/loose.md").exists());
+    assert!(!root.join("inbox/loose.m4a").exists());
 
     // 6. Frontmatter auto-discovery MUST NOT pull 归档/old.m4a into a SleepAgent move.
     let safe_prop = proposals
         .create(
             CallerRole::SleepAgent,
             CreateProposalReq {
-                title: "Archive loose note referencing archived audio".into(),
+                title: "Triage inbox note referencing archived audio".into(),
                 rationale: "Ensure auto-discovery respects SleepScheduled".into(),
                 ops: vec![ProposalOp::MoveAndRelink {
-                    from: "loose-with-archived-audio.md".into(),
-                    to: "归档/loose-with-archived-audio.md".into(),
+                    from: "inbox/loose-with-archived-audio.md".into(),
+                    to: "target/loose-with-archived-audio.md".into(),
                     companion_audio_moves: vec![],
                     relink_edits: vec![],
                 }],

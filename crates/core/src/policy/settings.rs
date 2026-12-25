@@ -217,7 +217,7 @@ impl VaultSettingsService {
     }
 }
 
-fn read_settings_from_disk(guard: &PathGuard) -> CoreResult<VaultSettings> {
+pub(crate) fn read_settings_from_disk(guard: &PathGuard) -> CoreResult<VaultSettings> {
     let abs = guard.resolve_vault_path(SETTINGS_REL_PATH, AccessMode::Read)?;
     match fs::read(&abs) {
         Ok(bytes) => {

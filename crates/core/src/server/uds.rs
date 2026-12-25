@@ -368,6 +368,10 @@ fn build_router(state: ServerState) -> Router {
             "/api/v1/spaces/embedded-code-dir",
             post(spaces_set_embedded_code_dir_handler),
         )
+        .route(
+            "/api/v1/spaces/{id}/backfill-sleep",
+            post(spaces_backfill_sleep_handler),
+        )
         .route("/api/v1/projects/{id}", get(projects_get_handler))
         .route(
             "/api/v1/projects/{id}/binding",
@@ -1228,6 +1232,31 @@ async fn spaces_set_embedded_code_dir_handler(
     })
     .await?;
     Ok(Json(manifest))
+}
+
+#[derive(Deserialize, Default)]
+struct BackfillSleepBody {
+    #[serde(default)]
+    dry_run: bool,
+}
+
+async fn spaces_backfill_sleep_handler(
+    State(state): State<ServerState>,
+    Extension(scope): Extension<AuthScope>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<BackfillSleepBody>>,
+) -> Result<Json<SleepRunReport>, ApiError> {
+    let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
+    if caller != CallerRole::HumanUI {
+        return Err(CoreError::AccessDenied(
+            "only HumanUI token may invoke POST /api/v1/spaces/{id}/backfill-sleep".into(),
+        )
+        .into());
+    }
+    let dry_run = body.map(|Json(b)| b.dry_run).unwrap_or(false);
+    let report = state.app.sleep().backfill_space(&id, dry_run).await?;
+    Ok(Json(report))
 }
 
 async fn projects_get_handler(

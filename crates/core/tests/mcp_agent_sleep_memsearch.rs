@@ -158,6 +158,18 @@ fn setup_app(temp: &tempfile::TempDir) -> (CoreApp, PathBuf, PathBuf) {
         Arc::new(MemorySecretStore::new()),
     )
     .unwrap();
+    app.projects()
+        .upsert_space(
+            CallerRole::HumanUI,
+            knote_core::UpsertSpaceReq {
+                space_id: Some("projects/p1".into()),
+                vault_dir: "projects/p1".into(),
+                display_name: Some("P1".into()),
+                sleep_enabled: Some(true),
+                wiki_page: None,
+            },
+        )
+        .unwrap();
     app.graph().full_reindex().unwrap();
     (app, vault, rt)
 }
@@ -898,6 +910,13 @@ async fn llm_401_error_redacts_api_key_in_return_and_sleep_state() {
             None,
         )
         .unwrap();
+
+    let earlier = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        - 60_000;
+    app.sleep().set_cursor_for_test(earlier, None).unwrap();
 
     let err = app
         .sleep()

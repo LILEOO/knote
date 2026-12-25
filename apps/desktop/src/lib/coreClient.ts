@@ -122,6 +122,11 @@ export interface UpdateLlmSettingsReq {
   gemini_api_key?: string;
 }
 
+export interface SleepCursor {
+  last_consolidated_at_ms: number;
+  last_consolidated_path?: string | null;
+}
+
 export interface SleepState {
   enabled: boolean;
   schedule_hour: number;
@@ -129,6 +134,9 @@ export interface SleepState {
   interval_hours: number;
   cooldown_minutes: number;
   last_consolidated_at_ms?: number | null;
+  last_consolidated_path?: string | null;
+  space_cursors?: Record<string, SleepCursor>;
+  inbox_cursor?: SleepCursor | null;
   last_run_at_ms?: number | null;
   last_run_status?: string | null;
   last_proposal_count: number;
@@ -160,6 +168,8 @@ export interface SleepRunReport {
   dry_run: boolean;
   skipped_cooldown: boolean;
   scanned_files: string[];
+  scanned_inbox_files?: string[];
+  scanned_spaces?: string[];
   skipped_egress_count: number;
   repo_summaries_count: number;
   has_more?: boolean;
@@ -1280,6 +1290,23 @@ export const coreClient = {
       headers: { 'X-Knote-Caller': 'human' },
       body: JSON.stringify({ space_id: spaceId, rel_dir: relDir, enabled }),
     });
+  },
+
+  async backfillSpaceSleep(spaceId: string, dryRun = false): Promise<SleepRunReport> {
+    if (isTauriRuntime()) {
+      return invokeCore<SleepRunReport>('space_backfill_sleep', {
+        id: spaceId,
+        dryRun,
+      });
+    }
+    return httpRequest<SleepRunReport>(
+      `/api/v1/spaces/${encodeURIComponent(spaceId)}/backfill-sleep`,
+      {
+        method: 'POST',
+        headers: { 'X-Knote-Caller': 'human' },
+        body: JSON.stringify({ dry_run: dryRun }),
+      },
+    );
   },
 
   async upsertProjectBinding(req: UpsertProjectBindingReq): Promise<ProjectManifest> {

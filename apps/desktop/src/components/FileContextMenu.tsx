@@ -10,6 +10,7 @@ import {
   FolderGit2,
   FolderOpen,
   FolderPlus,
+  History,
   Link2,
   Pencil,
   Star,
@@ -26,6 +27,7 @@ interface FileContextMenuProps {
   children: ReactNode;
   onToggleSpace: (entry: TreeEntry, currentSpace: ProjectManifest | null) => void;
   onBindRepo?: (entry: TreeEntry, currentSpace: ProjectManifest | null) => void;
+  onBackfillSleep?: (space: ProjectManifest) => void;
   onToggleEmbeddedCodeDir?: (
     space: ProjectManifest,
     entry: TreeEntry,
@@ -51,6 +53,7 @@ export function FileContextMenu({
   children,
   onToggleSpace,
   onBindRepo,
+  onBackfillSleep,
   onToggleEmbeddedCodeDir,
   onOpenNote,
   onNewNote,
@@ -129,6 +132,18 @@ export function FileContextMenu({
                 >
                   <FolderGit2 size={13.5} strokeWidth={1.85} style={{ color: 'var(--accent)' }} />
                   <span>关联代码仓…</span>
+                </ContextMenu.Item>
+              )}
+
+              {space && onBackfillSleep && (
+                <ContextMenu.Item
+                  className="knote-context-menu-item"
+                  data-testid="ctx-backfill-sleep"
+                  disabled={space.dir_status === 'missing' || !space.sleep_enabled}
+                  onSelect={() => onBackfillSleep(space)}
+                >
+                  <History size={13.5} strokeWidth={1.85} style={{ color: 'var(--accent)' }} />
+                  <span>全量沉淀该空间（回扫历史）</span>
                 </ContextMenu.Item>
               )}
 

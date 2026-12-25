@@ -58,6 +58,10 @@ impl EgressPolicy {
         self
     }
 
+    pub(crate) fn guard(&self) -> &Arc<PathGuard> {
+        &self.guard
+    }
+
     /// Evaluates whether a Vault-relative path may leave the device under `mode`.
     ///
     /// Rules (from `docs/TRUTH.md` §2):

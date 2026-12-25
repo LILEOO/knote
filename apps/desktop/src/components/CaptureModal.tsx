@@ -29,11 +29,24 @@ import {
 
 type CaptureTab = 'doubao' | 'record';
 
+const CUSTOM_DIR_SENTINEL = '__knote_custom_dir__';
+
+function normDirKey(raw: string): string {
+  return raw
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '')
+    .normalize('NFC')
+    .toLowerCase();
+}
+
 interface CaptureModalProps {
   open: boolean;
   initialTab?: CaptureTab;
   projects: ProjectManifest[];
   defaultProjectId: string | null;
+  currentDir?: string | null;
+  inboxDir?: string | null;
+  vaultDirs?: string[];
   recordingState: RecordingState;
   recordingStatus: RecordingStatus | null;
   jobs: CaptureJob[];
@@ -50,6 +63,9 @@ export function CaptureModal({
   initialTab = 'doubao',
   projects,
   defaultProjectId,
+  currentDir = null,
+  inboxDir = null,
+  vaultDirs = [],
   recordingState,
   recordingStatus,
   jobs,
@@ -62,6 +78,8 @@ export function CaptureModal({
 }: CaptureModalProps) {
   const [tab, setTab] = useState<CaptureTab>('doubao');
   const [projectId, setProjectId] = useState('');
+  const [useCustomDir, setUseCustomDir] = useState(false);
+  const [customDir, setCustomDir] = useState('');
   const [title, setTitle] = useState('');
   const [rawText, setRawText] = useState('');
   const [applyGlossary, setApplyGlossary] = useState(true);
@@ -98,9 +116,34 @@ export function CaptureModal({
   const permCheckAttemptedRef = useRef(false);
   const providerTouchedRef = useRef(false);
 
-  const projectOptions = projects.length > 0
-    ? projects.map((p) => ({ id: p.vault_dir || p.id, label: p.display_name || p.id }))
-    : [];
+  const effectiveInboxDir = (inboxDir?.trim() || 'inbox').replace(/^\/+|\/+$/g, '') || 'inbox';
+  const seenKeys = new Set<string>();
+  const spaceOptions = projects
+    .filter((p) => p.dir_status !== 'missing')
+    .map((p) => {
+      const value = (p.vault_dir || p.id).replace(/^\/+|\/+$/g, '');
+      seenKeys.add(normDirKey(value));
+      return { id: value, label: `★ ${p.display_name || p.id}` };
+    });
+  const inboxOption = seenKeys.has(normDirKey(effectiveInboxDir))
+    ? null
+    : { id: effectiveInboxDir, label: `${effectiveInboxDir}（收件箱）` };
+  if (inboxOption) {
+    seenKeys.add(normDirKey(effectiveInboxDir));
+  }
+  const cleanCurrentDir = currentDir?.trim().replace(/^\/+|\/+$/g, '') ?? '';
+  const folderOptions: Array<{ id: string; label: string }> = [];
+  if (cleanCurrentDir && !seenKeys.has(normDirKey(cleanCurrentDir))) {
+    seenKeys.add(normDirKey(cleanCurrentDir));
+    folderOptions.push({ id: cleanCurrentDir, label: `${cleanCurrentDir}（当前目录）` });
+  }
+  for (const rawDir of vaultDirs) {
+    const clean = rawDir.trim().replace(/^\/+|\/+$/g, '');
+    if (!clean || seenKeys.has(normDirKey(clean))) continue;
+    seenKeys.add(normDirKey(clean));
+    folderOptions.push({ id: clean, label: clean });
+  }
+  const effectiveTargetDir = (useCustomDir ? customDir : projectId).trim();
 
   const checkGitignore = useCallback(() => {
     setCheckingGitignore(true);
@@ -121,10 +164,10 @@ export function CaptureModal({
   useEffect(() => {
     if (!open) return;
     setTab(initialTab);
-    const fallback =
-      defaultProjectId ??
-      (projectOptions[0]?.id ?? '');
-    setProjectId((cur) => cur || fallback);
+    const fallback = defaultProjectId?.trim().replace(/^\/+|\/+$/g, '') || effectiveInboxDir;
+    setUseCustomDir(false);
+    setCustomDir('');
+    setProjectId(fallback);
     setDoubaoError(null);
     setRecordError(null);
     setPermCheckError(null);
@@ -135,7 +178,7 @@ export function CaptureModal({
     void onRefreshCaptureState();
     checkGitignore();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, initialTab, defaultProjectId]);
+  }, [open, initialTab, defaultProjectId, effectiveInboxDir]);
 
   const runPermissionCheck = useCallback(() => {
     permCheckAttemptedRef.current = true;
@@ -182,7 +225,7 @@ export function CaptureModal({
   // Debounced live preview for Doubao / transcript cleaning (zero disk writes).
   useEffect(() => {
     if (!open || tab !== 'doubao') return;
-    const target = projectId.trim();
+    const target = effectiveTargetDir;
     if (!rawText.trim() || !target) {
       setPreview(null);
       setPreviewing(false);
@@ -218,7 +261,7 @@ export function CaptureModal({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [open, tab, projectId, rawText, title, applyGlossary]);
+  }, [open, tab, effectiveTargetDir, rawText, title, applyGlossary]);
 
   const loadDroppedFile = useCallback(async (file: File) => {
     if (!/\.(txt|md|markdown)$/i.test(file.name)) {
@@ -236,9 +279,9 @@ export function CaptureModal({
   }, []);
 
   const handleImportCommit = async () => {
-    const target = projectId.trim();
+    const target = effectiveTargetDir;
     if (!target) {
-      setDoubaoError('请先选择或输入目标项目目录');
+      setDoubaoError('请选择或输入目标 Vault 目录');
       return;
     }
     if (!rawText.trim()) {
@@ -281,9 +324,9 @@ export function CaptureModal({
   };
 
   const handleStartRecording = async () => {
-    const target = projectId.trim();
+    const target = effectiveTargetDir;
     if (!target) {
-      setRecordError('请先选择录音归属项目');
+      setRecordError('请选择录音保存目录');
       return;
     }
     if (gitignoreStatus === null || gitignoreStatus.status === 'needs_confirmation') {
@@ -426,31 +469,56 @@ export function CaptureModal({
         </div>
 
         <div className="knote-modal-body knote-capture-body">
-          {/* Shared Target Project Row */}
+          {/* Shared Target Directory Row (★ Special Folders → Inbox fallback → Current/Any Vault dir) */}
           <div className="knote-field-row">
             <label className="knote-field">
-              <span className="knote-field-label">归属项目目录</span>
-              {projectOptions.length > 0 ? (
-                <select
-                  className="knote-input"
-                  data-testid="capture-project-select"
-                  value={projectId}
-                  onChange={(e) => setProjectId(e.target.value)}
-                >
-                  {projectOptions.map((opt) => (
+              <span className="knote-field-label">保存目标目录</span>
+              <select
+                className="knote-input"
+                data-testid="capture-project-select"
+                value={useCustomDir ? CUSTOM_DIR_SENTINEL : projectId}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  if (next === CUSTOM_DIR_SENTINEL) {
+                    setUseCustomDir(true);
+                  } else {
+                    setUseCustomDir(false);
+                    setProjectId(next);
+                  }
+                }}
+              >
+                {spaceOptions.length > 0 && (
+                  <optgroup label="★ 沉淀空间">
+                    {spaceOptions.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {inboxOption && (
+                  <optgroup label="收件箱（默认兜底）">
+                    <option value={inboxOption.id}>{inboxOption.label}</option>
+                  </optgroup>
+                )}
+                <optgroup label="当前目录 / 其他 Vault 目录">
+                  {folderOptions.map((opt) => (
                     <option key={opt.id} value={opt.id}>
                       {opt.label}
                     </option>
                   ))}
-                </select>
-              ) : (
+                  <option value={CUSTOM_DIR_SENTINEL}>手动输入其他 Vault 目录…</option>
+                </optgroup>
+              </select>
+              {useCustomDir && (
                 <input
                   type="text"
                   className="knote-input"
                   data-testid="capture-project-input"
-                  placeholder="输入项目目录名"
-                  value={projectId}
-                  onChange={(e) => setProjectId(e.target.value)}
+                  placeholder="例如：会议记录/2026"
+                  value={customDir}
+                  style={{ marginTop: 6 }}
+                  onChange={(e) => setCustomDir(e.target.value)}
                 />
               )}
             </label>
@@ -896,7 +964,7 @@ export function CaptureModal({
               type="button"
               className="knote-btn knote-btn-primary"
               data-testid="capture-import-confirm-btn"
-              disabled={importing || !rawText.trim() || !projectId.trim()}
+              disabled={importing || !rawText.trim() || !effectiveTargetDir}
               onClick={() => void handleImportCommit()}
             >
               {importing ? '导入中…' : '确认保存干净 Markdown'}
@@ -922,7 +990,7 @@ export function CaptureModal({
               disabled={
                 startingRec ||
                 !recordingStatus?.helper_available ||
-                !projectId.trim() ||
+                !effectiveTargetDir ||
                 gitignoreStatus === null ||
                 gitignoreStatus.status === 'needs_confirmation'
               }

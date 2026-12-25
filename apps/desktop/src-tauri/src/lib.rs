@@ -682,6 +682,20 @@ async fn space_set_embedded_code_dir(
 }
 
 #[tauri::command]
+async fn space_backfill_sleep(
+    state: State<'_, AppState>,
+    id: String,
+    dry_run: Option<bool>,
+) -> Result<SleepRunReport, CoreErrorPayload> {
+    state
+        .core
+        .sleep()
+        .backfill_space(&id, dry_run.unwrap_or(false))
+        .await
+        .map_err(|e| e.to_payload())
+}
+
+#[tauri::command]
 async fn project_upsert_binding(
     state: State<'_, AppState>,
     req: UpsertProjectBindingReq,
@@ -1170,6 +1184,7 @@ pub fn run() {
             space_bind_repo,
             space_unbind_repo,
             space_set_embedded_code_dir,
+            space_backfill_sleep,
             project_upsert_binding,
             project_git_summary,
             project_list_repo_tree,

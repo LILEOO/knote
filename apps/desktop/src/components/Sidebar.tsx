@@ -41,6 +41,7 @@ interface SidebarProps {
   onRemoveSpaceById: (spaceId: string) => void;
   onOpenProjectSettings: (project: ProjectManifest | null) => void;
   onBindRepo: (entry: TreeEntry, currentSpace: ProjectManifest | null) => void;
+  onBackfillSleep: (space: ProjectManifest) => void;
   onToggleEmbeddedCodeDir: (
     space: ProjectManifest,
     entry: TreeEntry,
@@ -266,6 +267,7 @@ function TreeNode({
   onSelectNote,
   onToggleSpace,
   onBindRepo,
+  onBackfillSleep,
   onToggleEmbeddedCodeDir,
   onNewNote,
   onNewFolder,
@@ -296,6 +298,7 @@ function TreeNode({
   onSelectNote: (path: string, opts?: { split?: boolean }) => void;
   onToggleSpace: (entry: TreeEntry, currentSpace: ProjectManifest | null) => void;
   onBindRepo: (entry: TreeEntry, currentSpace: ProjectManifest | null) => void;
+  onBackfillSleep: (space: ProjectManifest) => void;
   onToggleEmbeddedCodeDir: (
     space: ProjectManifest,
     entry: TreeEntry,
@@ -339,6 +342,7 @@ function TreeNode({
         isEmbeddedCodeDir={isEmbeddedCodeDir}
         onToggleSpace={onToggleSpace}
         onBindRepo={onBindRepo}
+        onBackfillSleep={onBackfillSleep}
         onToggleEmbeddedCodeDir={onToggleEmbeddedCodeDir}
         onOpenNote={onSelectNote}
         onNewNote={onNewNote}
@@ -544,6 +548,7 @@ function TreeNode({
               onSelectNote={onSelectNote}
               onToggleSpace={onToggleSpace}
               onBindRepo={onBindRepo}
+              onBackfillSleep={onBackfillSleep}
               onToggleEmbeddedCodeDir={onToggleEmbeddedCodeDir}
               onNewNote={onNewNote}
               onNewFolder={onNewFolder}
@@ -582,6 +587,7 @@ export function Sidebar({
   onRemoveSpaceById,
   onOpenProjectSettings,
   onBindRepo,
+  onBackfillSleep,
   onToggleEmbeddedCodeDir,
   onOpenGlossary,
   onRefresh,
@@ -890,6 +896,7 @@ export function Sidebar({
                     onSelectNote={onSelectNote}
                     onToggleSpace={onToggleSpace}
                     onBindRepo={onBindRepo}
+                    onBackfillSleep={onBackfillSleep}
                     onToggleEmbeddedCodeDir={onToggleEmbeddedCodeDir}
                     onNewNote={onNewNote}
                     onNewFolder={onNewFolder}
@@ -944,6 +951,7 @@ export function Sidebar({
                         if (cur) onRemoveSpaceById(cur.id);
                       }}
                       onBindRepo={onBindRepo}
+                      onBackfillSleep={onBackfillSleep}
                       onOpenNote={onSelectNote}
                       onNewNote={onNewNote}
                       onNewFolder={onNewFolder}
@@ -1066,6 +1074,7 @@ export function Sidebar({
                             onSelectNote={onSelectNote}
                             onToggleSpace={onToggleSpace}
                             onBindRepo={onBindRepo}
+                            onBackfillSleep={onBackfillSleep}
                             onToggleEmbeddedCodeDir={onToggleEmbeddedCodeDir}
                             onNewNote={onNewNote}
                             onNewFolder={onNewFolder}

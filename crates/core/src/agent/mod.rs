@@ -15,4 +15,6 @@ pub use runtime::{
     AgentProposalBadge, AgentRuntime, AgentSession, AgentSessionSummary, AgentStreamEvent,
     AgentToolBadge, AgentTurnRecord,
 };
-pub use sleep::{SleepRunReport, SleepScheduler, SleepState, SleepTrigger, UpdateSleepConfigReq};
+pub use sleep::{
+    SleepCursor, SleepRunReport, SleepScheduler, SleepState, SleepTrigger, UpdateSleepConfigReq,
+};

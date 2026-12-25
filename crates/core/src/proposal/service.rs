@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::agent::sleep::SleepAcl;
 use crate::error::{CoreError, CoreResult};
 use crate::policy::egress::{EgressContext, EgressDecision, EgressPolicy};
 use crate::policy::path_guard::{path_to_forward_slashes, AccessMode, PathGuard};
@@ -136,11 +137,13 @@ impl ProposalService {
         let mut warnings = Vec::new();
         let mut move_locks = BTreeMap::new();
 
+        let sleep_acl = (caller == CallerRole::SleepAgent)
+            .then(|| SleepAcl::load_live(&self.guard));
         let sleep_egress = (caller == CallerRole::SleepAgent).then(|| self.sleep_egress_policy());
 
         for op in req.ops {
-            if let Some(ref egress) = sleep_egress {
-                validate_sleep_agent_op(&self.guard, egress, &op, &req.source_refs)?;
+            if let (Some(ref egress), Some(ref acl)) = (&sleep_egress, &sleep_acl) {
+                validate_sleep_agent_op(&self.guard, egress, acl, &op, &req.source_refs)?;
             }
             match op {
                 ProposalOp::EditFile {
@@ -456,6 +459,8 @@ impl ProposalService {
         companion_audio_moves: Vec<(String, String)>,
         supplied_relink_edits: Vec<EditFileOp>,
     ) -> CoreResult<(ProposalOp, Vec<ProposalWarning>, BTreeMap<String, String>)> {
+        let sleep_acl = (caller == CallerRole::SleepAgent)
+            .then(|| SleepAcl::load_live(&self.guard));
         let sleep_egress = (caller == CallerRole::SleepAgent).then(|| self.sleep_egress_policy());
         let from_abs = self
             .guard
@@ -540,8 +545,8 @@ impl ProposalService {
             let at_abs = self
                 .guard
                 .resolve_vault_path(&at_rel, AccessMode::WriteAgent)?;
-            if let Some(ref egress) = sleep_egress {
-                if af_rel.contains('/')
+            if let (Some(ref egress), Some(ref acl)) = (&sleep_egress, &sleep_acl) {
+                if !acl.is_strictly_inside_inbox(&af_rel)
                     || is_agent_kb_rel_path(&af_rel)
                     || is_agent_kb_rel_path(&at_rel)
                     || !matches!(
@@ -605,6 +610,7 @@ impl ProposalService {
                 access_mode: AccessMode::WriteAgent,
                 skip_paths: &skip_paths,
                 sleep_egress: sleep_egress.as_ref(),
+                sleep_acl: sleep_acl.as_ref(),
             },
             &mut staged_contents,
         )?;
@@ -1222,6 +1228,7 @@ fn is_agent_kb_rel_path(rel_path: &str) -> bool {
 fn validate_sleep_agent_op(
     guard: &PathGuard,
     egress: &EgressPolicy,
+    sleep_acl: &SleepAcl,
     op: &ProposalOp,
     source_refs: &[crate::proposal::types::SourceRef],
 ) -> CoreResult<()> {
@@ -1249,12 +1256,9 @@ fn validate_sleep_agent_op(
                 ));
             }
             for sref in source_refs {
-                if !matches!(
-                    egress.check_vault_path(&sref.path, EgressContext::SleepScheduled),
-                    Ok(EgressDecision::Allow)
-                ) {
+                if !sleep_acl.can_be_wiki_source_ref(guard, egress, &sref.path) {
                     return Err(CoreError::AccessDenied(format!(
-                        "SleepAgent source_ref '{}' is not allowed under SleepScheduled egress policy",
+                        "SleepAgent source_ref '{}' must reside inside a sleep-enabled special folder (denied inbox_dir, unmarked dirs, disabled subspaces, embedded repos, wiki/, and protected paths)",
                         sref.path
                     )));
                 }
@@ -1269,9 +1273,9 @@ fn validate_sleep_agent_op(
         } => {
             let from_abs = guard.resolve_vault_path(from, AccessMode::WriteAgent)?;
             let from_rel = guard.relative_path(&from_abs)?;
-            if from_rel.contains('/') || is_agent_kb_rel_path(&from_rel) {
+            if is_agent_kb_rel_path(&from_rel) || !sleep_acl.is_strictly_inside_inbox(&from_rel) {
                 return Err(CoreError::AccessDenied(format!(
-                    "SleepAgent move_and_relink is restricted to root-level loose files (denied '{from_rel}')"
+                    "SleepAgent move_and_relink source must reside inside configured inbox_dir (denied '{from_rel}')"
                 )));
             }
             if !matches!(
@@ -1282,21 +1286,25 @@ fn validate_sleep_agent_op(
                     "SleepAgent move source '{from_rel}' denied by SleepScheduled egress policy"
                 )));
             }
-            // Validate destination against hard-deny, protected zones, and .agent-kb/.
-            // Moving a root-level loose file INTO 归档/ is intentionally permitted.
             let to_abs = guard.resolve_vault_path(to, AccessMode::WriteAgent)?;
             let to_rel = guard.relative_path(&to_abs)?;
-            if is_agent_kb_rel_path(&to_rel) {
+            if is_agent_kb_rel_path(&to_rel)
+                || !sleep_acl.is_strictly_inside_registered_space(&to_rel)
+                || !matches!(
+                    egress.check_vault_path(&to_rel, EgressContext::SleepScheduled),
+                    Ok(EgressDecision::Allow)
+                )
+            {
                 return Err(CoreError::AccessDenied(format!(
-                    "SleepAgent may not move files into .agent-kb/ (denied '{to_rel}')"
+                    "SleepAgent move destination must land inside a registered special folder (denied '{to_rel}')"
                 )));
             }
             for (a_from, a_to) in companion_audio_moves {
                 let af_abs = guard.resolve_vault_path(a_from, AccessMode::WriteAgent)?;
                 let af_rel = guard.relative_path(&af_abs)?;
-                if af_rel.contains('/') || is_agent_kb_rel_path(&af_rel) {
+                if is_agent_kb_rel_path(&af_rel) || !sleep_acl.is_strictly_inside_inbox(&af_rel) {
                     return Err(CoreError::AccessDenied(format!(
-                        "SleepAgent companion audio move source must be root-level (denied '{af_rel}')"
+                        "SleepAgent companion audio move source must reside inside configured inbox_dir (denied '{af_rel}')"
                     )));
                 }
                 if !matches!(
@@ -1309,19 +1317,22 @@ fn validate_sleep_agent_op(
                 }
                 let at_abs = guard.resolve_vault_path(a_to, AccessMode::WriteAgent)?;
                 let at_rel = guard.relative_path(&at_abs)?;
-                if is_agent_kb_rel_path(&at_rel) {
+                if is_agent_kb_rel_path(&at_rel)
+                    || !sleep_acl.is_strictly_inside_registered_space(&at_rel)
+                    || !matches!(
+                        egress.check_vault_path(&at_rel, EgressContext::SleepScheduled),
+                        Ok(EgressDecision::Allow)
+                    )
+                {
                     return Err(CoreError::AccessDenied(format!(
-                        "SleepAgent may not move companion audio into .agent-kb/ (denied '{at_rel}')"
+                        "SleepAgent companion audio destination must land inside a registered special folder (denied '{at_rel}')"
                     )));
                 }
             }
             for edit in relink_edits {
-                if !matches!(
-                    egress.check_vault_path(&edit.path, EgressContext::SleepScheduled),
-                    Ok(EgressDecision::Allow)
-                ) {
+                if !sleep_acl.can_read_vault_path(guard, egress, &edit.path) {
                     return Err(CoreError::AccessDenied(format!(
-                        "SleepAgent relink_edit '{}' denied by SleepScheduled egress policy",
+                        "SleepAgent relink_edit '{}' denied by sleep whitelist/egress ACL",
                         edit.path
                     )));
                 }
@@ -1417,6 +1428,7 @@ pub(crate) struct RelinkScanOptions<'a> {
     pub access_mode: AccessMode,
     pub skip_paths: &'a HashSet<String>,
     pub sleep_egress: Option<&'a EgressPolicy>,
+    pub sleep_acl: Option<&'a SleepAcl>,
 }
 
 /// Canonical backlink scan and wikilink rewrite helper shared by `ProposalService`
@@ -1453,10 +1465,15 @@ pub(crate) fn collect_backlink_relink_edits(
             continue;
         }
         if let Some(egress) = opts.sleep_egress {
-            if !matches!(
-                egress.check_vault_path(&backlink.src_path, EgressContext::SleepScheduled),
-                Ok(EgressDecision::Allow)
-            ) {
+            let allowed_by_acl = opts.sleep_acl.map_or(true, |acl| {
+                acl.can_read_vault_path(opts.guard, egress, &backlink.src_path)
+            });
+            if !allowed_by_acl
+                || !matches!(
+                    egress.check_vault_path(&backlink.src_path, EgressContext::SleepScheduled),
+                    Ok(EgressDecision::Allow)
+                )
+            {
                 warnings.push(ProposalWarning::ProtectedBacklinkWarning {
                     path: backlink.src_path.clone(),
                     line: backlink.line,

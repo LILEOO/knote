@@ -140,6 +140,7 @@ test.describe('Task 7: MCP/Agent Panel, SettingsModal, Sleep Consolidation, /int
       '2026年Q4跨区域多端统一身份认证与低延迟分布式知识索引平台重构项目交接全周期复盘资料汇总';
 
     fs.mkdirSync(path.join(vaultDir, '星辰平台'), { recursive: true });
+    fs.mkdirSync(path.join(vaultDir, '普通未标记'), { recursive: true });
     fs.mkdirSync(path.join(vaultDir, longProjectName), { recursive: true });
     fs.mkdirSync(path.join(vaultDir, 'notes'), { recursive: true });
     fs.mkdirSync(path.join(vaultDir, '秘钥存储'), { recursive: true });
@@ -169,6 +170,10 @@ test.describe('Task 7: MCP/Agent Panel, SettingsModal, Sleep Consolidation, /int
       );
     }
     fs.writeFileSync(
+      path.join(vaultDir, '普通未标记/noise.md'),
+      '# 未标记目录噪音\n\nE2E_UNMARKED_CANARY_DO_NOT_LEAK\n',
+    );
+    fs.writeFileSync(
       path.join(vaultDir, 'notes/private.md'),
       '# 私人笔记\n\nE2E_PRIVATE_CANARY_DO_NOT_LEAK\n',
     );
@@ -182,17 +187,26 @@ test.describe('Task 7: MCP/Agent Panel, SettingsModal, Sleep Consolidation, /int
     );
     fs.writeFileSync(path.join(vaultDir, 'wiki/index.md'), '# Wiki 索引\n');
 
-    // Missing repo binding + long project display name + long glossary entry
+    // Explicit V2 spaces whitelist: 星辰平台 (sleep_enabled: true) + longProjectName (missing repo for break-ui)
     fs.writeFileSync(
       path.join(vaultDir, '.agent-kb/projects.yaml'),
       [
-        'projects:',
+        'version: 2',
+        'spaces:',
+        '  星辰平台:',
+        '    vault_dir: 星辰平台',
+        '    display_name: 星辰平台',
+        '    sleep_enabled: true',
         `  ${longProjectName}:`,
-        '    repo_path: /nonexistent/missing-repo-for-break-ui-check',
-        '    allow_source_egress: false',
-        `    display_name: ${longProjectName}`,
         `    vault_dir: ${longProjectName}`,
+        `    display_name: ${longProjectName}`,
+        '    sleep_enabled: true',
         '    wiki_page: wiki/long-project.md',
+        '    repos:',
+        '      - id: default',
+        '        kind: external',
+        '        path: /nonexistent/missing-repo-for-break-ui-check',
+        '        allow_source_egress: false',
         '',
       ].join('\n'),
     );
@@ -546,7 +560,17 @@ test.describe('Task 7: MCP/Agent Panel, SettingsModal, Sleep Consolidation, /int
     expect(sleepTraffic).not.toContain('E2E_PRIVATE_CANARY_DO_NOT_LEAK');
     expect(sleepTraffic).not.toContain('E2E_HARD_DENY_CANARY_DO_NOT_LEAK');
     expect(sleepTraffic).not.toContain('E2E_ARCHIVE_CANARY_DO_NOT_LEAK');
+    expect(sleepTraffic).not.toContain('E2E_UNMARKED_CANARY_DO_NOT_LEAK');
     await page.getByTestId('settings-close-btn').click();
+
+    // 3b. Single-space backfill from FileContextMenu ("全量沉淀该空间（回扫历史）")
+    capturedLlmBodies.length = 0;
+    await page.getByTestId('tree-item-星辰平台').click({ button: 'right' });
+    await page.getByTestId('ctx-backfill-sleep').click();
+    await expect(page.getByTestId('notice-banner')).toContainText('已回扫「星辰平台」');
+    await expect(page.getByTestId('proposals-badge')).toHaveText('2');
+    const backfillTraffic = capturedLlmBodies.join('\n');
+    expect(backfillTraffic).not.toContain('E2E_UNMARKED_CANARY_DO_NOT_LEAK');
 
     // 4. /interrupt-ui audit: rapid mid-flight toggles + Esc mid-transition + click-through
     for (let i = 0; i < 6; i += 1) {

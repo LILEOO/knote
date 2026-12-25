@@ -2,13 +2,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use unicode_normalization::UnicodeNormalization;
 
+use crate::agent::sleep::SleepScheduler;
 use crate::error::{CoreError, CoreResult};
 use crate::policy::egress::{EgressPolicy, RepoReadKind};
 use crate::policy::path_guard::{
@@ -189,6 +190,7 @@ pub struct ProjectRegistry {
     graph: Arc<MarkdownGraphEngine>,
     events: broadcast::Sender<CoreEvent>,
     embedded_index: Option<Arc<EmbeddedRepoIndex>>,
+    sleep_slot: Option<Arc<OnceLock<Weak<SleepScheduler>>>>,
 }
 
 impl ProjectRegistry {
@@ -206,11 +208,17 @@ impl ProjectRegistry {
             graph,
             events,
             embedded_index: None,
+            sleep_slot: None,
         }
     }
 
     pub fn with_embedded_index(mut self, embedded_index: Arc<EmbeddedRepoIndex>) -> Self {
         self.embedded_index = Some(embedded_index);
+        self
+    }
+
+    pub fn with_sleep_slot(mut self, sleep_slot: Arc<OnceLock<Weak<SleepScheduler>>>) -> Self {
+        self.sleep_slot = Some(sleep_slot);
         self
     }
 
@@ -373,7 +381,7 @@ impl ProjectRegistry {
             .guard
             .resolve_vault_path(PROJECTS_REL_PATH, AccessMode::WriteHuman)?;
 
-        let (resolved_id, updated_file) = {
+        let (resolved_id, is_new_space, updated_file) = {
             let _lock = self.vault.lock_write()?;
             let existing = match fs::read(&projects_abs) {
                 Ok(bytes) => bytes,
@@ -392,6 +400,7 @@ impl ProjectRegistry {
             ensure_unique_vault_dir(&doc, &resolved_id, &clean_dir)?;
 
             let prev = doc.spaces.get(&resolved_id).cloned();
+            let is_new_space = prev.is_none();
             let display_name = match req.display_name.as_deref() {
                 Some(raw) => {
                     let t = raw.trim();
@@ -436,10 +445,22 @@ impl ProjectRegistry {
                 fs::create_dir_all(parent)?;
             }
             atomic_write_bytes(parent, &projects_abs, yaml.as_bytes())?;
-            (resolved_id, doc)
+            (resolved_id, is_new_space, doc)
         };
 
         self.refresh_embedded_index_from_file(&updated_file);
+        if is_new_space {
+            if let Some(sleep) = self
+                .sleep_slot
+                .as_ref()
+                .and_then(|slot| slot.get())
+                .and_then(|weak| weak.upgrade())
+            {
+                if let Err(err) = sleep.init_space_cursor_now(&resolved_id) {
+                    tracing::warn!(space_id = %resolved_id, error = %err, "failed to initialize sleep cursor");
+                }
+            }
+        }
         let _ = self.events.send(CoreEvent::VaultChanged);
         self.get(&resolved_id)
     }
@@ -464,7 +485,7 @@ impl ProjectRegistry {
             .guard
             .resolve_vault_path(PROJECTS_REL_PATH, AccessMode::WriteHuman)?;
 
-        let updated_file = {
+        let (found_key, updated_file) = {
             let _lock = self.vault.lock_write()?;
             let existing = match fs::read(&projects_abs) {
                 Ok(bytes) => bytes,
@@ -495,10 +516,18 @@ impl ProjectRegistry {
                 fs::create_dir_all(parent)?;
             }
             atomic_write_bytes(parent, &projects_abs, yaml.as_bytes())?;
-            doc
+            (found_key, doc)
         };
 
         self.refresh_embedded_index_from_file(&updated_file);
+        if let Some(sleep) = self
+            .sleep_slot
+            .as_ref()
+            .and_then(|slot| slot.get())
+            .and_then(|weak| weak.upgrade())
+        {
+            let _ = sleep.remove_space_cursor(&found_key);
+        }
         let _ = self.events.send(CoreEvent::VaultChanged);
         Ok(())
     }
@@ -2583,7 +2612,7 @@ fn resolve_auto_repo_id(used_keys: &BTreeSet<String>, base_name: &str) -> String
     }
 }
 
-fn norm_dir_key(s: &str) -> String {
+pub(crate) fn norm_dir_key(s: &str) -> String {
     s.trim().nfc().flat_map(char::to_lowercase).collect()
 }
 

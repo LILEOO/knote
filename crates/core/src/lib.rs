@@ -24,7 +24,7 @@ pub use agent::runtime::{
     AgentToolBadge, AgentTurnRecord,
 };
 pub use agent::sleep::{
-    SleepRunReport, SleepScheduler, SleepState, SleepTrigger, UpdateSleepConfigReq,
+    SleepCursor, SleepRunReport, SleepScheduler, SleepState, SleepTrigger, UpdateSleepConfigReq,
 };
 pub use semantic::memsearch::{
     IndexStatus, MemsearchBridge, MemsearchConfig, ReindexResult, RelatedNoteHit, SearchMode,
@@ -186,6 +186,7 @@ impl CoreApp {
                     .with_embedded_index(Arc::clone(&embedded_index)),
             ),
         };
+        let sleep_slot: Arc<OnceLock<Weak<SleepScheduler>>> = Arc::new(OnceLock::new());
         let projects = Arc::new(
             ProjectRegistry::new(
                 Arc::clone(&guard),
@@ -194,7 +195,8 @@ impl CoreApp {
                 Arc::clone(&graph),
                 events.clone(),
             )
-            .with_embedded_index(Arc::clone(&embedded_index)),
+            .with_embedded_index(Arc::clone(&embedded_index))
+            .with_sleep_slot(Arc::clone(&sleep_slot)),
         );
         projects.refresh_embedded_index();
         let glossary = Arc::new(GlossaryService::new(Arc::clone(&guard)));
@@ -228,7 +230,6 @@ impl CoreApp {
             )
             .with_embedded_index(Arc::clone(&embedded_index)),
         );
-        let sleep_slot: Arc<OnceLock<Weak<SleepScheduler>>> = Arc::new(OnceLock::new());
         let tf_vault = Arc::clone(&vault);
         let tf_graph = Arc::clone(&graph);
         let tf_projects = Arc::clone(&projects);
@@ -260,6 +261,8 @@ impl CoreApp {
         let sleep = Arc::new(SleepScheduler::new(
             Arc::clone(&guard),
             Arc::clone(&egress),
+            Arc::clone(&settings),
+            Arc::clone(&embedded_index),
             Arc::clone(&projects),
             Arc::clone(&agent),
             events.clone(),
@@ -516,6 +519,7 @@ impl CoreApp {
                         access_mode: AccessMode::WriteHuman,
                         skip_paths: &empty_skips,
                         sleep_egress: None,
+                        sleep_acl: None,
                     },
                     &mut staged_contents,
                 )?;
@@ -747,6 +751,9 @@ impl CoreApp {
         };
 
         let _ = self.graph.remove_path_or_prefix(&target_rel);
+        for sid in &removed_spaces {
+            let _ = self.sleep.remove_space_cursor(sid);
+        }
         let _ = self.events.send(CoreEvent::VaultChanged);
 
         Ok(TrashOpResult {

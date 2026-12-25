@@ -575,22 +575,6 @@ impl ProjectRegistry {
                     .into_owned()
             };
 
-            let existing_ids: BTreeSet<String> = self
-                .resolve_space_repos(
-                    &found_space_id,
-                    &doc.spaces[&found_space_id],
-                    &doc.spaces,
-                )
-                .into_iter()
-                .map(|r| norm_dir_key(&r.id))
-                .collect();
-            let space_entry = doc.spaces.get_mut(&found_space_id).expect("space exists");
-            if kind == RepoKind::Embedded {
-                space_entry
-                    .ignored_embedded_repos
-                    .retain(|p| norm_rel_dir_key(p) != norm_target_key);
-            }
-
             let explicit_repo_id = req
                 .repo_id
                 .as_deref()
@@ -598,7 +582,7 @@ impl ProjectRegistry {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
 
-            let match_idx = space_entry.repos.iter().position(|r| {
+            let match_idx = doc.spaces[&found_space_id].repos.iter().position(|r| {
                 if let Some(ref rid) = explicit_repo_id {
                     if r.id == *rid || norm_dir_key(&r.id) == norm_dir_key(rid) {
                         return true;
@@ -615,6 +599,40 @@ impl ProjectRegistry {
                         == norm_target_key
                 }
             });
+
+            // Lazily collect effective repo IDs only when inserting a repo without an explicit ID,
+            // excluding the target auto-detected embedded repo itself so it never self-collides.
+            let generated_repo_id = if match_idx.is_none() && explicit_repo_id.is_none() {
+                let existing_ids: BTreeSet<String> = self
+                    .resolve_space_repos(
+                        &found_space_id,
+                        &doc.spaces[&found_space_id],
+                        &doc.spaces,
+                    )
+                    .into_iter()
+                    .filter(|r| {
+                        !(kind == RepoKind::Embedded
+                            && r.kind == RepoKind::Embedded
+                            && norm_rel_dir_key(&path_to_forward_slashes(&r.path))
+                                == norm_target_key)
+                    })
+                    .map(|r| norm_dir_key(&r.id))
+                    .collect();
+                let base_name = normalized_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "repo".into());
+                Some(resolve_auto_repo_id(&existing_ids, &base_name))
+            } else {
+                None
+            };
+
+            let space_entry = doc.spaces.get_mut(&found_space_id).expect("space exists");
+            if kind == RepoKind::Embedded {
+                space_entry
+                    .ignored_embedded_repos
+                    .retain(|p| norm_rel_dir_key(p) != norm_target_key);
+            }
 
             let normalized_focus = req.focus_paths.map(|items| {
                 items
@@ -646,13 +664,9 @@ impl ProjectRegistry {
                     slot.focus_paths = focus;
                 }
             } else {
-                let repo_id = explicit_repo_id.unwrap_or_else(|| {
-                    let base_name = normalized_path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "repo".into());
-                    resolve_auto_repo_id(&existing_ids, &base_name)
-                });
+                let repo_id = explicit_repo_id
+                    .or(generated_repo_id)
+                    .expect("generated_repo_id computed when explicit_repo_id is None");
                 let label = req
                     .label
                     .as_deref()
@@ -837,35 +851,46 @@ impl ProjectRegistry {
                 .ok_or_else(|| CoreError::NotFound(format!("space not found: {clean_space}")))?;
 
             let space_vault_dir = doc.spaces[&found_space_id].vault_dir.clone();
-            let existing_ids: BTreeSet<String> = self
-                .resolve_space_repos(
-                    &found_space_id,
-                    &doc.spaces[&found_space_id],
-                    &doc.spaces,
-                )
-                .into_iter()
-                .map(|r| norm_dir_key(&r.id))
-                .collect();
-            let space_entry = doc.spaces.get_mut(&found_space_id).expect("space exists");
 
             if enabled {
                 let canonical_rel =
                     self.validate_embedded_repo_rel_path(&space_vault_dir, rel_dir)?;
                 let rel_key = norm_rel_dir_key(&canonical_rel);
-                space_entry
-                    .ignored_embedded_repos
-                    .retain(|p| norm_rel_dir_key(p) != rel_key);
-
-                let already_present = space_entry.repos.iter().any(|r| {
+                let already_present = doc.spaces[&found_space_id].repos.iter().any(|r| {
                     r.kind == RepoKind::Embedded
                         && norm_rel_dir_key(&path_to_forward_slashes(&r.path)) == rel_key
                 });
-                if !already_present {
+                // Lazily collect effective repo IDs only when inserting, excluding the target
+                // auto-detected embedded repo itself so it never self-collides into `<name>-2`.
+                let generated_repo_id = if !already_present {
+                    let existing_ids: BTreeSet<String> = self
+                        .resolve_space_repos(
+                            &found_space_id,
+                            &doc.spaces[&found_space_id],
+                            &doc.spaces,
+                        )
+                        .into_iter()
+                        .filter(|r| {
+                            !(r.kind == RepoKind::Embedded
+                                && norm_rel_dir_key(&path_to_forward_slashes(&r.path)) == rel_key)
+                        })
+                        .map(|r| norm_dir_key(&r.id))
+                        .collect();
                     let base = Path::new(&canonical_rel)
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "code".into());
-                    let repo_id = resolve_auto_repo_id(&existing_ids, &base);
+                    Some(resolve_auto_repo_id(&existing_ids, &base))
+                } else {
+                    None
+                };
+
+                let space_entry = doc.spaces.get_mut(&found_space_id).expect("space exists");
+                space_entry
+                    .ignored_embedded_repos
+                    .retain(|p| norm_rel_dir_key(p) != rel_key);
+
+                if let Some(repo_id) = generated_repo_id {
                     space_entry.repos.push(RepoBindingEntry {
                         id: repo_id,
                         kind: RepoKind::Embedded,
@@ -876,6 +901,7 @@ impl ProjectRegistry {
                     });
                 }
             } else {
+                let space_entry = doc.spaces.get_mut(&found_space_id).expect("space exists");
                 let clean_rel = rel_dir.trim().replace('\\', "/");
                 let clean_rel = clean_rel.trim_start_matches("./").trim_matches('/');
                 if clean_rel.is_empty() {

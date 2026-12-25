@@ -941,3 +941,71 @@ fn bind_repo_auto_id_avoids_colliding_with_auto_detected_embedded_repo() {
     assert_eq!(emb.id, "web", "auto-detected embedded repo id must stay stable");
     assert_eq!(ext.id, "web-2", "external repo must receive disambiguated id 'web-2'");
 }
+
+#[test]
+fn bind_repo_and_set_embedded_dir_keep_auto_detected_embedded_repo_id() {
+    let (_tmp, app) = setup_app();
+    let vault_root = app.guard().vault_root();
+    fs::create_dir_all(vault_root.join("自冲突空间/web")).unwrap();
+    fs::create_dir_all(vault_root.join("自冲突空间/mini-app")).unwrap();
+    init_temp_git_repo(&vault_root.join("自冲突空间/web"), "web-self");
+    init_temp_git_repo(&vault_root.join("自冲突空间/mini-app"), "mini-self");
+
+    let initial = app
+        .projects()
+        .upsert_space(
+            CallerRole::HumanUI,
+            UpsertSpaceReq {
+                space_id: Some("self-id".into()),
+                vault_dir: "自冲突空间".into(),
+                display_name: None,
+                sleep_enabled: Some(true),
+                wiki_page: None,
+            },
+        )
+        .unwrap();
+    assert!(initial.repos.iter().any(|r| r.id == "web" && r.auto_detected));
+    assert!(initial.repos.iter().any(|r| r.id == "mini-app" && r.auto_detected));
+
+    // 1. set_embedded_code_dir(..., true) on auto-detected "web" must keep id == "web".
+    let after_set = app
+        .projects()
+        .set_embedded_code_dir(CallerRole::HumanUI, "self-id", "自冲突空间/web", true)
+        .unwrap();
+    let web_repo = after_set
+        .repos
+        .iter()
+        .find(|r| r.path.to_string_lossy() == "自冲突空间/web")
+        .expect("web repo");
+    assert_eq!(
+        web_repo.id, "web",
+        "set_embedded_code_dir must not self-collide and rename 'web' to 'web-2'"
+    );
+
+    // 2. bind_repo(Embedded, repo_id: None) on auto-detected "mini-app" must keep id == "mini-app".
+    let after_bind = app
+        .projects()
+        .bind_repo(
+            CallerRole::HumanUI,
+            BindRepoReq {
+                space_id: "self-id".into(),
+                repo_id: None,
+                kind: Some(RepoKind::Embedded),
+                path: "自冲突空间/mini-app".into(),
+                label: Some("本地小程序".into()),
+                allow_source_egress: true,
+                focus_paths: None,
+            },
+        )
+        .unwrap();
+    let mini_repo = after_bind
+        .repos
+        .iter()
+        .find(|r| r.path.to_string_lossy() == "自冲突空间/mini-app")
+        .expect("mini-app repo");
+    assert_eq!(
+        mini_repo.id, "mini-app",
+        "bind_repo(Embedded, repo_id: None) must not self-collide and rename 'mini-app' to 'mini-app-2'"
+    );
+    assert!(mini_repo.allow_source_egress);
+}

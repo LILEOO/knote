@@ -16,7 +16,9 @@ use crate::agent::runtime::{AgentProposalBadge, AgentRuntime};
 use crate::error::{CoreError, CoreResult};
 use crate::policy::egress::{EgressContext, EgressDecision, EgressPolicy};
 use crate::policy::path_guard::{AccessMode, PathGuard};
-use crate::policy::settings::{read_settings_from_disk, VaultSettingsService};
+use crate::policy::settings::{
+    read_settings_from_disk, resolve_canonical_inbox_dir, VaultSettingsService,
+};
 use crate::policy::walk_filter::{VaultWalkFilter, WalkPurpose};
 use crate::project::embedded_index::EmbeddedRepoIndex;
 use crate::project::registry::{
@@ -193,14 +195,9 @@ impl SleepAcl {
 
         let inbox_key = read_settings_from_disk(guard).ok().and_then(|s| {
             let raw = s.inbox_dir?;
-            let key = norm_rel_dir_key(&raw);
-            if key.is_empty() || Self::is_wiki_path(&key) || Self::is_agent_kb_path(&key) {
-                return None;
-            }
-            match guard.resolve_vault_path(&raw, AccessMode::List) {
-                Ok(_) => Some(key),
-                Err(_) => None,
-            }
+            let canonical_rel = resolve_canonical_inbox_dir(guard, &raw).ok().flatten()?;
+            let key = norm_rel_dir_key(&canonical_rel);
+            (!key.is_empty()).then_some(key)
         });
 
         Self { spaces, inbox_key }
@@ -1043,24 +1040,24 @@ impl SleepScheduler {
             None
         } else {
             settings.inbox_dir.as_deref().and_then(|raw| {
-                let clean = raw.trim().replace('\\', "/").trim_matches('/').to_string();
-                if clean.is_empty()
-                    || SleepAcl::is_wiki_path(&clean)
-                    || SleepAcl::is_agent_kb_path(&clean)
-                {
-                    return None;
-                }
-                let abs = self.guard.resolve_vault_path(&clean, AccessMode::List).ok()?;
+                let canonical_rel = resolve_canonical_inbox_dir(&self.guard, raw)
+                    .ok()
+                    .flatten()?;
+                let abs = self
+                    .guard
+                    .resolve_vault_path(&canonical_rel, AccessMode::List)
+                    .ok()?;
                 if !abs.is_dir() {
                     return None;
                 }
                 if !matches!(
-                    self.egress.check_vault_path(&clean, EgressContext::SleepScheduled),
+                    self.egress
+                        .check_vault_path(&canonical_rel, EgressContext::SleepScheduled),
                     Ok(EgressDecision::Allow)
                 ) {
                     return None;
                 }
-                Some(clean)
+                Some(canonical_rel)
             })
         };
 

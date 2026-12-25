@@ -1031,8 +1031,24 @@ async fn inbox_dir_cannot_override_nested_disabled_space_or_target_wiki_or_agent
     fs::write(vault.join("intake/draft.md"), "# Draft\nINTAKE_OK_CANARY\n").unwrap();
     fs::write(vault.join("intake/sub-off/secret.md"), "# SubOff\nNESTED_OFF_CANARY\n").unwrap();
 
-    // 1. VaultSettingsService rejects wiki/ and .agent-kb/ as inbox_dir.
-    for bad_inbox in ["wiki", "wiki/sub", ".agent-kb", ".agent-kb/sub"] {
+    // 1. VaultSettingsService rejects wiki/ and .agent-kb/ (including non-canonical forms & symlinks) as inbox_dir.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("wiki", vault.join("drop")).unwrap();
+
+    let mut bad_inboxes = vec![
+        "wiki",
+        "wiki/sub",
+        "./wiki",
+        "intake/../wiki",
+        ".agent-kb",
+        ".agent-kb/sub",
+        "./.agent-kb",
+        "intake/../.agent-kb",
+    ];
+    #[cfg(unix)]
+    bad_inboxes.push("drop");
+
+    for bad_inbox in bad_inboxes {
         let err = app.settings().update(
             CallerRole::HumanUI,
             VaultSettings {
@@ -1046,32 +1062,61 @@ async fn inbox_dir_cannot_override_nested_disabled_space_or_target_wiki_or_agent
         );
     }
 
+    // Valid non-canonical inbox_dir is normalized to canonical relative path on save.
+    let saved_inbox = app
+        .settings()
+        .update(
+            CallerRole::HumanUI,
+            VaultSettings {
+                inbox_dir: Some("./intake/".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(saved_inbox.inbox_dir.as_deref(), Some("intake"));
+
     register_space(&app, "target", "target", true);
     register_space(&app, "sub-off", "intake/sub-off", false);
 
-    // 2. Hand-edited settings.yaml with inbox_dir: wiki must still fail closed in SleepAcl & SleepScheduler.
-    fs::write(vault.join(".agent-kb/settings.yaml"), "inbox_dir: wiki\n").unwrap();
-    let wiki_move = app.proposals().create(
-        CallerRole::SleepAgent,
-        CreateProposalReq {
-            title: "Move wiki index".into(),
-            rationale: "must fail".into(),
-            ops: vec![ProposalOp::MoveAndRelink {
-                from: "wiki/index.md".into(),
-                to: "target/index.md".into(),
-                companion_audio_moves: vec![],
-                relink_edits: vec![],
-            }],
-            source_refs: vec![],
-        },
-    );
-    assert!(matches!(wiki_move, Err(CoreError::AccessDenied(_))));
-    let dry_wiki_inbox = app
-        .sleep()
-        .run_once(None, true, SleepTrigger::Manual)
-        .await
+    // 2. Hand-edited settings.yaml with non-canonical wiki/ or symlink drop -> wiki must still fail closed in SleepAcl & SleepScheduler.
+    let mut hand_edited_bad = vec!["wiki", "./wiki", "intake/../wiki", "./.agent-kb", "intake/../.agent-kb"];
+    #[cfg(unix)]
+    hand_edited_bad.push("drop");
+    for raw_bad in hand_edited_bad {
+        fs::write(
+            vault.join(".agent-kb/settings.yaml"),
+            format!("inbox_dir: \"{raw_bad}\"\n"),
+        )
         .unwrap();
-    assert!(!dry_wiki_inbox.scanned_inbox_files.iter().any(|p| p.starts_with("wiki/")));
+        let wiki_move = app.proposals().create(
+            CallerRole::SleepAgent,
+            CreateProposalReq {
+                title: "Move wiki index".into(),
+                rationale: "must fail".into(),
+                ops: vec![ProposalOp::MoveAndRelink {
+                    from: "wiki/index.md".into(),
+                    to: "target/index.md".into(),
+                    companion_audio_moves: vec![],
+                    relink_edits: vec![],
+                }],
+                source_refs: vec![],
+            },
+        );
+        assert!(
+            matches!(wiki_move, Err(CoreError::AccessDenied(_))),
+            "expected AccessDenied for hand-edited inbox_dir='{raw_bad}', got {wiki_move:?}"
+        );
+        let dry_bad_inbox = app
+            .sleep()
+            .run_once(None, true, SleepTrigger::Manual)
+            .await
+            .unwrap();
+        assert!(
+            !dry_bad_inbox.scanned_inbox_files.iter().any(|p| p.starts_with("wiki/")),
+            "hand-edited inbox_dir='{raw_bad}' must not scan wiki/: {:?}",
+            dry_bad_inbox.scanned_inbox_files
+        );
+    }
 
     // 3. inbox_dir as ancestor of disabled space must NOT override disabled space ACL.
     app.settings()

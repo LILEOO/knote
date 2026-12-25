@@ -170,33 +170,7 @@ impl VaultSettingsService {
         let extra_deny_paths = sanitize_path_list(raw.extra_deny_paths, "extra_deny_paths")?;
 
         let inbox_dir = match raw.inbox_dir {
-            Some(s) => {
-                let cleaned = s.trim().replace('\\', "/").trim_matches('/').to_string();
-                if cleaned.is_empty() {
-                    None
-                } else {
-                    if cleaned.contains('\0') {
-                        return Err(CoreError::AccessDenied(
-                            "inbox_dir contains null byte".into(),
-                        ));
-                    }
-                    let _ = self.guard.resolve_vault_path(&cleaned, AccessMode::List)?;
-                    if let Some(first_seg) = cleaned.split('/').find(|s| !s.is_empty()) {
-                        let first_key = normalize_segment_key(first_seg);
-                        if first_key == ".agent-kb" {
-                            return Err(CoreError::AccessDenied(
-                                "inbox_dir cannot point to '.agent-kb'".into(),
-                            ));
-                        }
-                        if first_key == "wiki" {
-                            return Err(CoreError::InvalidInput(
-                                "inbox_dir cannot point to 'wiki/'".into(),
-                            ));
-                        }
-                    }
-                    Some(cleaned)
-                }
-            }
+            Some(s) => resolve_canonical_inbox_dir(&self.guard, &s)?,
             None => None,
         };
 
@@ -228,6 +202,52 @@ impl VaultSettingsService {
             show_dotfiles: raw.show_dotfiles,
         })
     }
+}
+
+pub(crate) fn resolve_canonical_inbox_dir(
+    guard: &PathGuard,
+    raw: &str,
+) -> CoreResult<Option<String>> {
+    let cleaned = raw.trim().replace('\\', "/");
+    let cleaned = cleaned.trim_matches('/');
+    if cleaned.is_empty() {
+        return Ok(None);
+    }
+    if cleaned.contains('\0') {
+        return Err(CoreError::AccessDenied(
+            "inbox_dir contains null byte".into(),
+        ));
+    }
+    let resolved = guard.resolve_vault_path(cleaned, AccessMode::List)?;
+    let canonical_rel = guard.relative_path(&resolved)?;
+    let canonical_rel = canonical_rel.trim_matches('/').to_string();
+    if canonical_rel.is_empty() || canonical_rel == "." {
+        return Err(CoreError::InvalidInput(
+            "inbox_dir cannot point to the vault root".into(),
+        ));
+    }
+    if let Some(first_seg) = canonical_rel.split('/').find(|s| !s.is_empty()) {
+        let first_key = normalize_segment_key(first_seg);
+        if first_key == ".agent-kb" {
+            return Err(CoreError::AccessDenied(
+                "inbox_dir cannot point to '.agent-kb'".into(),
+            ));
+        }
+        if first_key == "wiki" {
+            return Err(CoreError::InvalidInput(
+                "inbox_dir cannot point to 'wiki/'".into(),
+            ));
+        }
+    }
+    let raw_abs = guard.vault_root().join(cleaned);
+    if let Ok(meta) = fs::symlink_metadata(&raw_abs) {
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::AccessDenied(
+                "inbox_dir cannot be a symlink".into(),
+            ));
+        }
+    }
+    Ok(Some(canonical_rel))
 }
 
 pub(crate) fn read_settings_from_disk(guard: &PathGuard) -> CoreResult<VaultSettings> {

@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  clearAssetBlobCache,
   CoreApiError,
   coreClient,
   isTauriRuntime,
@@ -34,12 +35,14 @@ import {
   type NoteDocument,
   type ProjectManifest,
   type Proposal,
+  type RecentVaultEntry,
   type RecordingSession,
   type RecordingState,
   type RecordingStatus,
   type RepoManifest,
   type TreeEntry,
   type UpsertSpaceReq,
+  type VaultSettings,
 } from '../lib/coreClient';
 import { Sidebar } from './Sidebar';
 import { EditorPane, type EditorPaneHandle } from './EditorPane';
@@ -239,6 +242,16 @@ export function AppShell() {
   const [pendingSwitch, setPendingSwitch] = useState<PendingSwitchAction | null>(null);
   const [pendingSwitchBusy, setPendingSwitchBusy] = useState(false);
   const [vaultName, setVaultName] = useState('Vault');
+  const [vaultRoot, setVaultRoot] = useState('');
+  const [vaultId, setVaultId] = useState('');
+  const [recentVaults, setRecentVaults] = useState<RecentVaultEntry[]>([]);
+  const [vaultSettings, setVaultSettings] = useState<VaultSettings>({
+    protected_paths: [],
+    extra_deny_paths: [],
+    inbox_dir: null,
+    attachments_dir: 'Attachments',
+    show_dotfiles: false,
+  });
   const [connected, setConnected] = useState(false);
   const [loadingTree, setLoadingTree] = useState(true);
   const [entries, setEntries] = useState<TreeEntry[]>([]);
@@ -300,7 +313,10 @@ export function AppShell() {
 
   const initialAutoSelectedRef = useRef(false);
   const vaultNameRef = useRef('Vault');
+  const vaultIdRef = useRef('');
   const tabsHydratedRef = useRef(false);
+  const appPrefsHydratedRef = useRef(false);
+  const skipNextAppPrefsSyncRef = useRef(false);
   const editorRef = useRef<EditorPaneHandle | null>(null);
   const ellipsisRef = useRef<HTMLDivElement | null>(null);
   const autoSaveTimerRef = useRef<number | null>(null);
@@ -416,6 +432,17 @@ export function AppShell() {
   useEffect(() => {
     applyPreferencesToDom(prefs, document.documentElement, systemPrefersDark);
     savePreferences(prefs);
+    if (!appPrefsHydratedRef.current) return;
+    if (skipNextAppPrefsSyncRef.current) {
+      skipNextAppPrefsSyncRef.current = false;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void coreClient
+        .updateAppSettings(prefs as unknown as Record<string, unknown>)
+        .catch(() => {});
+    }, 180);
+    return () => window.clearTimeout(timer);
   }, [prefs, systemPrefersDark]);
 
   useEffect(() => {
@@ -437,8 +464,9 @@ export function AppShell() {
 
   useEffect(() => {
     if (!tabsHydratedRef.current) return;
-    writePersistedTabs(vaultNameRef.current, tabs, activePath);
-  }, [tabs, activePath]);
+    const key = vaultIdRef.current || vaultNameRef.current;
+    writePersistedTabs(key, tabs, activePath);
+  }, [tabs, activePath, vaultId]);
 
   useEffect(() => {
     if (isTauriRuntime()) {
@@ -1035,6 +1063,36 @@ export function AppShell() {
     }
   }, []);
 
+  const refreshVaultSettings = useCallback(async () => {
+    try {
+      const vs = await coreClient.getVaultSettings();
+      setVaultSettings(vs);
+    } catch {
+      // Non-fatal during initial disconnect or agent-token dev contexts.
+    }
+  }, []);
+
+  const refreshAppSettings = useCallback(async (hydratePrefs = false) => {
+    try {
+      const cfg = await coreClient.getAppSettings();
+      setRecentVaults(cfg.recent_vaults ?? []);
+      if (hydratePrefs && cfg.ui_preferences && Object.keys(cfg.ui_preferences).length > 0) {
+        skipNextAppPrefsSyncRef.current = true;
+        setPrefs((prev) => ({
+          ...prev,
+          ...(cfg.ui_preferences as Partial<EditorPreferences>),
+        }));
+      }
+      if (hydratePrefs) {
+        appPrefsHydratedRef.current = true;
+      }
+    } catch {
+      if (hydratePrefs) {
+        appPrefsHydratedRef.current = true;
+      }
+    }
+  }, []);
+
   const refreshTree = useCallback(
     async (autoSelect = false) => {
       setLoadingTree(true);
@@ -1043,19 +1101,27 @@ export function AppShell() {
           coreClient.health(),
           coreClient.listTree(),
         ]);
+        const nextVaultKey = health.vault_id || health.vault_name;
         setConnected(health.ok);
         setVaultName(health.vault_name);
         vaultNameRef.current = health.vault_name;
+        if (health.vault_root) setVaultRoot(health.vault_root);
+        if (health.vault_id) {
+          setVaultId(health.vault_id);
+          vaultIdRef.current = health.vault_id;
+        }
         setEntries(tree);
         setErrorBanner(null);
         void refreshProposals();
         void refreshProjects();
         void refreshGlossary();
         void refreshCaptureState();
+        void refreshVaultSettings();
+        void refreshAppSettings(autoSelect && !initialAutoSelectedRef.current);
 
         if (autoSelect && !initialAutoSelectedRef.current) {
           initialAutoSelectedRef.current = true;
-          const persisted = readPersistedTabs(health.vault_name);
+          const persisted = readPersistedTabs(nextVaultKey);
           const validTabs = persisted.tabs.filter((p) => treeContainsPath(tree, p));
           const preferred =
             persisted.activePath && validTabs.includes(persisted.activePath)
@@ -1083,7 +1149,214 @@ export function AppShell() {
         setLoadingTree(false);
       }
     },
-    [openNote, refreshProposals, refreshProjects, refreshGlossary, refreshCaptureState],
+    [
+      openNote,
+      refreshProposals,
+      refreshProjects,
+      refreshGlossary,
+      refreshCaptureState,
+      refreshVaultSettings,
+      refreshAppSettings,
+    ],
+  );
+
+  const reloadForSwitchedVault = useCallback(
+    async (info: {
+      vault_root: string;
+      vault_name: string;
+      vault_id: string;
+      recent_vaults?: RecentVaultEntry[];
+    }) => {
+      if (info.vault_id && vaultIdRef.current === info.vault_id) {
+        if (info.recent_vaults) setRecentVaults(info.recent_vaults);
+        return;
+      }
+
+      clearAutoSaveTimer();
+      clearAssetBlobCache();
+      tabsHydratedRef.current = false;
+      docEpochRef.current += 1;
+      openSeqRef.current += 1;
+      inFlightSaveRef.current = null;
+      pendingNavRef.current = false;
+      setSaving(false);
+
+      activeDocRef.current = null;
+      draftRef.current = '';
+      setActiveDoc(null);
+      setDraft('');
+      setActivePdfPath(null);
+      setActiveBinaryPath(null);
+      setBinaryNotice(null);
+      setSplitPath(null);
+      setSplitDoc(null);
+      setSelectedProjectId(null);
+      setGitSummaries({});
+      setGlossaryEntries([]);
+      setGlossarySha(null);
+      setGlossaryViewOpen(false);
+      setEditingSpaceId(null);
+      setEditingTargetFolder(null);
+      setSpaceSheetOpen(false);
+      setPendingSwitch(null);
+      setProposals([]);
+      setPendingProposalsCount(0);
+      setConflictMessage(null);
+      saveBadgeRef.current = 'idle';
+      setSaveBadge('idle');
+      setErrorBanner(null);
+      setTabs([]);
+      setActivePath(null);
+
+      setVaultRoot(info.vault_root);
+      setVaultName(info.vault_name);
+      vaultNameRef.current = info.vault_name;
+      setVaultId(info.vault_id);
+      vaultIdRef.current = info.vault_id;
+      if (info.recent_vaults) setRecentVaults(info.recent_vaults);
+
+      setLoadingTree(true);
+      try {
+        const tree = await coreClient.listTree();
+        setEntries(tree);
+        setConnected(true);
+        void refreshProposals();
+        void refreshProjects();
+        void refreshGlossary();
+        void refreshCaptureState();
+        void refreshVaultSettings();
+        void refreshAppSettings(false);
+        setRefreshLinksTick((t) => t + 1);
+
+        const persisted = readPersistedTabs(info.vault_id || info.vault_name);
+        const validTabs = persisted.tabs.filter((p) => treeContainsPath(tree, p));
+        const preferred =
+          persisted.activePath && validTabs.includes(persisted.activePath)
+            ? persisted.activePath
+            : (validTabs[validTabs.length - 1] ?? null);
+        setTabs(validTabs);
+        if (preferred) {
+          const opened = await openNote(preferred, {
+            suppressNotFoundBanner: true,
+            skipDirtyCheck: true,
+          });
+          if (!opened) {
+            setTabs((prev) => prev.filter((p) => p !== preferred));
+          }
+        }
+        tabsHydratedRef.current = true;
+      } catch (err) {
+        tabsHydratedRef.current = true;
+        setErrorBanner(err instanceof Error ? err.message : '加载切换后的 Vault 失败');
+      } finally {
+        setLoadingTree(false);
+      }
+    },
+    [
+      clearAutoSaveTimer,
+      openNote,
+      refreshProposals,
+      refreshProjects,
+      refreshGlossary,
+      refreshCaptureState,
+      refreshVaultSettings,
+      refreshAppSettings,
+    ],
+  );
+
+  const handleUpdateVaultSettings = useCallback(
+    async (next: VaultSettings): Promise<VaultSettings> => {
+      const updated = await coreClient.updateVaultSettings(next);
+      setVaultSettings(updated);
+      await refreshTree(false);
+      await refreshProjects();
+      setRefreshLinksTick((t) => t + 1);
+      return updated;
+    },
+    [refreshTree, refreshProjects],
+  );
+
+  const handleSwitchVault = useCallback(
+    async (nextRoot: string) => {
+      const trimmed = nextRoot.trim();
+      if (!trimmed) return;
+      if (recordingState !== 'idle') {
+        const msg = '正在录音中，请先停止录音后再切换 Vault';
+        setErrorBanner(msg);
+        throw new Error(msg);
+      }
+      const cur = activeDocRef.current;
+      if (cur && isBufferDirty()) {
+        if (cur.in_embedded_repo || saveBadgeRef.current === 'conflict') {
+          const msg = '当前文件存在未保存的本地代码仓修改或冲突，请先保存或放弃后再切换 Vault';
+          setErrorBanner(msg);
+          throw new Error(msg);
+        }
+        const ok = await handleSave();
+        if (!ok) {
+          throw new Error('保存当前笔记失败，已取消切换 Vault');
+        }
+      }
+      const res = await coreClient.switchVault(trimmed);
+      await reloadForSwitchedVault(res);
+      setNoticeBanner(`已切换至 Vault：${res.vault_name}`);
+    },
+    [recordingState, isBufferDirty, handleSave, reloadForSwitchedVault],
+  );
+
+  const handlePickOtherVault = useCallback(async () => {
+    const picked = await coreClient.pickVaultFolder();
+    if (!picked) return;
+    try {
+      await handleSwitchVault(picked);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : '切换 Vault 失败');
+    }
+  }, [handleSwitchVault]);
+
+  const handleToggleInbox = useCallback(
+    (entry: TreeEntry, enabled: boolean) => {
+      void handleUpdateVaultSettings({
+        ...vaultSettings,
+        inbox_dir: enabled ? entry.path : null,
+      })
+        .then(() => {
+          setNoticeBanner(
+            enabled
+              ? `已将「${entry.path}」设为收件箱`
+              : `已取消「${entry.path}」的收件箱标记`,
+          );
+        })
+        .catch((err) => {
+          setErrorBanner(err instanceof Error ? err.message : '更新收件箱失败');
+        });
+    },
+    [vaultSettings, handleUpdateVaultSettings],
+  );
+
+  const handleToggleProtected = useCallback(
+    (entry: TreeEntry, enabled: boolean) => {
+      const targetKey = normRelKey(entry.path);
+      if (targetKey === 'notes' || targetKey === 'private') return;
+      const nextList = enabled
+        ? Array.from(new Set([...vaultSettings.protected_paths, entry.path]))
+        : vaultSettings.protected_paths.filter((p) => p.startsWith('/') || normRelKey(p) !== targetKey);
+      void handleUpdateVaultSettings({
+        ...vaultSettings,
+        protected_paths: nextList,
+      })
+        .then(() => {
+          setNoticeBanner(
+            enabled
+              ? `已将「${entry.path}」设为只读保护区（Agent 即刻禁写）`
+              : `已取消「${entry.path}」的只读保护区`,
+          );
+        })
+        .catch((err) => {
+          setErrorBanner(err instanceof Error ? err.message : '更新只读保护区失败');
+        });
+    },
+    [vaultSettings, handleUpdateVaultSettings],
   );
 
   const activeProjectIdRef = useRef<string | null>(null);
@@ -1130,9 +1403,11 @@ export function AppShell() {
         if (event.status === 'completed' && event.transcript_path) {
           void refreshTree(false);
         }
+      } else if (event.type === 'vault_switched') {
+        void reloadForSwitchedVault(event);
       }
     });
-  }, [refreshTree, refreshProposals, refreshCaptureState]);
+  }, [refreshTree, refreshProposals, refreshCaptureState, reloadForSwitchedVault]);
 
   useEffect(() => {
     if (recordingState !== 'recording' || !recordingSession) return;
@@ -1864,6 +2139,12 @@ export function AppShell() {
         >
           <Sidebar
             vaultName={vaultName}
+            vaultId={vaultId}
+            vaultRoot={vaultRoot}
+            recentVaults={recentVaults}
+            inboxDir={vaultSettings.inbox_dir}
+            protectedPaths={vaultSettings.protected_paths}
+            recordingActive={recordingState !== 'idle'}
             entries={entries}
             projects={projects}
             activePath={glossaryViewOpen ? null : currentDisplayPath}
@@ -1882,6 +2163,8 @@ export function AppShell() {
               }))
             }
             onOpenSettings={() => setSettingsOpen(true)}
+            onSwitchVault={handleSwitchVault}
+            onPickOtherVault={handlePickOtherVault}
             onSelectNote={(path, opts) => {
               setGlossaryViewOpen(false);
               void openNote(path, opts);
@@ -1901,6 +2184,8 @@ export function AppShell() {
                 setErrorBanner(err instanceof Error ? err.message : '更新本地代码目录失败');
               });
             }}
+            onToggleInbox={handleToggleInbox}
+            onToggleProtected={handleToggleProtected}
             onOpenGlossary={() => setGlossaryViewOpen(true)}
             onRefresh={() => void refreshTree(false)}
             onCollapse={toggleLeftSidebar}
@@ -2433,6 +2718,7 @@ export function AppShell() {
         <RightContextRail
           open={rightRailOpen}
           vaultName={vaultName}
+          vaultId={vaultId}
           entries={entries}
           projects={projects}
           activePath={glossaryViewOpen ? null : activeDoc?.path ?? activePdfPath}
@@ -2495,8 +2781,20 @@ export function AppShell() {
       <SettingsModal
         open={settingsOpen}
         vaultName={vaultName}
+        vaultRoot={vaultRoot}
+        vaultId={vaultId}
+        recentVaults={recentVaults}
+        entries={entries}
+        projects={projects}
+        vaultSettings={vaultSettings}
+        prefs={prefs}
         recordingStatus={recordingStatus}
         onClose={() => setSettingsOpen(false)}
+        onUpdatePrefs={(patch) => setPrefs((prev) => ({ ...prev, ...patch }))}
+        onUpdateVaultSettings={handleUpdateVaultSettings}
+        onSwitchVault={handleSwitchVault}
+        onPickOtherVault={handlePickOtherVault}
+        onRefreshProjects={refreshProjects}
         onRefreshCaptureState={refreshCaptureState}
         onSleepRan={() => void refreshProposals()}
       />
@@ -2607,6 +2905,7 @@ export function AppShell() {
             : null
         }
         currentDir={activeDoc ? parentDirOf(activeDoc.path) : null}
+        inboxDir={vaultSettings.inbox_dir}
         vaultDirs={vaultDirOptions}
         recordingState={recordingState}
         recordingStatus={recordingStatus}

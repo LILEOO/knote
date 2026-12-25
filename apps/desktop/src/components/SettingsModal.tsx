@@ -1,36 +1,85 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   Copy,
   Database,
+  FolderOpen,
+  History,
   KeyRound,
+  Lock,
   Moon,
+  Palette,
+  Plus,
   RefreshCw,
   Settings,
+  Shield,
   Sparkles,
+  StarOff,
   Terminal,
   X,
 } from 'lucide-react';
 import {
   coreClient,
+  isTauriRuntime,
   type IndexStatus,
   type LlmProviderKind,
   type LlmStatus,
+  type ProjectManifest,
+  type RecentVaultEntry,
   type RecordingStatus,
   type SleepRunReport,
   type SleepState,
+  type TreeEntry,
+  type VaultSettings,
 } from '../lib/coreClient';
+import type { EditorPreferences, ThemePreference } from '../lib/preferences';
 
-type SettingsSection = 'llm' | 'asr' | 'sleep' | 'index' | 'mcp';
+type SettingsSection =
+  | 'general'
+  | 'appearance'
+  | 'security'
+  | 'sleep'
+  | 'llm'
+  | 'asr'
+  | 'index'
+  | 'mcp';
 
 interface SettingsModalProps {
   open: boolean;
   vaultName: string;
+  vaultRoot: string;
+  vaultId: string;
+  recentVaults: RecentVaultEntry[];
+  entries: TreeEntry[];
+  projects: ProjectManifest[];
+  vaultSettings: VaultSettings;
+  prefs: EditorPreferences;
   recordingStatus: RecordingStatus | null;
   onClose: () => void;
+  onUpdatePrefs: (patch: Partial<EditorPreferences>) => void;
+  onUpdateVaultSettings: (next: VaultSettings) => Promise<VaultSettings>;
+  onSwitchVault: (vaultRoot: string) => Promise<void>;
+  onPickOtherVault: () => Promise<void>;
+  onRefreshProjects: () => Promise<void>;
   onRefreshCaptureState: () => Promise<void>;
   onSleepRan: () => void;
 }
+
+const BUILTIN_PROTECTED = ['notes/', 'private/'];
+const BUILTIN_HARD_DENY = ['秘钥存储/', '.git/', '.vault-meta/', '.obsidian/'];
+
+const KEYBOARD_SHORTCUTS: Array<{ keys: string; desc: string }> = [
+  { keys: '⌘ N', desc: '在当前目录新建笔记' },
+  { keys: '⌘ ⇧ N', desc: '在当前目录新建文件夹' },
+  { keys: '⌘ W', desc: '关闭当前标签页' },
+  { keys: '⌘ S', desc: '立即手动保存（本地代码仓必填）' },
+  { keys: '⌘ F / ⌥ ⌘ F', desc: '文内查找 / 查找与替换' },
+  { keys: '⌘ K / ⌘ P', desc: '快速搜索与命令跳转' },
+  { keys: '⌘ B', desc: '折叠或展开左侧文件树' },
+  { keys: '⌘ \\', desc: '折叠或展开右侧关联 / Agent 栏' },
+  { keys: '⌘ ,', desc: '打开设置中心' },
+];
 
 const MCP_CONFIG_SNIPPET = JSON.stringify(
   {
@@ -55,15 +104,57 @@ function formatTime(ms?: number | null): string {
   });
 }
 
+function collectDirs(entries: TreeEntry[], out: string[] = []): string[] {
+  for (const e of entries) {
+    if (e.kind !== 'dir' || e.name === '.agent-kb') continue;
+    out.push(e.path);
+    if (e.children) collectDirs(e.children, out);
+  }
+  return out;
+}
+
 export function SettingsModal({
   open,
   vaultName,
+  vaultRoot,
+  vaultId,
+  recentVaults,
+  entries,
+  projects,
+  vaultSettings,
+  prefs,
   recordingStatus,
   onClose,
+  onUpdatePrefs,
+  onUpdateVaultSettings,
+  onSwitchVault,
+  onPickOtherVault,
+  onRefreshProjects,
   onRefreshCaptureState,
   onSleepRan,
 }: SettingsModalProps) {
-  const [section, setSection] = useState<SettingsSection>('llm');
+  const [section, setSection] = useState<SettingsSection>('general');
+
+  // General & Vault state
+  const [targetVaultPath, setTargetVaultPath] = useState('');
+  const [switchingVault, setSwitchingVault] = useState(false);
+  const [attachmentsInput, setAttachmentsInput] = useState(vaultSettings.attachments_dir);
+  const [inboxInput, setInboxInput] = useState(vaultSettings.inbox_dir ?? '');
+  const [generalMsg, setGeneralMsg] = useState<string | null>(null);
+  const [generalErr, setGeneralErr] = useState<string | null>(null);
+  const [savingGeneral, setSavingGeneral] = useState(false);
+
+  // Security & Protected paths state
+  const [newProtectedPath, setNewProtectedPath] = useState('');
+  const [newDenyPath, setNewDenyPath] = useState('');
+  const [savingSecurity, setSavingSecurity] = useState(false);
+  const [securityMsg, setSecurityMsg] = useState<string | null>(null);
+  const [securityErr, setSecurityErr] = useState<string | null>(null);
+
+  // Spaces management state
+  const [relocatingSpaceId, setRelocatingSpaceId] = useState<string | null>(null);
+  const [relocateTargetDir, setRelocateTargetDir] = useState('');
+  const [spaceActionBusyId, setSpaceActionBusyId] = useState<string | null>(null);
 
   // LLM state
   const [llmStatus, setLlmStatus] = useState<LlmStatus | null>(null);
@@ -95,6 +186,7 @@ export function SettingsModal({
   const [runningSleep, setRunningSleep] = useState(false);
   const [sleepReport, setSleepReport] = useState<SleepRunReport | null>(null);
   const [sleepErr, setSleepErr] = useState<string | null>(null);
+  const [sleepMsg, setSleepMsg] = useState<string | null>(null);
 
   // Index / memsearch state
   const [indexStatus, setIndexStatus] = useState<IndexStatus | null>(null);
@@ -106,15 +198,30 @@ export function SettingsModal({
   // MCP copy state
   const [copiedMcp, setCopiedMcp] = useState(false);
 
+  const recordingActive = (recordingStatus?.state ?? 'idle') !== 'idle';
+  const allDirs = useMemo(() => collectDirs(entries), [entries]);
+
+  useEffect(() => {
+    setAttachmentsInput(vaultSettings.attachments_dir);
+    setInboxInput(vaultSettings.inbox_dir ?? '');
+  }, [vaultSettings]);
+
   useEffect(() => {
     if (!open) return;
+    setGeneralMsg(null);
+    setGeneralErr(null);
+    setSecurityMsg(null);
+    setSecurityErr(null);
     setLlmMsg(null);
     setLlmErr(null);
     setAsrMsg(null);
     setAsrErr(null);
     setSleepErr(null);
+    setSleepMsg(null);
     setIndexMsg(null);
     setCopiedMcp(false);
+    setRelocatingSpaceId(null);
+    setRelocateTargetDir('');
 
     void coreClient
       .getLlmSettings()
@@ -145,6 +252,7 @@ export function SettingsModal({
       })
       .catch(() => {});
 
+    void onRefreshProjects();
     void onRefreshCaptureState();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
@@ -161,6 +269,189 @@ export function SettingsModal({
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [open, onClose]);
+
+  const handleSaveGeneral = async (patch?: Partial<VaultSettings>) => {
+    setSavingGeneral(true);
+    setGeneralMsg(null);
+    setGeneralErr(null);
+    try {
+      const next: VaultSettings = {
+        ...vaultSettings,
+        attachments_dir: (patch?.attachments_dir ?? attachmentsInput).trim() || 'Attachments',
+        inbox_dir:
+          patch && 'inbox_dir' in patch
+            ? patch.inbox_dir ?? null
+            : inboxInput.trim() || null,
+        show_dotfiles:
+          patch && 'show_dotfiles' in patch
+            ? Boolean(patch.show_dotfiles)
+            : vaultSettings.show_dotfiles,
+      };
+      await onUpdateVaultSettings(next);
+      setGeneralMsg('已保存并实时应用至当前 Vault');
+    } catch (err) {
+      setGeneralErr(err instanceof Error ? err.message : '保存常规设置失败');
+    } finally {
+      setSavingGeneral(false);
+    }
+  };
+
+  const handleSwitchVaultSubmit = async (pathToOpen: string) => {
+    const trimmed = pathToOpen.trim();
+    if (!trimmed) {
+      setGeneralErr('请输入有效的 Vault 目录路径');
+      return;
+    }
+    setSwitchingVault(true);
+    setGeneralErr(null);
+    setGeneralMsg(null);
+    try {
+      await onSwitchVault(trimmed);
+      setTargetVaultPath('');
+      setGeneralMsg('已安全切换至新 Vault');
+    } catch (err) {
+      setGeneralErr(err instanceof Error ? err.message : '切换 Vault 失败');
+    } finally {
+      setSwitchingVault(false);
+    }
+  };
+
+  const handleAddSecurityPath = async (kind: 'protected' | 'deny') => {
+    const raw = (kind === 'protected' ? newProtectedPath : newDenyPath).trim();
+    if (!raw) return;
+    setSavingSecurity(true);
+    setSecurityMsg(null);
+    setSecurityErr(null);
+    try {
+      const next: VaultSettings =
+        kind === 'protected'
+          ? {
+              ...vaultSettings,
+              protected_paths: Array.from(new Set([...vaultSettings.protected_paths, raw])),
+            }
+          : {
+              ...vaultSettings,
+              extra_deny_paths: Array.from(new Set([...vaultSettings.extra_deny_paths, raw])),
+            };
+      await onUpdateVaultSettings(next);
+      if (kind === 'protected') setNewProtectedPath('');
+      else setNewDenyPath('');
+      setSecurityMsg('已写入 settings.yaml 并热刷新 PathGuard（无需重启）');
+    } catch (err) {
+      setSecurityErr(err instanceof Error ? err.message : '更新保护规则失败');
+    } finally {
+      setSavingSecurity(false);
+    }
+  };
+
+  const handleRemoveSecurityPath = async (kind: 'protected' | 'deny', target: string) => {
+    setSavingSecurity(true);
+    setSecurityMsg(null);
+    setSecurityErr(null);
+    try {
+      const next: VaultSettings =
+        kind === 'protected'
+          ? {
+              ...vaultSettings,
+              protected_paths: vaultSettings.protected_paths.filter((p) => p !== target),
+            }
+          : {
+              ...vaultSettings,
+              extra_deny_paths: vaultSettings.extra_deny_paths.filter((p) => p !== target),
+            };
+      await onUpdateVaultSettings(next);
+      setSecurityMsg('已移除并热刷新 PathGuard');
+    } catch (err) {
+      setSecurityErr(err instanceof Error ? err.message : '移除规则失败');
+    } finally {
+      setSavingSecurity(false);
+    }
+  };
+
+  const handleToggleSpaceSleep = async (space: ProjectManifest) => {
+    setSpaceActionBusyId(space.id);
+    setSleepErr(null);
+    setSleepMsg(null);
+    try {
+      await coreClient.upsertSpace({
+        space_id: space.id,
+        vault_dir: space.vault_dir,
+        display_name: space.display_name,
+        sleep_enabled: !space.sleep_enabled,
+        wiki_page: space.wiki_page ?? null,
+      });
+      await onRefreshProjects();
+      setSleepMsg(
+        `已${!space.sleep_enabled ? '启用' : '暂停'}「${space.display_name}」睡眠沉淀`,
+      );
+    } catch (err) {
+      setSleepErr(err instanceof Error ? err.message : '更新空间睡眠开关失败');
+    } finally {
+      setSpaceActionBusyId(null);
+    }
+  };
+
+  const handleBackfillSpace = async (space: ProjectManifest) => {
+    setSpaceActionBusyId(space.id);
+    setSleepErr(null);
+    setSleepMsg(null);
+    try {
+      const report = await coreClient.backfillSpaceSleep(space.id, false);
+      setSleepReport(report);
+      setSleepState(report.state);
+      if (report.created_proposals.length > 0) {
+        onSleepRan();
+      }
+      setSleepMsg(`已回扫「${space.display_name}」（${report.scanned_files.length} 篇）`);
+    } catch (err) {
+      setSleepErr(err instanceof Error ? err.message : '回扫空间失败');
+    } finally {
+      setSpaceActionBusyId(null);
+    }
+  };
+
+  const handleRelocateSpace = async (space: ProjectManifest) => {
+    const nextDir = relocateTargetDir.trim().replace(/^\/+|\/+$/g, '');
+    if (!nextDir) {
+      setSleepErr('请输入或选择新的 Vault 目录');
+      return;
+    }
+    setSpaceActionBusyId(space.id);
+    setSleepErr(null);
+    setSleepMsg(null);
+    try {
+      await coreClient.upsertSpace({
+        space_id: space.id,
+        vault_dir: nextDir,
+        display_name: space.display_name,
+        sleep_enabled: space.sleep_enabled,
+        wiki_page: space.wiki_page ?? null,
+      });
+      setRelocatingSpaceId(null);
+      setRelocateTargetDir('');
+      await onRefreshProjects();
+      setSleepMsg(`已将「${space.display_name}」重新定位至 ${nextDir}`);
+    } catch (err) {
+      setSleepErr(err instanceof Error ? err.message : '重新定位失败');
+    } finally {
+      setSpaceActionBusyId(null);
+    }
+  };
+
+  const handleRemoveSpace = async (space: ProjectManifest) => {
+    setSpaceActionBusyId(space.id);
+    setSleepErr(null);
+    setSleepMsg(null);
+    try {
+      await coreClient.removeSpace(space.id);
+      await onRefreshProjects();
+      setSleepMsg(`已取消「${space.display_name}」的特殊文件夹标记`);
+    } catch (err) {
+      setSleepErr(err instanceof Error ? err.message : '取消特殊标记失败');
+    } finally {
+      setSpaceActionBusyId(null);
+    }
+  };
 
   const handleSaveLlm = async () => {
     setSavingLlm(true);
@@ -288,12 +579,28 @@ export function SettingsModal({
     }
   };
 
-  const navItems: Array<{ id: SettingsSection; label: string; icon: typeof Settings }> = [
-    { id: 'llm', label: 'LLM 模型', icon: Sparkles },
-    { id: 'asr', label: 'ASR 语音', icon: KeyRound },
-    { id: 'sleep', label: '睡眠巩固', icon: Moon },
-    { id: 'index', label: '索引外挂', icon: Database },
-    { id: 'mcp', label: 'MCP 接入', icon: Terminal },
+  const navGroups: Array<{
+    label: string;
+    items: Array<{ id: SettingsSection; label: string; icon: typeof Settings }>;
+  }> = [
+    {
+      label: '工作台',
+      items: [
+        { id: 'general', label: '常规与库', icon: FolderOpen },
+        { id: 'appearance', label: '外观与编辑器', icon: Palette },
+        { id: 'security', label: '文件与安全保护', icon: Shield },
+        { id: 'sleep', label: '沉淀空间与睡眠', icon: Moon },
+      ],
+    },
+    {
+      label: 'AI 与集成',
+      items: [
+        { id: 'llm', label: 'LLM 模型', icon: Sparkles },
+        { id: 'asr', label: 'ASR 语音', icon: KeyRound },
+        { id: 'index', label: '索引外挂', icon: Database },
+        { id: 'mcp', label: 'MCP 与快捷键', icon: Terminal },
+      ],
+    },
   ];
 
   return (
@@ -305,17 +612,17 @@ export function SettingsModal({
     >
       <div className="knote-settings-backdrop" onClick={onClose} />
       <section
-        className="knote-settings-card"
+        className="knote-settings-card is-wide"
         data-testid="settings-modal"
         role="dialog"
         aria-modal="true"
-        aria-label="Knote 设置"
+        aria-label="Knote 设置中心"
       >
         <header className="knote-modal-header">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Settings size={17} strokeWidth={1.9} style={{ color: 'var(--accent)' }} />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+            <Settings size={17} strokeWidth={1.9} style={{ color: 'var(--accent)', flexShrink: 0 }} />
             <h2 className="knote-modal-title">设置</h2>
-            <span className="knote-pill" style={{ maxWidth: 200 }}>
+            <span className="knote-pill" style={{ maxWidth: 220 }}>
               <span className="knote-ellipsis">{vaultName}</span>
             </span>
           </div>
@@ -332,25 +639,751 @@ export function SettingsModal({
 
         <div className="knote-settings-layout">
           <nav className="knote-settings-nav" aria-label="设置分组">
-            {navItems.map((item) => {
-              const Icon = item.icon;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  className="knote-settings-nav-item"
-                  data-active={section === item.id}
-                  data-testid={`settings-nav-${item.id}`}
-                  onClick={() => setSection(item.id)}
-                >
-                  <Icon size={14} strokeWidth={1.85} style={{ flexShrink: 0 }} />
-                  <span>{item.label}</span>
-                </button>
-              );
-            })}
+            {navGroups.map((group) => (
+              <div key={group.label} className="knote-settings-nav-group">
+                <div className="knote-settings-nav-label">{group.label}</div>
+                {group.items.map((item) => {
+                  const Icon = item.icon;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className="knote-settings-nav-item"
+                      data-active={section === item.id}
+                      data-testid={`settings-nav-${item.id}`}
+                      onClick={() => setSection(item.id)}
+                    >
+                      <Icon size={14} strokeWidth={1.85} style={{ flexShrink: 0 }} />
+                      <span className="knote-ellipsis">{item.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
           </nav>
 
           <div className="knote-settings-content">
+            <datalist id="knote-vault-dirs-list">
+              {allDirs.map((dir) => (
+                <option key={dir} value={dir} />
+              ))}
+            </datalist>
+
+            {section === 'general' && (
+              <div className="knote-settings-section" data-testid="settings-section-general">
+                <div className="knote-settings-group">
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div className="knote-switch-title">当前 Vault：{vaultName}</div>
+                      <div
+                        className="knote-settings-desc"
+                        style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5, overflowWrap: 'anywhere' }}
+                      >
+                        {vaultRoot || '—'}
+                      </div>
+                      {vaultId && (
+                        <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 2 }}>
+                          隔离运行时目录：<code>vaults/{vaultId}/</code>
+                        </div>
+                      )}
+                    </div>
+                    {isTauriRuntime() && (
+                      <button
+                        type="button"
+                        className="knote-btn knote-btn-surface"
+                        data-testid="settings-vault-pick-btn"
+                        disabled={recordingActive || switchingVault}
+                        onClick={() => void onPickOtherVault()}
+                      >
+                        <FolderOpen size={13} />
+                        <span>选择其他 Vault…</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <input
+                      type="text"
+                      className="knote-input"
+                      data-testid="settings-vault-path-input"
+                      style={{ flex: 1, fontFamily: 'var(--font-mono)', fontSize: 12 }}
+                      placeholder="输入其他 Vault 文件夹绝对路径以切换…"
+                      value={targetVaultPath}
+                      disabled={recordingActive || switchingVault}
+                      onChange={(e) => setTargetVaultPath(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && targetVaultPath.trim()) {
+                          e.preventDefault();
+                          void handleSwitchVaultSubmit(targetVaultPath);
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="knote-btn knote-btn-primary"
+                      data-testid="settings-vault-switch-btn"
+                      disabled={recordingActive || switchingVault || !targetVaultPath.trim()}
+                      onClick={() => void handleSwitchVaultSubmit(targetVaultPath)}
+                    >
+                      {switchingVault ? '切换中…' : '切换 Vault'}
+                    </button>
+                  </div>
+
+                  {recordingActive && (
+                    <div className="knote-form-feedback is-err">
+                      当前正在录音，请停止录音后再切换 Vault。
+                    </div>
+                  )}
+
+                  {recentVaults.length > 0 && (
+                    <div className="knote-settings-recent-list">
+                      <span className="knote-field-label">最近打开</span>
+                      {recentVaults.map((rv) => {
+                        const isCurrent = Boolean(
+                          (vaultId && rv.vault_id === vaultId) ||
+                            (vaultRoot && rv.path === vaultRoot),
+                        );
+                        return (
+                          <button
+                            key={rv.vault_id || rv.path}
+                            type="button"
+                            className="knote-settings-recent-row"
+                            data-active={isCurrent}
+                            disabled={recordingActive || switchingVault || isCurrent}
+                            onClick={() => void handleSwitchVaultSubmit(rv.path)}
+                          >
+                            <div style={{ minWidth: 0, textAlign: 'left' }}>
+                              <div style={{ fontSize: 12.5, fontWeight: isCurrent ? 600 : 500 }}>
+                                {rv.name}
+                              </div>
+                              <div
+                                className="knote-ellipsis"
+                                style={{ fontSize: 11, color: 'var(--text-tertiary)', fontFamily: 'var(--font-mono)' }}
+                              >
+                                {rv.path}
+                              </div>
+                            </div>
+                            <span className={`knote-mini-badge${isCurrent ? ' is-ok' : ''}`}>
+                              {isCurrent ? '当前' : '切换'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <div className="knote-settings-group">
+                  <label className="knote-field">
+                    <span className="knote-field-label">默认附件目录（相对 Vault）</span>
+                    <input
+                      type="text"
+                      className="knote-input"
+                      data-testid="settings-attachments-input"
+                      list="knote-vault-dirs-list"
+                      value={attachmentsInput}
+                      onChange={(e) => setAttachmentsInput(e.target.value)}
+                      placeholder="Attachments"
+                    />
+                  </label>
+                  <label className="knote-field">
+                    <span className="knote-field-label">收件箱目录（可选，用于录音兜底与睡眠轻量归类）</span>
+                    <select
+                      className="knote-input"
+                      data-testid="settings-inbox-select"
+                      value={inboxInput}
+                      onChange={(e) => setInboxInput(e.target.value)}
+                    >
+                      <option value="">不启用收件箱</option>
+                      {inboxInput && !allDirs.includes(inboxInput) && (
+                        <option value={inboxInput}>{inboxInput}（当前配置）</option>
+                      )}
+                      {allDirs.map((d) => (
+                        <option key={d} value={d}>
+                          {d}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <div className="knote-switch-card is-compact">
+                    <div style={{ minWidth: 0 }}>
+                      <div className="knote-switch-title">显示隐藏点文件（如 .omx、.vscode）</div>
+                      <div className="knote-switch-desc">
+                        仅影响左侧文件树可见性，检索索引与睡眠巩固始终排除点文件。
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={vaultSettings.show_dotfiles}
+                      data-testid="settings-show-dotfiles-toggle"
+                      disabled={savingGeneral}
+                      className={`knote-ios-switch${vaultSettings.show_dotfiles ? ' is-on' : ''}`}
+                      onClick={() =>
+                        void handleSaveGeneral({ show_dotfiles: !vaultSettings.show_dotfiles })
+                      }
+                    >
+                      <span className="knote-ios-switch-thumb" />
+                    </button>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <button
+                      type="button"
+                      className="knote-btn knote-btn-primary"
+                      data-testid="settings-save-general-btn"
+                      disabled={savingGeneral}
+                      onClick={() => void handleSaveGeneral()}
+                    >
+                      {savingGeneral ? '保存中…' : '保存常规设置'}
+                    </button>
+                  </div>
+                </div>
+
+                {generalMsg && <div className="knote-form-feedback is-ok">{generalMsg}</div>}
+                {generalErr && <div className="knote-form-feedback is-err">{generalErr}</div>}
+              </div>
+            )}
+
+            {section === 'appearance' && (
+              <div className="knote-settings-section" data-testid="settings-section-appearance">
+                <div className="knote-settings-group">
+                  <div className="knote-field">
+                    <span className="knote-field-label">外观主题</span>
+                    <div className="knote-segmented is-full" role="radiogroup" aria-label="主题">
+                      {([
+                        ['light', '浅色'],
+                        ['dark', '深色'],
+                        ['system', '跟随系统'],
+                      ] as Array<[ThemePreference, string]>).map(([val, label]) => (
+                        <button
+                          key={val}
+                          type="button"
+                          role="radio"
+                          aria-checked={prefs.theme === val}
+                          data-testid={`settings-theme-${val}`}
+                          className={`knote-seg-btn${prefs.theme === val ? ' is-active' : ''}`}
+                          onClick={() => onUpdatePrefs({ theme: val })}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="knote-settings-inline-fields">
+                    <label className="knote-field">
+                      <span className="knote-field-label">正文字号 ({prefs.fontSize}px)</span>
+                      <input
+                        type="number"
+                        min={13}
+                        max={20}
+                        step={0.5}
+                        className="knote-input"
+                        data-testid="settings-font-size-input"
+                        value={prefs.fontSize}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          if (Number.isFinite(v)) {
+                            onUpdatePrefs({ fontSize: Math.min(20, Math.max(13, v)) });
+                          }
+                        }}
+                      />
+                    </label>
+                    <label className="knote-field">
+                      <span className="knote-field-label">行高 ({prefs.lineHeight.toFixed(2)})</span>
+                      <input
+                        type="number"
+                        min={1.4}
+                        max={2.0}
+                        step={0.05}
+                        className="knote-input"
+                        data-testid="settings-line-height-input"
+                        value={prefs.lineHeight}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          if (Number.isFinite(v)) {
+                            onUpdatePrefs({ lineHeight: Math.min(2.0, Math.max(1.4, v)) });
+                          }
+                        }}
+                      />
+                    </label>
+                    <label className="knote-field">
+                      <span className="knote-field-label">正文最大行宽</span>
+                      <select
+                        className="knote-input"
+                        data-testid="settings-max-width-select"
+                        value={String(prefs.maxWidthCh)}
+                        onChange={(e) => onUpdatePrefs({ maxWidthCh: Number(e.target.value) })}
+                      >
+                        <option value="60">紧凑 (60ch)</option>
+                        <option value="72">阅读 (72ch)</option>
+                        <option value="76">标准 (76ch)</option>
+                        <option value="88">宽松 (88ch)</option>
+                        <option value="100">宽幅 (100ch)</option>
+                        <option value="0">铺满窗口</option>
+                      </select>
+                    </label>
+                  </div>
+                </div>
+
+                <div className="knote-settings-group">
+                  <div className="knote-switch-card is-compact">
+                    <div style={{ minWidth: 0 }}>
+                      <div className="knote-switch-title">自动保存普通笔记</div>
+                      <div className="knote-switch-desc">
+                        内置本地代码仓始终强制仅手动 ⌘S 保存，防止误触改脏 Git 工作区。
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={prefs.autoSaveEnabled}
+                      data-testid="settings-autosave-toggle"
+                      className={`knote-ios-switch${prefs.autoSaveEnabled ? ' is-on' : ''}`}
+                      onClick={() => onUpdatePrefs({ autoSaveEnabled: !prefs.autoSaveEnabled })}
+                    >
+                      <span className="knote-ios-switch-thumb" />
+                    </button>
+                  </div>
+
+                  <label className="knote-field" style={{ maxWidth: 240 }}>
+                    <span className="knote-field-label">自动保存防抖时长</span>
+                    <select
+                      className="knote-input"
+                      data-testid="settings-autosave-delay-select"
+                      disabled={!prefs.autoSaveEnabled}
+                      value={String(prefs.autoSaveDelayMs)}
+                      onChange={(e) =>
+                        onUpdatePrefs({ autoSaveDelayMs: Number(e.target.value) })
+                      }
+                    >
+                      <option value="500">0.5 秒</option>
+                      <option value="1000">1.0 秒</option>
+                      <option value="1500">1.5 秒（推荐）</option>
+                      <option value="3000">3.0 秒</option>
+                    </select>
+                  </label>
+
+                  <div className="knote-switch-card is-compact">
+                    <div style={{ minWidth: 0 }}>
+                      <div className="knote-switch-title">显示技术元信息（SHA-256 / LF）</div>
+                      <div className="knote-switch-desc">
+                        在正文顶部状态栏显示文件指纹与换行符类型，默认关闭保持界面清爽。
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={prefs.showTechMeta}
+                      data-testid="settings-tech-meta-toggle"
+                      className={`knote-ios-switch${prefs.showTechMeta ? ' is-on' : ''}`}
+                      onClick={() => onUpdatePrefs({ showTechMeta: !prefs.showTechMeta })}
+                    >
+                      <span className="knote-ios-switch-thumb" />
+                    </button>
+                  </div>
+                </div>
+                <div className="knote-settings-desc" style={{ fontSize: 11.5 }}>
+                  外观与编辑器偏好实时生效，并同步写入 <code>app-config.json</code> 与本地首屏缓存。
+                </div>
+              </div>
+            )}
+
+            {section === 'security' && (
+              <div className="knote-settings-section" data-testid="settings-section-security">
+                <div className="knote-settings-group">
+                  <div className="knote-switch-title">
+                    <Lock size={14} style={{ color: 'var(--semantic-orange)', flexShrink: 0 }} />
+                    <span>只读保护区（explicit_only）</span>
+                  </div>
+                  <p className="knote-settings-desc">
+                    允许检索与双链引用、仅允许人类在编辑器保存；严禁任何 Agent 或提案改写，睡眠巩固自动跳过，聊天绝不自动带入。
+                  </p>
+                  <div className="knote-policy-chip-list">
+                    {BUILTIN_PROTECTED.map((p) => (
+                      <span key={p} className="knote-policy-chip is-locked">
+                        <Lock size={11} />
+                        <code>{p}</code>
+                        <span className="knote-policy-chip-note">系统默认</span>
+                      </span>
+                    ))}
+                    {vaultSettings.protected_paths.map((p) => (
+                      <span key={p} className="knote-policy-chip is-custom">
+                        <Lock size={11} />
+                        <code>{p}</code>
+                        <button
+                          type="button"
+                          className="knote-policy-chip-del"
+                          aria-label={`移除保护路径 ${p}`}
+                          data-testid={`settings-protected-remove-${p}`}
+                          disabled={savingSecurity}
+                          onClick={() => void handleRemoveSecurityPath('protected', p)}
+                        >
+                          <X size={11} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <input
+                      type="text"
+                      className="knote-input"
+                      data-testid="settings-protected-input"
+                      list="knote-vault-dirs-list"
+                      placeholder="输入或选择相对目录/文件，如 个人日记"
+                      style={{ flex: 1, fontFamily: 'var(--font-mono)', fontSize: 12 }}
+                      value={newProtectedPath}
+                      onChange={(e) => setNewProtectedPath(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && newProtectedPath.trim()) {
+                          e.preventDefault();
+                          void handleAddSecurityPath('protected');
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="knote-btn knote-btn-primary"
+                      data-testid="settings-protected-add-btn"
+                      disabled={savingSecurity || !newProtectedPath.trim()}
+                      onClick={() => void handleAddSecurityPath('protected')}
+                    >
+                      <Plus size={12} />
+                      <span>添加</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="knote-settings-group">
+                  <div className="knote-switch-title">
+                    <Shield size={14} style={{ color: 'var(--semantic-red)', flexShrink: 0 }} />
+                    <span>硬禁区（禁止读 / 写 / 索引 / 出站）</span>
+                  </div>
+                  <p className="knote-settings-desc">
+                    PathGuard 底层硬屏蔽区域，优先级高于所有特殊标记与人类查看请求。
+                  </p>
+                  <div className="knote-policy-chip-list">
+                    {BUILTIN_HARD_DENY.map((p) => (
+                      <span key={p} className="knote-policy-chip is-deny-locked">
+                        <Shield size={11} />
+                        <code>{p}</code>
+                        <span className="knote-policy-chip-note">系统默认</span>
+                      </span>
+                    ))}
+                    {vaultSettings.extra_deny_paths.map((p) => (
+                      <span key={p} className="knote-policy-chip is-custom">
+                        <Shield size={11} />
+                        <code>{p}</code>
+                        <button
+                          type="button"
+                          className="knote-policy-chip-del"
+                          aria-label={`移除硬禁区 ${p}`}
+                          data-testid={`settings-deny-remove-${p}`}
+                          disabled={savingSecurity}
+                          onClick={() => void handleRemoveSecurityPath('deny', p)}
+                        >
+                          <X size={11} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <input
+                      type="text"
+                      className="knote-input"
+                      data-testid="settings-deny-input"
+                      list="knote-vault-dirs-list"
+                      placeholder="追加硬禁区路径，如 银行账单"
+                      style={{ flex: 1, fontFamily: 'var(--font-mono)', fontSize: 12 }}
+                      value={newDenyPath}
+                      onChange={(e) => setNewDenyPath(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && newDenyPath.trim()) {
+                          e.preventDefault();
+                          void handleAddSecurityPath('deny');
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="knote-btn knote-btn-surface"
+                      data-testid="settings-deny-add-btn"
+                      disabled={savingSecurity || !newDenyPath.trim()}
+                      onClick={() => void handleAddSecurityPath('deny')}
+                    >
+                      <Plus size={12} />
+                      <span>添加</span>
+                    </button>
+                  </div>
+                </div>
+
+                {securityMsg && <div className="knote-form-feedback is-ok">{securityMsg}</div>}
+                {securityErr && <div className="knote-form-feedback is-err">{securityErr}</div>}
+              </div>
+            )}
+
+            {section === 'sleep' && (
+              <div className="knote-settings-section" data-testid="settings-section-sleep">
+                {/* Special Folders Overview */}
+                <div className="knote-settings-group">
+                  <div className="knote-switch-title">
+                    <span>沉淀空间总览（{projects.length}）</span>
+                  </div>
+                  {projects.length === 0 ? (
+                    <div className="knote-settings-desc">
+                      尚未标记任何沉淀空间。在左侧文件树中右键任意文件夹选择「设为特殊文件夹」即可纳入白名单睡眠沉淀。
+                    </div>
+                  ) : (
+                    <div className="knote-settings-spaces-list">
+                      {projects.map((sp) => {
+                        const isMissing = sp.dir_status === 'missing';
+                        const isBusy = spaceActionBusyId === sp.id;
+                        const isRelocating = relocatingSpaceId === sp.id;
+                        return (
+                          <div
+                            key={sp.id}
+                            className={`knote-settings-space-row${isMissing ? ' is-warn' : ''}`}
+                            data-testid={`settings-space-row-${sp.id}`}
+                          >
+                            <div className="knote-settings-space-top">
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                  {isMissing && (
+                                    <AlertTriangle size={13} style={{ color: 'var(--semantic-orange)', flexShrink: 0 }} />
+                                  )}
+                                  <span style={{ fontWeight: 600, fontSize: 13 }}>{sp.display_name}</span>
+                                  <span className="knote-mini-badge">
+                                    {sp.repos.length} 仓
+                                  </span>
+                                  {isMissing && (
+                                    <span className="knote-mini-badge is-warn">目录失联</span>
+                                  )}
+                                </div>
+                                <div
+                                  className="knote-ellipsis"
+                                  style={{ fontSize: 11, color: 'var(--text-tertiary)', fontFamily: 'var(--font-mono)' }}
+                                >
+                                  {sp.vault_dir}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={sp.sleep_enabled}
+                                aria-label={`${sp.display_name} 启用睡眠`}
+                                data-testid={`settings-space-sleep-toggle-${sp.id}`}
+                                disabled={isBusy}
+                                className={`knote-ios-switch${sp.sleep_enabled ? ' is-on' : ''}`}
+                                onClick={() => void handleToggleSpaceSleep(sp)}
+                              >
+                                <span className="knote-ios-switch-thumb" />
+                              </button>
+                            </div>
+
+                            <div className="knote-settings-space-actions">
+                              {isMissing && !isRelocating && (
+                                <button
+                                  type="button"
+                                  className="knote-btn knote-btn-primary"
+                                  data-testid={`settings-space-relocate-${sp.id}`}
+                                  style={{ padding: '4px 10px', fontSize: 11.5 }}
+                                  disabled={isBusy}
+                                  onClick={() => {
+                                    setRelocatingSpaceId(sp.id);
+                                    setRelocateTargetDir('');
+                                  }}
+                                >
+                                  <FolderOpen size={12} />
+                                  <span>重新定位</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="knote-btn knote-btn-surface"
+                                data-testid={`settings-space-backfill-${sp.id}`}
+                                style={{ padding: '4px 10px', fontSize: 11.5 }}
+                                disabled={isBusy || isMissing || !sp.sleep_enabled}
+                                onClick={() => void handleBackfillSpace(sp)}
+                              >
+                                <History size={12} />
+                                <span>全量沉淀（回扫历史）</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="knote-btn knote-btn-surface"
+                                data-testid={`settings-space-remove-${sp.id}`}
+                                style={{ padding: '4px 10px', fontSize: 11.5 }}
+                                disabled={isBusy}
+                                onClick={() => void handleRemoveSpace(sp)}
+                              >
+                                <StarOff size={12} />
+                                <span>取消特殊标记</span>
+                              </button>
+                            </div>
+
+                            {isRelocating && (
+                              <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                                <input
+                                  type="text"
+                                  className="knote-input"
+                                  data-testid={`settings-space-relocate-input-${sp.id}`}
+                                  list="knote-vault-dirs-list"
+                                  placeholder="选择或输入新的相对目录路径…"
+                                  style={{ flex: 1, fontSize: 12, padding: '5px 8px', fontFamily: 'var(--font-mono)' }}
+                                  value={relocateTargetDir}
+                                  onChange={(e) => setRelocateTargetDir(e.target.value)}
+                                />
+                                <button
+                                  type="button"
+                                  className="knote-btn knote-btn-primary"
+                                  data-testid={`settings-space-relocate-confirm-${sp.id}`}
+                                  style={{ padding: '4px 10px', fontSize: 12 }}
+                                  disabled={isBusy || !relocateTargetDir.trim()}
+                                  onClick={() => void handleRelocateSpace(sp)}
+                                >
+                                  确认
+                                </button>
+                                <button
+                                  type="button"
+                                  className="knote-btn knote-btn-surface"
+                                  style={{ padding: '4px 8px', fontSize: 12 }}
+                                  onClick={() => setRelocatingSpaceId(null)}
+                                >
+                                  取消
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Inbox Triage Status */}
+                <div className="knote-settings-meta-card">
+                  <div>
+                    收件箱轻量分拣：
+                    <strong>{vaultSettings.inbox_dir ? vaultSettings.inbox_dir : '未启用'}</strong>
+                  </div>
+                  <div>
+                    收件箱游标：{formatTime(sleepState?.inbox_cursor?.last_consolidated_at_ms)}
+                  </div>
+                </div>
+
+                <div className="knote-switch-card">
+                  <div style={{ minWidth: 0 }}>
+                    <div className="knote-switch-title">
+                      <Moon size={14} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                      <span>定时睡眠巩固（支持 Mac 唤醒自动补跑）</span>
+                    </div>
+                    <div className="knote-switch-desc">
+                      默认关闭。仅扫描已启用睡眠的沉淀空间白名单（及可选收件箱），严格跳过保护区与内置代码仓；仅产出待审提案。
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(sleepState?.enabled)}
+                    data-testid="settings-sleep-toggle"
+                    disabled={savingSleep}
+                    className={`knote-ios-switch${sleepState?.enabled ? ' is-on' : ''}`}
+                    onClick={() => void handleSaveSleepConfig(!(sleepState?.enabled ?? false))}
+                  >
+                    <span className="knote-ios-switch-thumb" />
+                  </button>
+                </div>
+
+                <div className="knote-settings-inline-fields">
+                  <label className="knote-field">
+                    <span className="knote-field-label">计划小时 (0-23)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={23}
+                      className="knote-input"
+                      value={sleepHour}
+                      onChange={(e) => setSleepHour(Number(e.target.value))}
+                    />
+                  </label>
+                  <label className="knote-field">
+                    <span className="knote-field-label">分钟 (0-59)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={59}
+                      className="knote-input"
+                      value={sleepMinute}
+                      onChange={(e) => setSleepMinute(Number(e.target.value))}
+                    />
+                  </label>
+                  <label className="knote-field">
+                    <span className="knote-field-label">冷却间隔 (分钟)</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={1440}
+                      className="knote-input"
+                      value={sleepCooldown}
+                      onChange={(e) => setSleepCooldown(Number(e.target.value))}
+                    />
+                  </label>
+                </div>
+
+                <div className="knote-settings-meta-card">
+                  <div>上次游标：{formatTime(sleepState?.last_consolidated_at_ms)}</div>
+                  <div>
+                    上次状态：<code>{sleepState?.last_run_status ?? '无'}</code>
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="knote-btn knote-btn-surface"
+                    disabled={savingSleep}
+                    onClick={() => void handleSaveSleepConfig()}
+                  >
+                    保存计划
+                  </button>
+                  <button
+                    type="button"
+                    className="knote-btn knote-btn-surface"
+                    data-testid="settings-sleep-dryrun-btn"
+                    disabled={runningSleep}
+                    onClick={() => void handleRunSleep(true)}
+                  >
+                    试跑预览 (dry-run)
+                  </button>
+                  <button
+                    type="button"
+                    className="knote-btn knote-btn-primary"
+                    data-testid="settings-sleep-run-btn"
+                    disabled={runningSleep}
+                    onClick={() => void handleRunSleep(false)}
+                  >
+                    {runningSleep ? '巩固中…' : '立即试跑睡眠巩固'}
+                  </button>
+                </div>
+
+                {sleepReport && (
+                  <div className="knote-form-feedback is-ok" data-testid="settings-sleep-report">
+                    <div>{sleepReport.summary}</div>
+                    <div style={{ marginTop: 4, fontSize: 11.5, opacity: 0.9 }}>
+                      扫描 {sleepReport.scanned_files.length} 篇
+                      {sleepReport.has_more && sleepReport.remaining_files
+                        ? `（尚余 ${sleepReport.remaining_files} 篇待下一批）`
+                        : ''}
+                      {' · '}跳过受限/归档 {sleepReport.skipped_egress_count} 篇 · 新提案{' '}
+                      {sleepReport.created_proposals.length} 条
+                    </div>
+                  </div>
+                )}
+                {sleepMsg && <div className="knote-form-feedback is-ok">{sleepMsg}</div>}
+                {sleepErr && <div className="knote-form-feedback is-err">{sleepErr}</div>}
+              </div>
+            )}
+
             {section === 'llm' && (
               <div className="knote-settings-section" data-testid="settings-section-llm">
                 <div className="knote-field">
@@ -538,120 +1571,6 @@ export function SettingsModal({
               </div>
             )}
 
-            {section === 'sleep' && (
-              <div className="knote-settings-section" data-testid="settings-section-sleep">
-                <div className="knote-switch-card">
-                  <div style={{ minWidth: 0 }}>
-                    <div className="knote-switch-title">
-                      <Moon size={14} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-                      <span>定时睡眠巩固（支持 Mac 唤醒自动补跑）</span>
-                    </div>
-                    <div className="knote-switch-desc">
-                      默认关闭。仅扫描增量变化并严格跳过秘钥存储、归档、notes/ 与 private/ 等只读保护区；仅产出待审提案。
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={Boolean(sleepState?.enabled)}
-                    data-testid="settings-sleep-toggle"
-                    disabled={savingSleep}
-                    className={`knote-ios-switch${sleepState?.enabled ? ' is-on' : ''}`}
-                    onClick={() => void handleSaveSleepConfig(!(sleepState?.enabled ?? false))}
-                  >
-                    <span className="knote-ios-switch-thumb" />
-                  </button>
-                </div>
-
-                <div className="knote-settings-inline-fields">
-                  <label className="knote-field">
-                    <span className="knote-field-label">计划小时 (0-23)</span>
-                    <input
-                      type="number"
-                      min={0}
-                      max={23}
-                      className="knote-input"
-                      value={sleepHour}
-                      onChange={(e) => setSleepHour(Number(e.target.value))}
-                    />
-                  </label>
-                  <label className="knote-field">
-                    <span className="knote-field-label">分钟 (0-59)</span>
-                    <input
-                      type="number"
-                      min={0}
-                      max={59}
-                      className="knote-input"
-                      value={sleepMinute}
-                      onChange={(e) => setSleepMinute(Number(e.target.value))}
-                    />
-                  </label>
-                  <label className="knote-field">
-                    <span className="knote-field-label">冷却间隔 (分钟)</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={1440}
-                      className="knote-input"
-                      value={sleepCooldown}
-                      onChange={(e) => setSleepCooldown(Number(e.target.value))}
-                    />
-                  </label>
-                </div>
-
-                <div className="knote-settings-meta-card">
-                  <div>上次游标：{formatTime(sleepState?.last_consolidated_at_ms)}</div>
-                  <div>
-                    上次状态：<code>{sleepState?.last_run_status ?? '无'}</code>
-                  </div>
-                </div>
-
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-                  <button
-                    type="button"
-                    className="knote-btn knote-btn-surface"
-                    disabled={savingSleep}
-                    onClick={() => void handleSaveSleepConfig()}
-                  >
-                    保存计划
-                  </button>
-                  <button
-                    type="button"
-                    className="knote-btn knote-btn-surface"
-                    data-testid="settings-sleep-dryrun-btn"
-                    disabled={runningSleep}
-                    onClick={() => void handleRunSleep(true)}
-                  >
-                    试跑预览 (dry-run)
-                  </button>
-                  <button
-                    type="button"
-                    className="knote-btn knote-btn-primary"
-                    data-testid="settings-sleep-run-btn"
-                    disabled={runningSleep}
-                    onClick={() => void handleRunSleep(false)}
-                  >
-                    {runningSleep ? '巩固中…' : '立即试跑睡眠巩固'}
-                  </button>
-                </div>
-
-                {sleepReport && (
-                  <div className="knote-form-feedback is-ok" data-testid="settings-sleep-report">
-                    <div>{sleepReport.summary}</div>
-                    <div style={{ marginTop: 4, fontSize: 11.5, opacity: 0.9 }}>
-                      扫描 {sleepReport.scanned_files.length} 篇
-                      {sleepReport.has_more && sleepReport.remaining_files
-                        ? `（尚余 ${sleepReport.remaining_files} 篇待下一批）`
-                        : ''}
-                      {' · '}跳过受限/归档 {sleepReport.skipped_egress_count} 篇 · 新提案{' '}
-                      {sleepReport.created_proposals.length} 条
-                    </div>
-                  </div>
-                )}
-                {sleepErr && <div className="knote-form-feedback is-err">{sleepErr}</div>}
-              </div>
-            )}
-
             {section === 'index' && (
               <div className="knote-settings-section" data-testid="settings-section-index">
                 <div className="knote-settings-meta-card">
@@ -727,6 +1646,18 @@ export function SettingsModal({
                     {copiedMcp ? <Check size={12} style={{ color: 'var(--semantic-green)' }} /> : <Copy size={12} />}
                     <span>{copiedMcp ? '已复制' : '一键复制'}</span>
                   </button>
+                </div>
+
+                <div className="knote-settings-group" data-testid="settings-shortcuts-table">
+                  <div className="knote-switch-title">快捷键速查</div>
+                  <div className="knote-shortcuts-grid">
+                    {KEYBOARD_SHORTCUTS.map((sc) => (
+                      <div key={sc.keys} className="knote-shortcut-row">
+                        <span className="knote-shortcut-desc">{sc.desc}</span>
+                        <kbd className="knote-kbd">{sc.keys}</kbd>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               </div>
             )}

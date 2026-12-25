@@ -601,6 +601,15 @@ impl LlmManager {
         }
     }
 
+    /// Re-anchors `llm-config.json` storage to the shared global runtime directory
+    /// so LLM provider/model choices persist across isolated Vault switches.
+    pub fn with_config_dir(mut self, config_dir: PathBuf) -> Self {
+        let cfg = load_config(&config_dir);
+        self.runtime_dir = config_dir;
+        self.config = StdMutex::new(cfg);
+        self
+    }
+
     pub fn config(&self) -> LlmConfig {
         self.config.lock().map(|c| c.clone()).unwrap_or_default()
     }

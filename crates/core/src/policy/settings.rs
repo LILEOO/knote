@@ -1,9 +1,12 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 
 use crate::error::{CoreError, CoreResult};
@@ -13,6 +16,19 @@ use crate::server::uds::CoreEvent;
 use crate::vault::service::atomic_write_bytes;
 
 pub const SETTINGS_REL_PATH: &str = ".agent-kb/settings.yaml";
+pub const APP_CONFIG_FILE_NAME: &str = "app-config.json";
+const MAX_RECENT_VAULTS: usize = 12;
+const LEGACY_PER_VAULT_ENTRIES: &[&str] = &[
+    "shadow.sqlite",
+    "shadow.sqlite-wal",
+    "shadow.sqlite-shm",
+    "proposals",
+    "sleep-state.json",
+    "agent-sessions",
+    "capture-jobs",
+    "import-cache",
+    "memsearch-data",
+];
 
 fn default_attachments_dir() -> String {
     "Attachments".to_string()
@@ -288,4 +304,285 @@ fn sanitize_path_list(items: Vec<String>, field: &str) -> CoreResult<Vec<String>
         }
     }
     Ok(out)
+}
+
+fn default_ui_preferences() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecentVaultEntry {
+    pub path: String,
+    pub name: String,
+    pub vault_id: String,
+    pub last_opened_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AppConfig {
+    #[serde(default)]
+    pub active_vault_root: Option<String>,
+    #[serde(default)]
+    pub recent_vaults: Vec<RecentVaultEntry>,
+    #[serde(default = "default_ui_preferences")]
+    pub ui_preferences: serde_json::Value,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            active_vault_root: None,
+            recent_vaults: Vec::new(),
+            ui_preferences: default_ui_preferences(),
+        }
+    }
+}
+
+/// Computes a deterministic 16-hex-char SHA-256 prefix from a canonical vault path.
+/// Used to isolate shadow DB, proposals, sleep cursors, sessions, capture jobs,
+/// and memsearch vector data across multiple vaults — even when they share a basename.
+pub fn vault_id_for_root(canonical_vault_root: &Path) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(canonical_vault_root.to_string_lossy().as_bytes());
+    hex::encode(hasher.finalize())[..16].to_string()
+}
+
+/// Resolves the startup vault root with strict precedence:
+/// 1. Non-empty `KNOTE_VAULT_ROOT` env var (deterministic CLI & test isolation)
+/// 2. `app-config.json`'s `active_vault_root` (if directory still exists)
+/// 3. Fallback default (`~/Documents/KnoteVault`)
+pub fn resolve_startup_vault_root(
+    app_config: &AppConfig,
+    env_vault_root: Option<&str>,
+    fallback: PathBuf,
+) -> PathBuf {
+    if let Some(env_val) = env_vault_root {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Some(cfg_val) = app_config.active_vault_root.as_deref() {
+        let trimmed = cfg_val.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            if candidate.is_dir() {
+                return candidate;
+            }
+        }
+    }
+    fallback
+}
+
+/// Returns the isolated runtime directory `<base_runtime_dir>/vaults/<sha256_prefix16>/`.
+/// On the first single-vault upgrade (when `target_dir` does not yet exist and no other
+/// vault subdirectory exists under `vaults/`), moves legacy root-level per-vault state
+/// into `target_dir` idempotently.
+pub fn vault_runtime_dir(
+    base_runtime_dir: &Path,
+    canonical_vault_root: &Path,
+) -> CoreResult<PathBuf> {
+    let canonical = fs::canonicalize(canonical_vault_root)
+        .unwrap_or_else(|_| canonical_vault_root.to_path_buf());
+    let vault_id = vault_id_for_root(&canonical);
+    let vaults_parent = base_runtime_dir.join("vaults");
+    let target_dir = vaults_parent.join(&vault_id);
+
+    if target_dir.exists() {
+        return Ok(target_dir);
+    }
+
+    let vaults_parent_has_entries = fs::read_dir(&vaults_parent)
+        .ok()
+        .map(|mut rd| rd.next().is_some())
+        .unwrap_or(false);
+
+    fs::create_dir_all(&target_dir)?;
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(&vaults_parent, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o700));
+    }
+
+    if !vaults_parent_has_entries {
+        migrate_legacy_root_entries(base_runtime_dir, &target_dir)?;
+    }
+
+    Ok(target_dir)
+}
+
+fn migrate_legacy_root_entries(base_runtime_dir: &Path, target_dir: &Path) -> CoreResult<()> {
+    for name in LEGACY_PER_VAULT_ENTRIES {
+        let src = base_runtime_dir.join(name);
+        if !src.exists() {
+            continue;
+        }
+        let dst = target_dir.join(name);
+        if dst.exists() {
+            continue;
+        }
+        if fs::rename(&src, &dst).is_err() {
+            copy_recursive(&src, &dst)?;
+            if src.is_dir() {
+                let _ = fs::remove_dir_all(&src);
+            } else {
+                let _ = fs::remove_file(&src);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn copy_recursive(src: &Path, dst: &Path) -> CoreResult<()> {
+    if src.is_dir() {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let child_src = entry.path();
+            let child_dst = dst.join(entry.file_name());
+            copy_recursive(&child_src, &child_dst)?;
+        }
+    } else {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(src, dst)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+pub struct AppConfigStore {
+    base_runtime_dir: PathBuf,
+    config_path: PathBuf,
+    lock: Arc<Mutex<()>>,
+}
+
+impl AppConfigStore {
+    pub fn new(base_runtime_dir: PathBuf) -> Self {
+        let config_path = base_runtime_dir.join(APP_CONFIG_FILE_NAME);
+        Self {
+            base_runtime_dir,
+            config_path,
+            lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub fn config_path(&self) -> &Path {
+        &self.config_path
+    }
+
+    pub fn load(&self) -> CoreResult<AppConfig> {
+        match fs::read(&self.config_path) {
+            Ok(bytes) => {
+                if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+                    return Ok(AppConfig::default());
+                }
+                let mut cfg: AppConfig = serde_json::from_slice(&bytes).map_err(|e| {
+                    CoreError::InvalidInput(format!("invalid app-config.json: {e}"))
+                })?;
+                if !cfg.ui_preferences.is_object() {
+                    cfg.ui_preferences = default_ui_preferences();
+                }
+                Ok(cfg)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AppConfig::default()),
+            Err(e) => Err(CoreError::Io(e)),
+        }
+    }
+
+    pub fn save(&self, cfg: &AppConfig) -> CoreResult<()> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| CoreError::Internal("app-config lock poisoned".into()))?;
+        self.save_unlocked(cfg)
+    }
+
+    fn save_unlocked(&self, cfg: &AppConfig) -> CoreResult<()> {
+        fs::create_dir_all(&self.base_runtime_dir)?;
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(&self.base_runtime_dir, fs::Permissions::from_mode(0o700));
+        }
+        let mut normalized = cfg.clone();
+        if !normalized.ui_preferences.is_object() {
+            normalized.ui_preferences = default_ui_preferences();
+        }
+        let bytes = serde_json::to_vec_pretty(&normalized)?;
+        atomic_write_bytes(&self.base_runtime_dir, &self.config_path, &bytes)?;
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(&self.config_path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    /// Updates `recent_vaults` (and optionally `active_vault_root`) atomically.
+    pub fn record_vault(&self, canonical_vault_root: &Path, set_active: bool) -> CoreResult<AppConfig> {
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| CoreError::Internal("app-config lock poisoned".into()))?;
+        let mut cfg = self.load()?;
+        let path_str = canonical_vault_root.to_string_lossy().into_owned();
+        let name = canonical_vault_root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "Vault".into());
+        let vault_id = vault_id_for_root(canonical_vault_root);
+
+        if set_active || cfg.active_vault_root.is_none() {
+            cfg.active_vault_root = Some(path_str.clone());
+        }
+
+        cfg.recent_vaults.retain(|entry| entry.vault_id != vault_id && entry.path != path_str);
+        cfg.recent_vaults.insert(
+            0,
+            RecentVaultEntry {
+                path: path_str,
+                name,
+                vault_id,
+                last_opened_ms: now_epoch_ms(),
+            },
+        );
+        cfg.recent_vaults.truncate(MAX_RECENT_VAULTS);
+        self.save_unlocked(&cfg)?;
+        Ok(cfg)
+    }
+
+    /// Updates `ui_preferences` inside `app-config.json`. Strictly `CallerRole::HumanUI`.
+    pub fn update_preferences(
+        &self,
+        caller: CallerRole,
+        ui_preferences: serde_json::Value,
+    ) -> CoreResult<AppConfig> {
+        if caller != CallerRole::HumanUI {
+            return Err(CoreError::AccessDenied(format!(
+                "caller '{:?}' is not permitted to update app-config.json (HumanUI required)",
+                caller
+            )));
+        }
+        if !ui_preferences.is_object() {
+            return Err(CoreError::InvalidInput(
+                "ui_preferences must be a JSON object".into(),
+            ));
+        }
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| CoreError::Internal("app-config lock poisoned".into()))?;
+        let mut cfg = self.load()?;
+        cfg.ui_preferences = ui_preferences;
+        self.save_unlocked(&cfg)?;
+        Ok(cfg)
+    }
 }

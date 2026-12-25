@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use knote_core::CoreApp;
+use knote_core::{CoreHost, MemorySecretStore};
+use std::sync::Arc;
 use proxy::{default_runtime_dir, UdsClient};
 
 #[derive(Parser)]
@@ -387,24 +388,20 @@ async fn run_mcp_stdio(runtime_dir: PathBuf, no_autolaunch: bool) -> Result<(), 
 }
 
 async fn run_serve(vault: PathBuf, runtime_dir: PathBuf, http_port: u16) -> Result<(), String> {
-    let shadow_db_path = runtime_dir.join("shadow.sqlite");
     let extra_deny = knote_core::parse_env_path_list("KNOTE_EXTRA_DENY_PATHS");
     let extra_protected = knote_core::parse_env_path_list("KNOTE_PROTECTED_PATHS");
-    let app = CoreApp::with_shadow_db(vault, extra_deny, extra_protected, &shadow_db_path)
-        .map_err(|e| e.to_string())?;
-    let graph = app.graph().clone();
-    let _ = tokio::task::spawn_blocking(move || graph.full_reindex())
-        .await
-        .map_err(|e| format!("reindex join error: {e}"))?
-        .map_err(|e| e.to_string())?;
-    let _watcher = app
-        .graph()
-        .start_watcher(app.events().clone())
-        .map_err(|e| e.to_string())?;
-    let _sleep_ticker = app.sleep().clone().start_background_ticker();
+    let host = CoreHost::init(
+        vault,
+        runtime_dir,
+        extra_deny,
+        extra_protected,
+        Arc::new(MemorySecretStore::new()),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
-    let handle = app
-        .start_uds_server_with_port(&runtime_dir, http_port)
+    let handle = host
+        .start_uds_server_with_port(http_port)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -415,6 +412,7 @@ async fn run_serve(vault: PathBuf, runtime_dir: PathBuf, http_port: u16) -> Resu
 
     wait_for_shutdown().await;
     handle.shutdown().await;
+    host.shutdown().await;
     Ok(())
 }
 

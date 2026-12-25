@@ -31,6 +31,7 @@ type RailTab = 'context' | 'agent';
 interface RightContextRailProps {
   open: boolean;
   vaultName: string;
+  vaultId?: string;
   entries: TreeEntry[];
   projects: ProjectManifest[];
   activePath: string | null;
@@ -69,6 +70,7 @@ function repoBaseName(repoPath: string): string {
 export function RightContextRail({
   open,
   vaultName,
+  vaultId,
   entries,
   projects,
   activePath,
@@ -167,6 +169,7 @@ export function RightContextRail({
         {tab === 'agent' ? (
           <AgentChatPanel
             vaultName={vaultName}
+            vaultId={vaultId}
             entries={entries}
             projects={projects}
             activeNotePath={activePath}

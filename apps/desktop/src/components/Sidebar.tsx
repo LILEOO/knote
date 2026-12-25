@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
+  ChevronDown,
   ChevronRight,
   FileAudio,
   FileCode2,
@@ -12,6 +14,7 @@ import {
   FolderOpen,
   FolderPlus,
   Image as ImageIcon,
+  Inbox,
   Lock,
   Moon,
   PanelLeftClose,
@@ -22,13 +25,24 @@ import {
   Sun,
   Tag,
 } from 'lucide-react';
-import type { ProjectManifest, TreeEntry } from '../lib/coreClient';
+import {
+  isTauriRuntime,
+  type ProjectManifest,
+  type RecentVaultEntry,
+  type TreeEntry,
+} from '../lib/coreClient';
 import { FileContextMenu, VaultBlankContextMenu } from './FileContextMenu';
 
 type SidebarFilter = 'all' | 'spaces';
 
 interface SidebarProps {
   vaultName: string;
+  vaultId: string;
+  vaultRoot: string;
+  recentVaults: RecentVaultEntry[];
+  inboxDir: string | null;
+  protectedPaths: string[];
+  recordingActive: boolean;
   entries: TreeEntry[];
   projects: ProjectManifest[];
   activePath: string | null;
@@ -42,6 +56,8 @@ interface SidebarProps {
   revealedDir: { path: string; seq: number } | null;
   onToggleTheme: () => void;
   onOpenSettings: () => void;
+  onSwitchVault: (vaultRoot: string) => Promise<void>;
+  onPickOtherVault: () => Promise<void>;
   onSelectNote: (path: string, opts?: { split?: boolean }) => void;
   onSelectProject: (projectId: string) => void;
   onToggleSpace: (entry: TreeEntry, currentSpace: ProjectManifest | null) => void;
@@ -54,6 +70,8 @@ interface SidebarProps {
     entry: TreeEntry,
     enabled: boolean,
   ) => void;
+  onToggleInbox: (entry: TreeEntry, enabled: boolean) => void;
+  onToggleProtected: (entry: TreeEntry, enabled: boolean) => void;
   onOpenGlossary: () => void;
   onRefresh: () => void;
   onCollapse: () => void;
@@ -67,6 +85,16 @@ interface SidebarProps {
   onRevealInFinder: (path: string) => void;
   onOpenExternal: (path: string) => void;
   onRequestTrash: (entry: TreeEntry) => void;
+}
+
+function isBuiltinProtectedDir(relPath: string): boolean {
+  const key = normRelKey(relPath);
+  return key === 'notes' || key === 'private';
+}
+
+function isCustomProtectedDir(relPath: string, protectedPaths: string[]): boolean {
+  const key = normRelKey(relPath);
+  return protectedPaths.some((p) => !p.startsWith('/') && normRelKey(p) === key);
 }
 
 function normRelKey(s: string): string {
@@ -267,6 +295,8 @@ function TreeNode({
   projects,
   spaceByDirKey,
   embeddedDirKeys,
+  inboxDirKey,
+  protectedPaths,
   renamingPath,
   dragSourceRef,
   dropTargetDir,
@@ -277,6 +307,8 @@ function TreeNode({
   onBindRepo,
   onBackfillSleep,
   onToggleEmbeddedCodeDir,
+  onToggleInbox,
+  onToggleProtected,
   onNewNote,
   onNewFolder,
   onNewFile,
@@ -299,6 +331,8 @@ function TreeNode({
   projects: ProjectManifest[];
   spaceByDirKey: Map<string, ProjectManifest>;
   embeddedDirKeys: Set<string>;
+  inboxDirKey: string | null;
+  protectedPaths: string[];
   renamingPath: string | null;
   dragSourceRef: React.MutableRefObject<string | null>;
   dropTargetDir: string | null;
@@ -313,6 +347,8 @@ function TreeNode({
     entry: TreeEntry,
     enabled: boolean,
   ) => void;
+  onToggleInbox: (entry: TreeEntry, enabled: boolean) => void;
+  onToggleProtected: (entry: TreeEntry, enabled: boolean) => void;
   onNewNote: (parentDir: string) => void;
   onNewFolder: (parentDir: string) => void;
   onNewFile: (parentDir: string) => void;
@@ -335,6 +371,9 @@ function TreeNode({
   const directSpace = isDir ? (spaceByDirKey.get(entryKey) ?? null) : null;
   const parentSpace = isDir && !directSpace ? findAncestorSpace(entry.path, projects) : null;
   const isEmbeddedCodeDir = isDir && embeddedDirKeys.has(entryKey);
+  const isInboxDir = isDir && inboxDirKey !== null && entryKey === inboxDirKey;
+  const isBuiltinProtected = isDir && isBuiltinProtectedDir(entry.path);
+  const isCustomProtected = isDir && isCustomProtectedDir(entry.path, protectedPaths);
   const repoCount = directSpace?.repos.length ?? 0;
   const warn = directSpace ? hasSpaceWarning(directSpace) : false;
   const isDropTarget = isDir && dropTargetDir === entry.path;
@@ -349,10 +388,15 @@ function TreeNode({
         space={directSpace}
         parentSpace={parentSpace}
         isEmbeddedCodeDir={isEmbeddedCodeDir}
+        isInboxDir={isInboxDir}
+        isCustomProtected={isCustomProtected}
+        isBuiltinProtected={isBuiltinProtected}
         onToggleSpace={onToggleSpace}
         onBindRepo={onBindRepo}
         onBackfillSleep={onBackfillSleep}
         onToggleEmbeddedCodeDir={onToggleEmbeddedCodeDir}
+        onToggleInbox={onToggleInbox}
+        onToggleProtected={onToggleProtected}
         onOpenNote={onSelectNote}
         onNewNote={onNewNote}
         onNewFolder={onNewFolder}
@@ -514,10 +558,20 @@ function TreeNode({
               />
             </span>
           )}
-          {entry.readonly_protected && !directSpace && !isRenaming && (
+          {isInboxDir && !isRenaming && (
+            <Inbox
+              size={11.5}
+              strokeWidth={1.9}
+              data-testid={`inbox-badge-${entry.path}`}
+              aria-label="收件箱"
+              style={{ flexShrink: 0, color: 'var(--accent)', opacity: 0.9 }}
+            />
+          )}
+          {entry.readonly_protected && !isRenaming && (
             <Lock
               size={11}
               strokeWidth={1.9}
+              data-testid={`lock-icon-${entry.path}`}
               aria-label="只读保护区"
               style={{ flexShrink: 0, color: 'var(--semantic-orange)', opacity: 0.9 }}
             />
@@ -551,6 +605,8 @@ function TreeNode({
               projects={projects}
               spaceByDirKey={spaceByDirKey}
               embeddedDirKeys={embeddedDirKeys}
+              inboxDirKey={inboxDirKey}
+              protectedPaths={protectedPaths}
               renamingPath={renamingPath}
               dragSourceRef={dragSourceRef}
               dropTargetDir={dropTargetDir}
@@ -561,6 +617,8 @@ function TreeNode({
               onBindRepo={onBindRepo}
               onBackfillSleep={onBackfillSleep}
               onToggleEmbeddedCodeDir={onToggleEmbeddedCodeDir}
+              onToggleInbox={onToggleInbox}
+              onToggleProtected={onToggleProtected}
               onNewNote={onNewNote}
               onNewFolder={onNewFolder}
               onNewFile={onNewFile}
@@ -583,6 +641,12 @@ function TreeNode({
 
 export function Sidebar({
   vaultName,
+  vaultId,
+  vaultRoot,
+  recentVaults,
+  inboxDir,
+  protectedPaths,
+  recordingActive,
   entries,
   projects,
   activePath,
@@ -596,6 +660,8 @@ export function Sidebar({
   revealedDir,
   onToggleTheme,
   onOpenSettings,
+  onSwitchVault,
+  onPickOtherVault,
   onSelectNote,
   onSelectProject,
   onToggleSpace,
@@ -604,6 +670,8 @@ export function Sidebar({
   onBindRepo,
   onBackfillSleep,
   onToggleEmbeddedCodeDir,
+  onToggleInbox,
+  onToggleProtected,
   onOpenGlossary,
   onRefresh,
   onCollapse,
@@ -624,7 +692,33 @@ export function Sidebar({
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [dropTargetDir, setDropTargetDir] = useState<string | null>(null);
   const [revealedPath, setRevealedPath] = useState<string | null>(null);
+  const [vaultMenuOpen, setVaultMenuOpen] = useState(false);
+  const [manualVaultPathOpen, setManualVaultPathOpen] = useState(false);
+  const [manualVaultPath, setManualVaultPath] = useState('');
   const dragSourceRef = useRef<string | null>(null);
+  const vaultMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!vaultMenuOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (vaultMenuRef.current && !vaultMenuRef.current.contains(e.target as Node)) {
+        setVaultMenuOpen(false);
+        setManualVaultPathOpen(false);
+      }
+    };
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setVaultMenuOpen(false);
+        setManualVaultPathOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onDocDown);
+    window.addEventListener('keydown', onEsc);
+    return () => {
+      window.removeEventListener('mousedown', onDocDown);
+      window.removeEventListener('keydown', onEsc);
+    };
+  }, [vaultMenuOpen]);
 
   useEffect(() => {
     if (!revealedDir?.path) return;
@@ -670,6 +764,8 @@ export function Sidebar({
     }
     return map;
   }, [projects]);
+
+  const inboxDirKey = inboxDir ? normRelKey(inboxDir) : null;
 
   const embeddedDirKeys = useMemo(() => {
     const set = new Set<string>();
@@ -819,11 +915,25 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* Vault Space Label */}
-      <div className="knote-sidebar-vault-row">
-        <span className="knote-ellipsis" title={vaultName} style={{ flex: 1 }}>
-          {vaultName || 'Vault'}
-        </span>
+      {/* Vault Switcher Dropdown Row */}
+      <div className="knote-sidebar-vault-row" ref={vaultMenuRef} style={{ position: 'relative' }}>
+        <button
+          type="button"
+          className="knote-vault-switcher-btn"
+          data-testid="vault-switcher-trigger"
+          aria-haspopup="menu"
+          aria-expanded={vaultMenuOpen}
+          title={vaultRoot || vaultName}
+          onClick={() => {
+            setVaultMenuOpen((prev) => !prev);
+            setManualVaultPathOpen(false);
+          }}
+        >
+          <span className="knote-ellipsis" style={{ flex: 1, textAlign: 'left' }}>
+            {vaultName || 'Vault'}
+          </span>
+          <ChevronDown size={12} strokeWidth={2} style={{ flexShrink: 0, opacity: 0.65 }} />
+        </button>
         <button
           type="button"
           className="knote-btn knote-btn-icon knote-sidebar-bind-btn"
@@ -834,6 +944,119 @@ export function Sidebar({
         >
           <Plus size={12.5} strokeWidth={2.1} />
         </button>
+
+        {vaultMenuOpen && (
+          <div
+            className="knote-vault-popover"
+            role="menu"
+            data-testid="vault-switcher-menu"
+          >
+            <div className="knote-vault-popover-label">最近打开的 Vault</div>
+            {recentVaults.length === 0 ? (
+              <div className="knote-vault-popover-empty">
+                {vaultName}
+              </div>
+            ) : (
+              recentVaults.map((v) => {
+                const isCurrent =
+                  (vaultId && v.vault_id === vaultId) ||
+                  (vaultRoot && v.path === vaultRoot);
+                return (
+                  <button
+                    key={v.vault_id || v.path}
+                    type="button"
+                    role="menuitem"
+                    disabled={recordingActive && !isCurrent}
+                    className="knote-vault-popover-item"
+                    data-active={isCurrent}
+                    data-testid={`vault-switcher-item-${v.vault_id}`}
+                    title={v.path}
+                    onClick={() => {
+                      setVaultMenuOpen(false);
+                      if (!isCurrent) {
+                        void onSwitchVault(v.path);
+                      }
+                    }}
+                  >
+                    <div className="knote-vault-popover-item-main">
+                      <span className="knote-ellipsis" style={{ fontWeight: isCurrent ? 600 : 500 }}>
+                        {v.name}
+                      </span>
+                      <span className="knote-vault-popover-path knote-ellipsis">
+                        {v.path}
+                      </span>
+                    </div>
+                    {isCurrent && <Check size={13} strokeWidth={2.4} style={{ color: 'var(--accent)', flexShrink: 0 }} />}
+                  </button>
+                );
+              })
+            )}
+            <div className="knote-context-menu-sep" style={{ margin: '5px 4px' }} />
+            {!manualVaultPathOpen ? (
+              <button
+                type="button"
+                role="menuitem"
+                disabled={recordingActive}
+                className="knote-vault-popover-item"
+                data-testid="vault-switcher-open-other"
+                onClick={() => {
+                  if (isTauriRuntime()) {
+                    setVaultMenuOpen(false);
+                    void onPickOtherVault();
+                  } else {
+                    setManualVaultPathOpen(true);
+                    setManualVaultPath('');
+                  }
+                }}
+              >
+                <FolderOpen size={13} strokeWidth={1.85} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                <span>打开其他 Vault…</span>
+              </button>
+            ) : (
+              <div className="knote-vault-popover-form">
+                <input
+                  type="text"
+                  className="knote-input"
+                  data-testid="vault-switcher-path-input"
+                  style={{ fontSize: 12, padding: '5px 8px', fontFamily: 'var(--font-mono)' }}
+                  placeholder="/path/to/another/vault"
+                  value={manualVaultPath}
+                  autoFocus
+                  onChange={(e) => setManualVaultPath(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && manualVaultPath.trim()) {
+                      e.preventDefault();
+                      const next = manualVaultPath.trim();
+                      setVaultMenuOpen(false);
+                      setManualVaultPathOpen(false);
+                      void onSwitchVault(next);
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="knote-btn knote-btn-primary"
+                  data-testid="vault-switcher-open-submit"
+                  disabled={!manualVaultPath.trim() || recordingActive}
+                  style={{ padding: '4px 10px', fontSize: 12 }}
+                  onClick={() => {
+                    const next = manualVaultPath.trim();
+                    setVaultMenuOpen(false);
+                    setManualVaultPathOpen(false);
+                    void onSwitchVault(next);
+                  }}
+                >
+                  切换
+                </button>
+              </div>
+            )}
+            {recordingActive && (
+              <div className="knote-vault-popover-warn">
+                录音进行中，请先停止后再切换 Vault
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* 0ms Instant Filter Capsule: 全部文件 / ★沉淀空间 (N) */}
@@ -937,6 +1160,8 @@ export function Sidebar({
                     projects={projects}
                     spaceByDirKey={spaceByDirKey}
                     embeddedDirKeys={embeddedDirKeys}
+                    inboxDirKey={inboxDirKey}
+                    protectedPaths={protectedPaths}
                     renamingPath={renamingPath}
                     dragSourceRef={dragSourceRef}
                     dropTargetDir={dropTargetDir}
@@ -947,6 +1172,8 @@ export function Sidebar({
                     onBindRepo={onBindRepo}
                     onBackfillSleep={onBackfillSleep}
                     onToggleEmbeddedCodeDir={onToggleEmbeddedCodeDir}
+                    onToggleInbox={onToggleInbox}
+                    onToggleProtected={onToggleProtected}
                     onNewNote={onNewNote}
                     onNewFolder={onNewFolder}
                     onNewFile={onNewFile}
@@ -1116,6 +1343,8 @@ export function Sidebar({
                             projects={projects}
                             spaceByDirKey={spaceByDirKey}
                             embeddedDirKeys={embeddedDirKeys}
+                            inboxDirKey={inboxDirKey}
+                            protectedPaths={protectedPaths}
                             renamingPath={renamingPath}
                             dragSourceRef={dragSourceRef}
                             dropTargetDir={dropTargetDir}
@@ -1126,6 +1355,8 @@ export function Sidebar({
                             onBindRepo={onBindRepo}
                             onBackfillSleep={onBackfillSleep}
                             onToggleEmbeddedCodeDir={onToggleEmbeddedCodeDir}
+                            onToggleInbox={onToggleInbox}
+                            onToggleProtected={onToggleProtected}
                             onNewNote={onNewNote}
                             onNewFolder={onNewFolder}
                             onNewFile={onNewFile}

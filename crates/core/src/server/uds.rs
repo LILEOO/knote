@@ -25,30 +25,27 @@ use uuid::Uuid;
 
 use crate::agent::llm::{LlmProviderKind, LlmStatus};
 use crate::agent::mcp::handle_mcp_request;
-use crate::agent::registry::ToolRegistry;
 use crate::agent::runtime::{AgentSession, AgentSessionSummary, AgentStreamEvent};
 use crate::agent::sleep::{SleepRunReport, SleepState, SleepTrigger, UpdateSleepConfigReq};
 use crate::semantic::memsearch::{IndexStatus, MemsearchConfig, ReindexResult, RelatedNoteHit, SearchMode};
 use crate::capture::asr::{CaptureJob, CaptureJobStatus};
 use crate::capture::audio_host::CaptureMode;
 use crate::capture::orchestrator::{
-    CaptureOrchestrator, ImportResult, ImportTranscriptReq, PermissionStatus, RecordingSession,
-    RecordingState, RecordingStatus, TranscriptPreview,
+    ImportResult, ImportTranscriptReq, PermissionStatus, RecordingSession, RecordingState,
+    RecordingStatus, TranscriptPreview,
 };
 use crate::error::{CoreError, CoreResult};
-use crate::project::glossary::GlossaryService;
+use crate::host::{CoreHost, VaultSwitchResult};
+use crate::policy::settings::{AppConfig, VaultSettings};
 use crate::project::registry::{
-    BindRepoReq, GitSummary, ProjectManifest, ProjectRegistry, RepoFileContent, RepoTreeEntry,
+    BindRepoReq, GitSummary, ProjectManifest, RepoFileContent, RepoTreeEntry,
     UpsertProjectBindingReq, UpsertSpaceReq,
 };
-use crate::proposal::service::ProposalService;
 use crate::proposal::types::{
     ApproveResult, CallerRole, CreateProposalReq, GlossaryEntry, Proposal, ProposalStatus,
 };
-use crate::vault::graph::{LinkGraph, MarkdownGraphEngine, SearchHit};
-use crate::vault::service::{
-    GitignoreStatus, MoveOpResult, NoteDocument, TrashOpResult, TreeEntry, VaultService,
-};
+use crate::vault::graph::{LinkGraph, SearchHit};
+use crate::vault::service::{GitignoreStatus, MoveOpResult, NoteDocument, TrashOpResult, TreeEntry};
 use crate::CoreApp;
 
 pub const RUNTIME_JSON_NAME: &str = "runtime.json";
@@ -96,6 +93,11 @@ pub enum CoreEvent {
     SleepStatusChanged {
         state: SleepState,
     },
+    VaultSwitched {
+        vault_root: String,
+        vault_name: String,
+        vault_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,18 +118,16 @@ pub struct HumanRuntimeInfo {
 
 #[derive(Clone)]
 struct ServerState {
-    app: CoreApp,
-    vault: Arc<VaultService>,
-    graph: Arc<MarkdownGraphEngine>,
-    projects: Arc<ProjectRegistry>,
-    glossary: Arc<GlossaryService>,
-    proposals: Arc<ProposalService>,
-    capture: Arc<CaptureOrchestrator>,
-    tools: Arc<ToolRegistry>,
+    host: CoreHost,
     events: broadcast::Sender<CoreEvent>,
     bearer_token: Arc<str>,
     human_token: Arc<str>,
-    vault_name: String,
+}
+
+impl ServerState {
+    fn app(&self) -> CoreApp {
+        self.host.active_app()
+    }
 }
 
 pub struct RuntimeHandle {
@@ -198,6 +198,15 @@ pub async fn start_server(
     runtime_dir: &Path,
     http_port: u16,
 ) -> CoreResult<RuntimeHandle> {
+    let host = CoreHost::from_single_app(app.clone(), runtime_dir.to_path_buf());
+    start_host_server(&host, runtime_dir, http_port).await
+}
+
+pub async fn start_host_server(
+    host: &CoreHost,
+    runtime_dir: &Path,
+    http_port: u16,
+) -> CoreResult<RuntimeHandle> {
     fs::create_dir_all(runtime_dir)?;
     #[cfg(unix)]
     {
@@ -211,26 +220,12 @@ pub async fn start_server(
 
     let bearer_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let human_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    let vault_name = app
-        .guard()
-        .vault_root()
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "vault".into());
 
     let state = ServerState {
-        app: app.clone(),
-        vault: Arc::clone(app.vault()),
-        graph: Arc::clone(app.graph()),
-        projects: Arc::clone(app.projects()),
-        glossary: Arc::clone(app.glossary()),
-        proposals: Arc::clone(app.proposals()),
-        capture: Arc::clone(app.capture()),
-        tools: Arc::new(app.tools()),
-        events: app.events().clone(),
+        host: host.clone(),
+        events: host.events().clone(),
         bearer_token: Arc::from(bearer_token.as_str()),
         human_token: Arc::from(human_token.as_str()),
-        vault_name,
     };
 
     let router = build_router(state);
@@ -459,6 +454,15 @@ fn build_router(state: ServerState) -> Router {
             "/api/v1/settings/memsearch",
             get(settings_memsearch_get_handler).put(settings_memsearch_put_handler),
         )
+        .route(
+            "/api/v1/settings/vault",
+            get(settings_vault_get_handler).put(settings_vault_put_handler),
+        )
+        .route(
+            "/api/v1/settings/app",
+            get(settings_app_get_handler).put(settings_app_put_handler),
+        )
+        .route("/api/v1/app/switch-vault", post(app_switch_vault_handler))
         .route("/api/v1/agent/sessions", get(agent_sessions_list_handler))
         .route("/api/v1/agent/sessions/{id}", get(agent_session_get_handler))
         .route("/api/v1/agent/chat", post(agent_chat_sse_handler))
@@ -543,14 +547,19 @@ struct HealthResponse {
     pid: u32,
     version: &'static str,
     vault_name: String,
+    vault_root: String,
+    vault_id: String,
 }
 
 async fn health_handler(State(state): State<ServerState>) -> Json<HealthResponse> {
+    let info = state.host.active_info();
     Json(HealthResponse {
         ok: true,
         pid: std::process::id(),
         version: env!("CARGO_PKG_VERSION"),
-        vault_name: state.vault_name,
+        vault_name: info.vault_name,
+        vault_root: info.vault_root,
+        vault_id: info.vault_id,
     })
 }
 
@@ -572,7 +581,8 @@ async fn vault_tree_handler(
 ) -> Result<Json<TreeResponse>, ApiError> {
     let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
     let entries = state
-        .vault
+        .app()
+        .vault()
         .list_tree_for_caller(caller, query.dir.as_deref())?;
     Ok(Json(TreeResponse { entries }))
 }
@@ -589,7 +599,7 @@ async fn vault_read_note_handler(
     Query(query): Query<ReadNoteQuery>,
 ) -> Result<Json<NoteDocument>, ApiError> {
     let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
-    let doc = state.vault.read_note_for_caller(caller, &query.path)?;
+    let doc = state.app().vault().read_note_for_caller(caller, &query.path)?;
     Ok(Json(doc))
 }
 
@@ -613,10 +623,11 @@ async fn vault_write_note_handler(
         )
         .into());
     }
-    let doc = state
-        .vault
+    let app = state.app();
+    let doc = app
+        .vault()
         .write_note_human(&req.path, &req.content, req.expected_sha256.as_deref())?;
-    if let Err(err) = state.graph.index_file(&doc.path) {
+    if let Err(err) = app.graph().index_file(&doc.path) {
         tracing::warn!(path = %doc.path, error = %err, "failed to refresh shadow index after save");
     }
     Ok(Json(doc))
@@ -645,7 +656,7 @@ async fn vault_create_folder_handler(
         )
         .into());
     }
-    let vault = Arc::clone(&state.vault);
+    let vault = Arc::clone(state.app().vault());
     let path = req.path;
     let created = run_blocking(move || vault.create_folder(&path)).await?;
     Ok(Json(CreateFolderResponse { path: created }))
@@ -671,8 +682,9 @@ async fn vault_create_file_handler(
         )
         .into());
     }
-    let vault = Arc::clone(&state.vault);
-    let graph = Arc::clone(&state.graph);
+    let app = state.app();
+    let vault = Arc::clone(app.vault());
+    let graph = Arc::clone(app.graph());
     let path = req.path;
     let content = req.content;
     let doc = run_blocking(move || {
@@ -705,7 +717,7 @@ async fn vault_move_handler(
         )
         .into());
     }
-    let app = state.app.clone();
+    let app = state.app();
     let from = req.from;
     let to = req.to;
     let res = run_blocking(move || app.rename_or_move_human(&from, &to)).await?;
@@ -730,7 +742,7 @@ async fn vault_trash_handler(
         )
         .into());
     }
-    let app = state.app.clone();
+    let app = state.app();
     let path = req.path;
     let res = run_blocking(move || app.trash_item_human(&path)).await?;
     Ok(Json(res))
@@ -776,7 +788,7 @@ async fn vault_search_handler(
         .parse::<SearchMode>()
         .map_err(CoreError::InvalidInput)?;
     let resp = state
-        .app
+        .app()
         .memsearch()
         .search(
             &query.q,
@@ -806,7 +818,7 @@ async fn vault_links_handler(
     Query(query): Query<LinksQuery>,
 ) -> Result<Json<LinkGraph>, ApiError> {
     let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
-    let graph = state.graph.get_links_for_caller(caller, &query.path)?;
+    let graph = state.app().graph().get_links_for_caller(caller, &query.path)?;
     Ok(Json(graph))
 }
 
@@ -826,7 +838,8 @@ async fn vault_resolve_link_handler(
     Query(query): Query<ResolveLinkQuery>,
 ) -> Result<Json<ResolveLinkResponse>, ApiError> {
     let resolved_path = state
-        .graph
+        .app()
+        .graph()
         .resolve_link(&query.target, query.from.as_deref())?;
     Ok(Json(ResolveLinkResponse { resolved_path }))
 }
@@ -860,10 +873,11 @@ async fn vault_save_attachment_handler(
     let bytes = BASE64_STANDARD
         .decode(req.content_base64.trim())
         .map_err(|e| CoreError::InvalidInput(format!("invalid base64 attachment payload: {e}")))?;
-    let rel_path = state
-        .vault
+    let app = state.app();
+    let rel_path = app
+        .vault()
         .save_pasted_attachment(&req.note_path, &req.filename, &bytes)?;
-    if let Err(err) = state.graph.index_file(&rel_path) {
+    if let Err(err) = app.graph().index_file(&rel_path) {
         tracing::warn!(path = %rel_path, error = %err, "failed to index saved attachment");
     }
     let embed = format!("![[{rel_path}]]");
@@ -885,8 +899,9 @@ async fn vault_read_asset_handler(
     Query(query): Query<ReadAssetQuery>,
 ) -> Result<Response, ApiError> {
     let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
+    let app = state.app();
     if let Some(range_raw) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-        let vault_meta = Arc::clone(&state.vault);
+        let vault_meta = Arc::clone(app.vault());
         let path_meta = query.path.clone();
         let meta =
             run_blocking(move || vault_meta.inspect_asset_meta_for_caller(caller, &path_meta))
@@ -900,7 +915,7 @@ async fn vault_read_asset_handler(
             return Ok(res);
         };
 
-        let vault_range = Arc::clone(&state.vault);
+        let vault_range = Arc::clone(app.vault());
         let path_range = query.path;
         let ranged = run_blocking(move || {
             vault_range.read_asset_range_for_caller(caller, &path_range, start, end)
@@ -931,7 +946,7 @@ async fn vault_read_asset_handler(
         return Ok(res);
     }
 
-    let vault = Arc::clone(&state.vault);
+    let vault = Arc::clone(app.vault());
     let path = query.path;
     let asset = run_blocking(move || vault.read_asset_for_caller(caller, &path)).await?;
     let total = asset.bytes.len();
@@ -1115,7 +1130,7 @@ where
 async fn projects_list_handler(
     State(state): State<ServerState>,
 ) -> Result<Json<ProjectsListResponse>, ApiError> {
-    let projects_svc = Arc::clone(&state.projects);
+    let projects_svc = Arc::clone(state.app().projects());
     let projects = run_blocking(move || projects_svc.list()).await?;
     Ok(Json(ProjectsListResponse { projects }))
 }
@@ -1133,7 +1148,7 @@ async fn spaces_upsert_handler(
         )
         .into());
     }
-    let projects_svc = Arc::clone(&state.projects);
+    let projects_svc = Arc::clone(state.app().projects());
     let manifest = run_blocking(move || projects_svc.upsert_space(caller, req)).await?;
     Ok(Json(manifest))
 }
@@ -1156,7 +1171,7 @@ async fn spaces_remove_handler(
         )
         .into());
     }
-    let projects_svc = Arc::clone(&state.projects);
+    let projects_svc = Arc::clone(state.app().projects());
     let space_id = body.space_id;
     run_blocking(move || projects_svc.remove_space(caller, &space_id)).await?;
     Ok(Json(serde_json::json!({ "ok": true })))
@@ -1175,7 +1190,7 @@ async fn spaces_bind_repo_handler(
         )
         .into());
     }
-    let projects_svc = Arc::clone(&state.projects);
+    let projects_svc = Arc::clone(state.app().projects());
     let manifest = run_blocking(move || projects_svc.bind_repo(caller, req)).await?;
     Ok(Json(manifest))
 }
@@ -1199,7 +1214,7 @@ async fn spaces_unbind_repo_handler(
         )
         .into());
     }
-    let projects_svc = Arc::clone(&state.projects);
+    let projects_svc = Arc::clone(state.app().projects());
     let manifest =
         run_blocking(move || projects_svc.unbind_repo(caller, &body.space_id, &body.repo_id))
             .await?;
@@ -1226,7 +1241,7 @@ async fn spaces_set_embedded_code_dir_handler(
         )
         .into());
     }
-    let projects_svc = Arc::clone(&state.projects);
+    let projects_svc = Arc::clone(state.app().projects());
     let manifest = run_blocking(move || {
         projects_svc.set_embedded_code_dir(caller, &body.space_id, &body.rel_dir, body.enabled)
     })
@@ -1255,7 +1270,7 @@ async fn spaces_backfill_sleep_handler(
         .into());
     }
     let dry_run = body.map(|Json(b)| b.dry_run).unwrap_or(false);
-    let report = state.app.sleep().backfill_space(&id, dry_run).await?;
+    let report = state.app().sleep().backfill_space(&id, dry_run).await?;
     Ok(Json(report))
 }
 
@@ -1263,7 +1278,7 @@ async fn projects_get_handler(
     State(state): State<ServerState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<ProjectManifest>, ApiError> {
-    let projects_svc = Arc::clone(&state.projects);
+    let projects_svc = Arc::clone(state.app().projects());
     let manifest = run_blocking(move || projects_svc.get(&id)).await?;
     Ok(Json(manifest))
 }
@@ -1291,7 +1306,7 @@ async fn projects_upsert_binding_handler(
     Json(body): Json<UpsertBindingBody>,
 ) -> Result<Json<ProjectManifest>, ApiError> {
     let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
-    let projects_svc = Arc::clone(&state.projects);
+    let projects_svc = Arc::clone(state.app().projects());
     let req = UpsertProjectBindingReq {
         project_id: id,
         repo_path: body.repo_path,
@@ -1316,7 +1331,7 @@ async fn projects_git_summary_handler(
     AxumPath(id): AxumPath<String>,
     Query(query): Query<GitSummaryQuery>,
 ) -> Result<Json<GitSummary>, ApiError> {
-    let projects_svc = Arc::clone(&state.projects);
+    let projects_svc = Arc::clone(state.app().projects());
     let repo_id = query.repo_id;
     let since = query.since;
     let summary =
@@ -1341,7 +1356,7 @@ async fn projects_repo_tree_handler(
     AxumPath(id): AxumPath<String>,
     Query(query): Query<RepoTreeQuery>,
 ) -> Result<Json<RepoTreeResponse>, ApiError> {
-    let projects_svc = Arc::clone(&state.projects);
+    let projects_svc = Arc::clone(state.app().projects());
     let repo_id = query.repo_id;
     let dir = query.dir;
     let entries =
@@ -1361,7 +1376,7 @@ async fn projects_repo_file_handler(
     AxumPath(id): AxumPath<String>,
     Query(query): Query<RepoFileQuery>,
 ) -> Result<Json<RepoFileContent>, ApiError> {
-    let projects_svc = Arc::clone(&state.projects);
+    let projects_svc = Arc::clone(state.app().projects());
     let repo_id = query.repo_id;
     let path = query.path;
     let content =
@@ -1384,9 +1399,10 @@ async fn glossary_list_handler(
     State(state): State<ServerState>,
     Query(query): Query<GlossaryQuery>,
 ) -> Result<Json<GlossaryListResponse>, ApiError> {
-    let (file, sha256) = state.glossary.load_file()?;
+    let app = state.app();
+    let (file, sha256) = app.glossary().load_file()?;
     let entries = match query.project_id.as_deref() {
-        Some(pid) if !pid.trim().is_empty() => state.glossary.list(Some(pid))?,
+        Some(pid) if !pid.trim().is_empty() => app.glossary().list(Some(pid))?,
         _ => file.entries,
     };
     Ok(Json(GlossaryListResponse { entries, sha256 }))
@@ -1406,7 +1422,7 @@ async fn glossary_lookup_handler(
     State(state): State<ServerState>,
     Query(query): Query<GlossaryLookupQuery>,
 ) -> Result<Json<GlossaryLookupResponse>, ApiError> {
-    let matches = state.glossary.lookup(&query.text)?;
+    let matches = state.app().glossary().lookup(&query.text)?;
     Ok(Json(GlossaryLookupResponse { matches }))
 }
 
@@ -1431,8 +1447,9 @@ async fn proposals_list_handler(
         }
         _ => None,
     };
-    let proposals = state.proposals.list(status)?;
-    let pending_count = state.proposals.pending_count()?;
+    let app = state.app();
+    let proposals = app.proposals().list(status)?;
+    let pending_count = app.proposals().pending_count()?;
     Ok(Json(ProposalsListResponse {
         proposals,
         pending_count,
@@ -1443,7 +1460,7 @@ async fn proposals_get_handler(
     State(state): State<ServerState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Proposal>, ApiError> {
-    Ok(Json(state.proposals.get(&id)?))
+    Ok(Json(state.app().proposals().get(&id)?))
 }
 
 async fn proposals_create_handler(
@@ -1453,7 +1470,7 @@ async fn proposals_create_handler(
     Json(req): Json<CreateProposalReq>,
 ) -> Result<(StatusCode, Json<Proposal>), ApiError> {
     let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
-    let created = state.proposals.create(caller, req)?;
+    let created = state.app().proposals().create(caller, req)?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -1464,7 +1481,7 @@ async fn proposals_approve_handler(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<ApproveResult>, ApiError> {
     let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
-    let result = state.proposals.approve(caller, &id)?;
+    let result = state.app().proposals().approve(caller, &id)?;
     Ok(Json(result))
 }
 
@@ -1482,7 +1499,7 @@ async fn proposals_reject_handler(
 ) -> Result<Json<Proposal>, ApiError> {
     let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
     let reason = body.and_then(|Json(b)| b.reason);
-    let updated = state.proposals.reject(caller, &id, reason)?;
+    let updated = state.app().proposals().reject(caller, &id, reason)?;
     Ok(Json(updated))
 }
 
@@ -1496,7 +1513,7 @@ struct ToolDispatchRequest {
 async fn capture_gitignore_get_handler(
     State(state): State<ServerState>,
 ) -> Result<Json<GitignoreStatus>, ApiError> {
-    let vault = Arc::clone(&state.vault);
+    let vault = Arc::clone(state.app().vault());
     let status = run_blocking(move || vault.ensure_audio_gitignore(false)).await?;
     Ok(Json(status))
 }
@@ -1519,7 +1536,7 @@ async fn capture_gitignore_post_handler(
         )
         .into());
     }
-    let vault = Arc::clone(&state.vault);
+    let vault = Arc::clone(state.app().vault());
     let confirm = body.confirm;
     let status = run_blocking(move || vault.ensure_audio_gitignore(confirm)).await?;
     Ok(Json(status))
@@ -1529,7 +1546,7 @@ async fn capture_preview_transcript_handler(
     State(state): State<ServerState>,
     Json(req): Json<ImportTranscriptReq>,
 ) -> Result<Json<TranscriptPreview>, ApiError> {
-    let capture = Arc::clone(&state.capture);
+    let capture = Arc::clone(state.app().capture());
     let preview = run_blocking(move || capture.preview_transcript(&req)).await?;
     Ok(Json(preview))
 }
@@ -1547,7 +1564,7 @@ async fn capture_import_transcript_handler(
         )
         .into());
     }
-    let capture = Arc::clone(&state.capture);
+    let capture = Arc::clone(state.app().capture());
     let result = run_blocking(move || capture.import_transcript(req)).await?;
     Ok((StatusCode::CREATED, Json(result)))
 }
@@ -1555,13 +1572,13 @@ async fn capture_import_transcript_handler(
 async fn capture_recording_status_handler(
     State(state): State<ServerState>,
 ) -> Json<RecordingStatus> {
-    Json(state.capture.recording_status())
+    Json(state.app().capture().recording_status())
 }
 
 async fn capture_permissions_handler(
     State(state): State<ServerState>,
 ) -> Result<Json<PermissionStatus>, ApiError> {
-    Ok(Json(state.capture.check_permissions().await?))
+    Ok(Json(state.app().capture().check_permissions().await?))
 }
 
 fn default_capture_mode() -> CaptureMode {
@@ -1589,7 +1606,8 @@ async fn capture_recording_start_handler(
         .into());
     }
     let session = state
-        .capture
+        .app()
+        .capture()
         .start_recording(&body.project_id, body.mode)
         .await?;
     Ok(Json(session))
@@ -1616,7 +1634,8 @@ async fn capture_recording_stop_handler(
         .into());
     }
     let job = state
-        .capture
+        .app()
+        .capture()
         .stop_and_transcribe(&body.session_id, body.provider.as_deref())
         .await?;
     Ok(Json(job))
@@ -1630,7 +1649,7 @@ struct CaptureJobsResponse {
 async fn capture_jobs_list_handler(
     State(state): State<ServerState>,
 ) -> Result<Json<CaptureJobsResponse>, ApiError> {
-    let jobs = state.capture.list_jobs()?;
+    let jobs = state.app().capture().list_jobs()?;
     Ok(Json(CaptureJobsResponse { jobs }))
 }
 
@@ -1655,7 +1674,11 @@ async fn capture_job_retry_handler(
         .into());
     }
     let provider = body.and_then(|Json(b)| b.provider);
-    let job = state.capture.retry_job(&id, provider.as_deref()).await?;
+    let job = state
+        .app()
+        .capture()
+        .retry_job(&id, provider.as_deref())
+        .await?;
     Ok(Json(job))
 }
 
@@ -1682,7 +1705,7 @@ async fn capture_set_secret_handler(
         )
         .into());
     }
-    state.capture.set_asr_secret(
+    state.app().capture().set_asr_secret(
         &body.provider,
         &body.api_key,
         body.app_id.as_deref(),
@@ -1706,7 +1729,8 @@ async fn tools_dispatch_handler(
         .into());
     }
     let result = state
-        .tools
+        .app()
+        .tools()
         .dispatch_async(caller, &req.tool, req.args)
         .await?;
     Ok(Json(result))
@@ -1717,7 +1741,8 @@ async fn mcp_handler(
     Json(body): Json<serde_json::Value>,
 ) -> Response {
     // MCP endpoint strictly executes under CallerRole::InteractiveAgent inside handle_mcp_request.
-    match handle_mcp_request(&state.app, body).await {
+    let app = state.app();
+    match handle_mcp_request(&app, body).await {
         Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
         None => StatusCode::NO_CONTENT.into_response(),
     }
@@ -1726,7 +1751,7 @@ async fn mcp_handler(
 async fn memory_index_status_handler(
     State(state): State<ServerState>,
 ) -> Json<IndexStatus> {
-    Json(state.app.memsearch().status().await)
+    Json(state.app().memsearch().status().await)
 }
 
 #[derive(Deserialize, Default)]
@@ -1746,7 +1771,7 @@ async fn memory_reindex_handler(
         return Err(CoreError::AccessDenied("SleepAgent may not trigger reindex".into()).into());
     }
     let force = body.map(|Json(b)| b.force).unwrap_or(false);
-    Ok(Json(state.app.memsearch().reindex(force).await?))
+    Ok(Json(state.app().memsearch().reindex(force).await?))
 }
 
 #[derive(Deserialize)]
@@ -1768,7 +1793,7 @@ async fn memory_related_handler(
     Query(query): Query<RelatedQuery>,
 ) -> Result<Json<RelatedResponse>, ApiError> {
     let (hits, degraded, message) = state
-        .app
+        .app()
         .memsearch()
         .related_notes(&query.path, query.limit.unwrap_or(6).clamp(1, 20))
         .await?;
@@ -1780,7 +1805,7 @@ async fn memory_related_handler(
 }
 
 async fn memory_sleep_get_handler(State(state): State<ServerState>) -> Json<SleepState> {
-    Json(state.app.sleep().get_state())
+    Json(state.app().sleep().get_state())
 }
 
 async fn memory_sleep_put_handler(
@@ -1796,7 +1821,7 @@ async fn memory_sleep_put_handler(
         )
         .into());
     }
-    Ok(Json(state.app.sleep().update_config(req)?))
+    Ok(Json(state.app().sleep().update_config(req)?))
 }
 
 #[derive(Deserialize, Default)]
@@ -1822,7 +1847,7 @@ async fn memory_sleep_run_handler(
     }
     let req = body.map(|Json(b)| b).unwrap_or_default();
     let report = state
-        .app
+        .app()
         .sleep()
         .run_once(req.scope.as_deref(), req.dry_run, SleepTrigger::Manual)
         .await?;
@@ -1830,7 +1855,7 @@ async fn memory_sleep_run_handler(
 }
 
 async fn settings_llm_get_handler(State(state): State<ServerState>) -> Json<LlmStatus> {
-    Json(state.app.llm().status())
+    Json(state.app().llm().status())
 }
 
 #[derive(Deserialize, Default)]
@@ -1864,7 +1889,7 @@ async fn settings_llm_put_handler(
         )
         .into());
     }
-    let status = state.app.llm().update_config(
+    let status = state.app().llm().update_config(
         body.active_provider,
         body.openai_base_url,
         body.openai_model,
@@ -1879,7 +1904,7 @@ async fn settings_llm_put_handler(
 async fn settings_memsearch_get_handler(
     State(state): State<ServerState>,
 ) -> Json<MemsearchConfig> {
-    Json(state.app.memsearch().get_config())
+    Json(state.app().memsearch().get_config())
 }
 
 #[derive(Deserialize, Default)]
@@ -1901,8 +1926,108 @@ async fn settings_memsearch_put_handler(
         )
         .into());
     }
-    state.app.memsearch().set_binary_path(body.binary_path)?;
-    Ok(Json(state.app.memsearch().status().await))
+    let app = state.app();
+    app.memsearch().set_binary_path(body.binary_path)?;
+    Ok(Json(app.memsearch().status().await))
+}
+
+async fn settings_vault_get_handler(
+    State(state): State<ServerState>,
+    Extension(scope): Extension<AuthScope>,
+    headers: HeaderMap,
+) -> Result<Json<VaultSettings>, ApiError> {
+    let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
+    if caller != CallerRole::HumanUI {
+        return Err(CoreError::AccessDenied(
+            "only HumanUI token may read vault settings".into(),
+        )
+        .into());
+    }
+    Ok(Json(state.app().settings().load()?))
+}
+
+async fn settings_vault_put_handler(
+    State(state): State<ServerState>,
+    Extension(scope): Extension<AuthScope>,
+    headers: HeaderMap,
+    Json(body): Json<VaultSettings>,
+) -> Result<Json<VaultSettings>, ApiError> {
+    let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
+    if caller != CallerRole::HumanUI {
+        return Err(CoreError::AccessDenied(
+            "only HumanUI token may update vault settings".into(),
+        )
+        .into());
+    }
+    let app = state.app();
+    let updated = run_blocking(move || app.update_vault_settings_human(body)).await?;
+    Ok(Json(updated))
+}
+
+async fn settings_app_get_handler(
+    State(state): State<ServerState>,
+    Extension(scope): Extension<AuthScope>,
+    headers: HeaderMap,
+) -> Result<Json<AppConfig>, ApiError> {
+    let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
+    if caller != CallerRole::HumanUI {
+        return Err(CoreError::AccessDenied(
+            "only HumanUI token may read app settings".into(),
+        )
+        .into());
+    }
+    let mut cfg = state.host.app_config().load()?;
+    if cfg.active_vault_root.is_none() {
+        cfg.active_vault_root = Some(state.host.active_info().vault_root);
+    }
+    Ok(Json(cfg))
+}
+
+#[derive(Deserialize)]
+struct UpdateAppSettingsBody {
+    ui_preferences: serde_json::Value,
+}
+
+async fn settings_app_put_handler(
+    State(state): State<ServerState>,
+    Extension(scope): Extension<AuthScope>,
+    headers: HeaderMap,
+    Json(body): Json<UpdateAppSettingsBody>,
+) -> Result<Json<AppConfig>, ApiError> {
+    let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
+    if caller != CallerRole::HumanUI {
+        return Err(CoreError::AccessDenied(
+            "only HumanUI token may update app settings".into(),
+        )
+        .into());
+    }
+    let updated = state
+        .host
+        .app_config()
+        .update_preferences(caller, body.ui_preferences)?;
+    Ok(Json(updated))
+}
+
+#[derive(Deserialize)]
+struct SwitchVaultBody {
+    vault_root: PathBuf,
+}
+
+async fn app_switch_vault_handler(
+    State(state): State<ServerState>,
+    Extension(scope): Extension<AuthScope>,
+    headers: HeaderMap,
+    Json(body): Json<SwitchVaultBody>,
+) -> Result<Json<VaultSwitchResult>, ApiError> {
+    let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
+    if caller != CallerRole::HumanUI {
+        return Err(CoreError::AccessDenied(
+            "only HumanUI token may switch vault".into(),
+        )
+        .into());
+    }
+    let res = state.host.switch_vault(body.vault_root).await?;
+    Ok(Json(res))
 }
 
 #[derive(Serialize)]
@@ -1913,7 +2038,7 @@ struct AgentSessionsResponse {
 async fn agent_sessions_list_handler(
     State(state): State<ServerState>,
 ) -> Result<Json<AgentSessionsResponse>, ApiError> {
-    let sessions = state.app.agent().list_sessions()?;
+    let sessions = state.app().agent().list_sessions()?;
     Ok(Json(AgentSessionsResponse { sessions }))
 }
 
@@ -1921,7 +2046,7 @@ async fn agent_session_get_handler(
     State(state): State<ServerState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<AgentSession>, ApiError> {
-    Ok(Json(state.app.agent().get_session(&id)?))
+    Ok(Json(state.app().agent().get_session(&id)?))
 }
 
 #[derive(Deserialize)]
@@ -1948,7 +2073,7 @@ async fn agent_chat_sse_handler(
     }
     // Always run built-in Agent under CallerRole::InteractiveAgent (even from HumanUI token).
     let (tx, rx) = mpsc::channel::<AgentStreamEvent>(64);
-    let agent = Arc::clone(state.app.agent());
+    let agent = Arc::clone(state.app().agent());
     let session_id = body.session_id;
     let prompt = body.prompt;
     let explicit_refs = body.explicit_refs;

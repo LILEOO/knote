@@ -1,4 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -268,6 +269,21 @@ test.describe('Task 6: Doubao Cleaner, Recording Pill, .gitignore Guard, and Aud
     fs.mkdirSync(path.join(vaultDir, '星辰平台'), { recursive: true });
     fs.mkdirSync(path.join(vaultDir, '.agent-kb'), { recursive: true });
 
+    // Register 星辰平台 as a V2 space (V0.2 no longer auto-promotes top-level dirs).
+    fs.writeFileSync(
+      path.join(vaultDir, '.agent-kb/projects.yaml'),
+      [
+        'version: 2',
+        'spaces:',
+        '  星辰平台:',
+        '    vault_dir: 星辰平台',
+        '    display_name: 星辰平台',
+        '    sleep_enabled: true',
+        '    repos: []',
+        '',
+      ].join('\n'),
+    );
+
     // Seed glossary with term + speaker aliases
     fs.writeFileSync(
       path.join(vaultDir, '.agent-kb/glossary.yaml'),
@@ -426,6 +442,7 @@ test.describe('Task 6: Doubao Cleaner, Recording Pill, .gitignore Guard, and Aud
     // (a) Doubao raw transcript import with live preview
     await page.getByTestId('capture-trigger').click();
     await expect(page.getByTestId('capture-modal')).toBeVisible();
+    await page.getByTestId('capture-project-select').selectOption('星辰平台');
     await page.getByTestId('capture-title-input').fill('豆包清洗演示纪要');
     await page.getByTestId('capture-raw-textarea').fill(DOUBAO_RAW_SAMPLE);
 
@@ -470,7 +487,12 @@ test.describe('Task 6: Doubao Cleaner, Recording Pill, .gitignore Guard, and Aud
     const projectFiles = fs.readdirSync(path.join(vaultDir, '星辰平台'));
     const importedMds = projectFiles.filter((name) => name.includes('豆包清洗演示纪要'));
     expect(importedMds).toEqual(['豆包清洗演示纪要.md']);
-    const cacheFiles = fs.readdirSync(path.join(runtimeDir, 'import-cache'));
+    const vaultId = crypto
+      .createHash('sha256')
+      .update(fs.realpathSync(vaultDir))
+      .digest('hex')
+      .slice(0, 16);
+    const cacheFiles = fs.readdirSync(path.join(runtimeDir, 'vaults', vaultId, 'import-cache'));
     expect(cacheFiles.length).toBe(1);
 
     // (b) AudioTimelineBar + CM6 [mm:ss] click-to-seek + active paragraph highlight

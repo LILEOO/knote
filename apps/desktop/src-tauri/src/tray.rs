@@ -41,7 +41,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             MENU_STOP_RECORDING => {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    let core = handle.state::<crate::AppState>().core.clone();
+                    let core = handle.state::<crate::AppState>().host.active_app();
                     if let Err(err) = core.capture().stop_active_and_transcribe(None).await {
                         tracing::warn!(error = %err, "tray stop recording failed");
                     }

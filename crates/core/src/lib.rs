@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod capture;
 pub mod error;
+pub mod host;
 pub mod policy;
 pub mod project;
 pub mod proposal;
@@ -41,12 +42,16 @@ pub use capture::orchestrator::{
 };
 pub use capture::asr::{CaptureJob, CaptureJobStatus};
 pub use error::{CoreError, CoreErrorPayload, CoreResult};
+pub use host::{ActiveVaultInfo, CoreHost, VaultSwitchResult};
 pub use policy::egress::{EgressContext, EgressDecision, EgressPolicy, RepoReadKind};
 pub use policy::path_guard::{parse_env_path_list, AccessMode, PathGuard};
 use policy::path_guard::{
     canonicalize_existing_ancestor, path_starts_with_normalized, DEFAULT_PROTECTED_REL_PATHS,
 };
-pub use policy::settings::{VaultSettings, VaultSettingsService, SETTINGS_REL_PATH};
+pub use policy::settings::{
+    resolve_startup_vault_root, vault_id_for_root, vault_runtime_dir, AppConfig, AppConfigStore,
+    RecentVaultEntry, VaultSettings, VaultSettingsService, APP_CONFIG_FILE_NAME, SETTINGS_REL_PATH,
+};
 pub use policy::walk_filter::{VaultWalkFilter, WalkPurpose, HEAVY_BUILD_DIRS};
 pub use project::embedded_index::{EmbeddedRepoIndex, EmbeddedRepoRef};
 pub use project::glossary::{GlossaryService, GLOSSARY_REL_PATH};
@@ -108,7 +113,9 @@ impl CoreApp {
             protected,
             None,
             runtime_dir,
+            None,
             Arc::new(MemorySecretStore::new()),
+            None,
         )
     }
 
@@ -129,7 +136,9 @@ impl CoreApp {
             protected,
             Some(shadow_db_path),
             runtime_dir,
+            None,
             Arc::new(MemorySecretStore::new()),
+            None,
         )
     }
 
@@ -147,17 +156,45 @@ impl CoreApp {
             protected,
             Some(shadow_db_path),
             runtime_dir,
+            None,
             secrets,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_runtime_options(
+        vault_root: PathBuf,
+        extra_deny: Vec<PathBuf>,
+        protected: Vec<PathBuf>,
+        shadow_db_path: &Path,
+        runtime_dir: PathBuf,
+        config_dir: Option<PathBuf>,
+        secrets: Arc<dyn SecretStore>,
+        helper_binary: Option<PathBuf>,
+    ) -> CoreResult<Self> {
+        Self::build(
+            vault_root,
+            extra_deny,
+            protected,
+            Some(shadow_db_path),
+            runtime_dir,
+            config_dir,
+            secrets,
+            helper_binary,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn build(
         vault_root: PathBuf,
         extra_deny: Vec<PathBuf>,
         protected: Vec<PathBuf>,
         shadow_db_path: Option<&Path>,
         runtime_dir: PathBuf,
+        config_dir: Option<PathBuf>,
         secrets: Arc<dyn SecretStore>,
+        helper_binary: Option<PathBuf>,
     ) -> CoreResult<Self> {
         let guard = Arc::new(PathGuard::new(vault_root, extra_deny.clone(), protected.clone())?);
         let (events, _) = broadcast::channel(256);
@@ -211,7 +248,7 @@ impl CoreApp {
             )?
             .with_embedded_index(Arc::clone(&embedded_index)),
         );
-        let capture = Arc::new(CaptureOrchestrator::new(
+        let mut capture_svc = CaptureOrchestrator::new(
             Arc::clone(&guard),
             Arc::clone(&vault),
             Arc::clone(&graph),
@@ -219,17 +256,27 @@ impl CoreApp {
             events.clone(),
             runtime_dir.clone(),
             Arc::clone(&secrets),
-        ));
-        let llm = Arc::new(LlmManager::new(runtime_dir.clone(), Arc::clone(&secrets)));
-        let memsearch = Arc::new(
-            MemsearchBridge::new(
-                Arc::clone(&guard),
-                Arc::clone(&graph),
-                Arc::clone(&glossary),
-                runtime_dir.clone(),
-            )
-            .with_embedded_index(Arc::clone(&embedded_index)),
         );
+        if let Some(bin) = helper_binary {
+            capture_svc = capture_svc.with_helper_binary(bin);
+        }
+        let capture = Arc::new(capture_svc);
+        let mut llm_svc = LlmManager::new(runtime_dir.clone(), Arc::clone(&secrets));
+        if let Some(ref cfg_dir) = config_dir {
+            llm_svc = llm_svc.with_config_dir(cfg_dir.clone());
+        }
+        let llm = Arc::new(llm_svc);
+        let mut memsearch_svc = MemsearchBridge::new(
+            Arc::clone(&guard),
+            Arc::clone(&graph),
+            Arc::clone(&glossary),
+            runtime_dir.clone(),
+        )
+        .with_embedded_index(Arc::clone(&embedded_index));
+        if let Some(ref cfg_dir) = config_dir {
+            memsearch_svc = memsearch_svc.with_config_dir(cfg_dir.clone());
+        }
+        let memsearch = Arc::new(memsearch_svc);
         let tf_vault = Arc::clone(&vault);
         let tf_graph = Arc::clone(&graph);
         let tf_projects = Arc::clone(&projects);
@@ -779,6 +826,30 @@ impl CoreApp {
             }
         }
         self.graph.search_lexical(query, scope, &merged)
+    }
+
+    /// Updates `.agent-kb/settings.yaml` for `HumanUI`, hot-reloads `PathGuard`,
+    /// and evicts any newly added `extra_deny_paths` from the shadow index immediately.
+    /// Does NOT trigger full reindex when toggling `show_dotfiles`.
+    pub fn update_vault_settings_human(
+        &self,
+        next: VaultSettings,
+    ) -> CoreResult<VaultSettings> {
+        let prev = self.settings.current();
+        let updated = self.settings.update(CallerRole::HumanUI, next)?;
+        for entry in &updated.extra_deny_paths {
+            if !prev.extra_deny_paths.contains(entry) {
+                let rel = if Path::new(entry).is_absolute() {
+                    self.guard.relative_path(Path::new(entry)).ok()
+                } else {
+                    Some(entry.clone())
+                };
+                if let Some(rel_path) = rel {
+                    let _ = self.graph.remove_path_or_prefix(&rel_path);
+                }
+            }
+        }
+        Ok(updated)
     }
 
     pub fn tools(&self) -> ToolRegistry {

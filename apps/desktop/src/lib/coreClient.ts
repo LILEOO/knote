@@ -42,6 +42,36 @@ export interface HealthInfo {
   pid: number;
   version: string;
   vault_name: string;
+  vault_root?: string;
+  vault_id?: string;
+}
+
+export interface VaultSettings {
+  protected_paths: string[];
+  extra_deny_paths: string[];
+  inbox_dir: string | null;
+  attachments_dir: string;
+  show_dotfiles: boolean;
+}
+
+export interface RecentVaultEntry {
+  path: string;
+  name: string;
+  vault_id: string;
+  last_opened_ms: number;
+}
+
+export interface AppConfig {
+  active_vault_root: string | null;
+  recent_vaults: RecentVaultEntry[];
+  ui_preferences: Record<string, unknown>;
+}
+
+export interface VaultSwitchResult {
+  vault_root: string;
+  vault_name: string;
+  vault_id: string;
+  recent_vaults: RecentVaultEntry[];
 }
 
 export interface SearchHit {
@@ -578,7 +608,8 @@ export type CoreEvent =
       last_error?: string | null;
     }
   | { type: 'agent_event'; event: AgentStreamEvent }
-  | { type: 'sleep_status_changed'; state: SleepState };
+  | { type: 'sleep_status_changed'; state: SleepState }
+  | { type: 'vault_switched'; vault_root: string; vault_name: string; vault_id: string };
 
 interface HttpConfig {
   apiUrl: string;
@@ -913,6 +944,64 @@ export const coreClient = {
       headers: { 'X-Knote-Caller': 'human' },
       body: JSON.stringify({ binary_path: binaryPath || null }),
     });
+  },
+
+  async getVaultSettings(): Promise<VaultSettings> {
+    if (isTauriRuntime()) {
+      return invokeCore<VaultSettings>('settings_vault_get');
+    }
+    return httpRequest<VaultSettings>('/api/v1/settings/vault', {
+      headers: { 'X-Knote-Caller': 'human' },
+    });
+  },
+
+  async updateVaultSettings(settings: VaultSettings): Promise<VaultSettings> {
+    if (isTauriRuntime()) {
+      return invokeCore<VaultSettings>('settings_vault_update', { settings });
+    }
+    return httpRequest<VaultSettings>('/api/v1/settings/vault', {
+      method: 'PUT',
+      headers: { 'X-Knote-Caller': 'human' },
+      body: JSON.stringify(settings),
+    });
+  },
+
+  async getAppSettings(): Promise<AppConfig> {
+    if (isTauriRuntime()) {
+      return invokeCore<AppConfig>('settings_app_get');
+    }
+    return httpRequest<AppConfig>('/api/v1/settings/app', {
+      headers: { 'X-Knote-Caller': 'human' },
+    });
+  },
+
+  async updateAppSettings(uiPreferences: Record<string, unknown>): Promise<AppConfig> {
+    if (isTauriRuntime()) {
+      return invokeCore<AppConfig>('settings_app_update', { uiPreferences });
+    }
+    return httpRequest<AppConfig>('/api/v1/settings/app', {
+      method: 'PUT',
+      headers: { 'X-Knote-Caller': 'human' },
+      body: JSON.stringify({ ui_preferences: uiPreferences }),
+    });
+  },
+
+  async switchVault(vaultRoot: string): Promise<VaultSwitchResult> {
+    if (isTauriRuntime()) {
+      return invokeCore<VaultSwitchResult>('app_switch_vault', { vaultRoot });
+    }
+    return httpRequest<VaultSwitchResult>('/api/v1/app/switch-vault', {
+      method: 'POST',
+      headers: { 'X-Knote-Caller': 'human' },
+      body: JSON.stringify({ vault_root: vaultRoot }),
+    });
+  },
+
+  async pickVaultFolder(): Promise<string | null> {
+    if (!isTauriRuntime()) {
+      return null;
+    }
+    return invokeCore<string | null>('app_pick_vault_folder');
   },
 
   async getSleepState(): Promise<SleepState> {

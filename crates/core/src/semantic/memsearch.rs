@@ -111,6 +111,7 @@ pub struct MemsearchBridge {
     graph: Arc<MarkdownGraphEngine>,
     glossary: Arc<GlossaryService>,
     runtime_dir: PathBuf,
+    config_dir: Option<PathBuf>,
     config: StdMutex<MemsearchConfig>,
     writer_lock: AsyncMutex<()>,
     embedded_index: Option<Arc<EmbeddedRepoIndex>>,
@@ -129,10 +130,23 @@ impl MemsearchBridge {
             graph,
             glossary,
             runtime_dir,
+            config_dir: None,
             config: StdMutex::new(cfg),
             writer_lock: AsyncMutex::new(()),
             embedded_index: None,
         }
+    }
+
+    /// Supplies a global runtime directory to persist/fallback `binary_path` across
+    /// Vault switches without leaking per-vault index counts or errors.
+    pub fn with_config_dir(mut self, config_dir: PathBuf) -> Self {
+        if let Ok(mut guard) = self.config.lock() {
+            if guard.binary_path.is_none() {
+                guard.binary_path = load_config(&config_dir).binary_path;
+            }
+        }
+        self.config_dir = Some(config_dir);
+        self
     }
 
     pub fn with_embedded_index(mut self, embedded_index: Arc<EmbeddedRepoIndex>) -> Self {
@@ -171,11 +185,19 @@ impl MemsearchBridge {
                 .config
                 .lock()
                 .map_err(|_| CoreError::Internal("memsearch config lock poisoned".into()))?;
-            guard.binary_path = cleaned;
+            guard.binary_path = cleaned.clone();
             guard.last_error = None;
             guard.clone()
         };
         save_config(&self.runtime_dir, &updated)?;
+        if let Some(cfg_dir) = &self.config_dir {
+            let mut global_cfg = load_config(cfg_dir);
+            global_cfg.binary_path = cleaned;
+            global_cfg.last_indexed_at_ms = None;
+            global_cfg.last_indexed_files = 0;
+            global_cfg.last_error = None;
+            save_config(cfg_dir, &global_cfg)?;
+        }
         Ok(updated)
     }
 

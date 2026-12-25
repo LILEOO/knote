@@ -11,7 +11,10 @@ import {
   FolderOpen,
   FolderPlus,
   History,
+  Inbox,
   Link2,
+  Lock,
+  LockOpen,
   Pencil,
   Star,
   StarOff,
@@ -24,6 +27,9 @@ interface FileContextMenuProps {
   space?: ProjectManifest | null;
   parentSpace?: ProjectManifest | null;
   isEmbeddedCodeDir?: boolean;
+  isInboxDir?: boolean;
+  isCustomProtected?: boolean;
+  isBuiltinProtected?: boolean;
   children: ReactNode;
   onToggleSpace: (entry: TreeEntry, currentSpace: ProjectManifest | null) => void;
   onBindRepo?: (entry: TreeEntry, currentSpace: ProjectManifest | null) => void;
@@ -33,6 +39,8 @@ interface FileContextMenuProps {
     entry: TreeEntry,
     enabled: boolean,
   ) => void;
+  onToggleInbox?: (entry: TreeEntry, enabled: boolean) => void;
+  onToggleProtected?: (entry: TreeEntry, enabled: boolean) => void;
   onOpenNote?: (path: string, opts?: { split?: boolean }) => void;
   onNewNote?: (parentDir: string) => void;
   onNewFolder?: (parentDir: string) => void;
@@ -50,11 +58,16 @@ export function FileContextMenu({
   space = null,
   parentSpace = null,
   isEmbeddedCodeDir = false,
+  isInboxDir = false,
+  isCustomProtected = false,
+  isBuiltinProtected = false,
   children,
   onToggleSpace,
   onBindRepo,
   onBackfillSleep,
   onToggleEmbeddedCodeDir,
+  onToggleInbox,
+  onToggleProtected,
   onOpenNote,
   onNewNote,
   onNewFolder,
@@ -155,6 +168,47 @@ export function FileContextMenu({
                 >
                   <FolderCode size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
                   <span>{isEmbeddedCodeDir ? '取消本地代码目录' : '标为本地代码目录'}</span>
+                </ContextMenu.Item>
+              )}
+
+              {onToggleInbox && (
+                <ContextMenu.Item
+                  className="knote-context-menu-item"
+                  data-testid="ctx-toggle-inbox"
+                  onSelect={() => onToggleInbox(entry, !isInboxDir)}
+                >
+                  <Inbox size={13.5} strokeWidth={1.85} style={{ color: isInboxDir ? 'var(--accent)' : 'var(--text-secondary)' }} />
+                  <span>{isInboxDir ? '取消收件箱' : '设为收件箱'}</span>
+                </ContextMenu.Item>
+              )}
+
+              {onToggleProtected && (
+                <ContextMenu.Item
+                  className="knote-context-menu-item"
+                  data-testid="ctx-toggle-protected"
+                  disabled={isBuiltinProtected}
+                  onSelect={() => {
+                    if (!isBuiltinProtected) {
+                      onToggleProtected(entry, !isCustomProtected);
+                    }
+                  }}
+                >
+                  {isBuiltinProtected ? (
+                    <>
+                      <Lock size={13.5} strokeWidth={1.85} style={{ color: 'var(--semantic-orange)' }} />
+                      <span>只读保护区（系统默认不可取消）</span>
+                    </>
+                  ) : isCustomProtected ? (
+                    <>
+                      <LockOpen size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
+                      <span>取消只读保护区</span>
+                    </>
+                  ) : (
+                    <>
+                      <Lock size={13.5} strokeWidth={1.85} style={{ color: 'var(--semantic-orange)' }} />
+                      <span>设为只读保护区</span>
+                    </>
+                  )}
                 </ContextMenu.Item>
               )}
 

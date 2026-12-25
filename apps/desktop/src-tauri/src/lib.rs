@@ -6,25 +6,24 @@ use std::sync::{Arc, Mutex};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use knote_core::{
-    AccessMode, AgentProposalBadge, AgentSession, AgentSessionSummary, ApproveResult, BindRepoReq,
-    CallerRole, CaptureJob, CaptureMode, CoreApp, CoreError, CoreErrorPayload, CoreEvent,
-    CreateProposalReq, GitSummary, GitignoreStatus, GlossaryEntry, ImportResult,
-    ImportTranscriptReq, IndexStatus, KeychainSecretStore, LinkGraph, LlmProviderKind, LlmStatus,
-    MemsearchConfig, MoveOpResult, NoteDocument, PermissionStatus, ProjectManifest, Proposal,
-    ProposalStatus, RecordingSession, RecordingState, RecordingStatus, ReindexResult,
-    RelatedNoteHit, RepoFileContent, RepoTreeEntry, RuntimeHandle, SearchHit, SearchMode,
-    SleepRunReport, SleepState, SleepTrigger, TranscriptPreview, TrashOpResult, TreeEntry,
-    UpdateSleepConfigReq, UpsertProjectBindingReq, UpsertSpaceReq, WatcherHandle,
+    resolve_startup_vault_root, AccessMode, AgentProposalBadge, AgentSession, AgentSessionSummary,
+    AppConfig, AppConfigStore, ApproveResult, BindRepoReq, CallerRole, CaptureJob, CaptureMode,
+    CoreError, CoreErrorPayload, CoreEvent, CoreHost, CreateProposalReq, GitSummary,
+    GitignoreStatus, GlossaryEntry, ImportResult, ImportTranscriptReq, IndexStatus,
+    KeychainSecretStore, LinkGraph, LlmProviderKind, LlmStatus, MemsearchConfig, MoveOpResult,
+    NoteDocument, PermissionStatus, ProjectManifest, Proposal, ProposalStatus, RecordingSession,
+    RecordingState, RecordingStatus, ReindexResult, RelatedNoteHit, RepoFileContent,
+    RepoTreeEntry, RuntimeHandle, SearchHit, SearchMode, SleepRunReport, SleepState, SleepTrigger,
+    TranscriptPreview, TrashOpResult, TreeEntry, UpdateSleepConfigReq, UpsertProjectBindingReq,
+    UpsertSpaceReq, VaultSettings, VaultSwitchResult,
 };
 use serde::Serialize;
 use tauri::{Emitter, Manager, RunEvent, State};
 use tauri_plugin_opener::OpenerExt;
 
 struct AppState {
-    core: CoreApp,
-    vault_name: String,
+    host: CoreHost,
     runtime_handle: Mutex<Option<RuntimeHandle>>,
-    watcher_handle: Mutex<Option<WatcherHandle>>,
 }
 
 #[derive(Serialize)]
@@ -33,6 +32,8 @@ struct HealthInfo {
     pid: u32,
     version: &'static str,
     vault_name: String,
+    vault_root: String,
+    vault_id: String,
 }
 
 #[derive(Serialize)]
@@ -50,11 +51,14 @@ struct AssetBase64Response {
 
 #[tauri::command]
 fn core_health(state: State<'_, AppState>) -> HealthInfo {
+    let info = state.host.active_info();
     HealthInfo {
         ok: true,
         pid: std::process::id(),
         version: env!("CARGO_PKG_VERSION"),
-        vault_name: state.vault_name.clone(),
+        vault_name: info.vault_name,
+        vault_root: info.vault_root,
+        vault_id: info.vault_id,
     }
 }
 
@@ -64,7 +68,8 @@ fn vault_list_tree(
     dir: Option<String>,
 ) -> Result<Vec<TreeEntry>, CoreErrorPayload> {
     state
-        .core
+        .host
+        .active_app()
         .vault()
         .list_tree(dir.as_deref())
         .map_err(|e| e.to_payload())
@@ -76,7 +81,8 @@ fn vault_read_note(
     path: String,
 ) -> Result<NoteDocument, CoreErrorPayload> {
     state
-        .core
+        .host
+        .active_app()
         .vault()
         .read_note(&path)
         .map_err(|e| e.to_payload())
@@ -89,12 +95,12 @@ fn vault_write_note_human(
     content: String,
     expected_sha256: Option<String>,
 ) -> Result<NoteDocument, CoreErrorPayload> {
-    let doc = state
-        .core
+    let core = state.host.active_app();
+    let doc = core
         .vault()
         .write_note_human(&path, &content, expected_sha256.as_deref())
         .map_err(|e| e.to_payload())?;
-    if let Err(err) = state.core.graph().index_file(&doc.path) {
+    if let Err(err) = core.graph().index_file(&doc.path) {
         tracing::warn!(path = %doc.path, error = %err, "failed to refresh shadow index after save");
     }
     Ok(doc)
@@ -105,7 +111,7 @@ async fn vault_create_folder(
     state: State<'_, AppState>,
     path: String,
 ) -> Result<String, CoreErrorPayload> {
-    let vault = state.core.vault().clone();
+    let vault = state.host.active_app().vault().clone();
     tauri::async_runtime::spawn_blocking(move || vault.create_folder(&path))
         .await
         .map_err(|e| {
@@ -120,8 +126,9 @@ async fn vault_create_file_human(
     path: String,
     content: String,
 ) -> Result<NoteDocument, CoreErrorPayload> {
-    let vault = state.core.vault().clone();
-    let graph = state.core.graph().clone();
+    let core = state.host.active_app();
+    let vault = core.vault().clone();
+    let graph = core.graph().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let doc = vault.create_file_human(&path, &content)?;
         if let Err(err) = graph.index_file(&doc.path) {
@@ -142,7 +149,7 @@ async fn vault_rename_or_move(
     from: String,
     to: String,
 ) -> Result<MoveOpResult, CoreErrorPayload> {
-    let core = state.core.clone();
+    let core = state.host.active_app();
     tauri::async_runtime::spawn_blocking(move || core.rename_or_move_human(&from, &to))
         .await
         .map_err(|e| {
@@ -156,7 +163,7 @@ async fn vault_trash_item(
     state: State<'_, AppState>,
     path: String,
 ) -> Result<TrashOpResult, CoreErrorPayload> {
-    let core = state.core.clone();
+    let core = state.host.active_app();
     tauri::async_runtime::spawn_blocking(move || core.trash_item_human(&path))
         .await
         .map_err(|e| {
@@ -172,16 +179,13 @@ fn vault_reveal_in_finder(
     path: String,
 ) -> Result<(), CoreErrorPayload> {
     let trimmed = path.trim();
+    let core = state.host.active_app();
     let abs = if trimmed.is_empty() || trimmed == "." {
-        state
-            .core
-            .guard()
+        core.guard()
             .resolve_vault_path(".", AccessMode::List)
             .map_err(|e| e.to_payload())?
     } else {
-        state
-            .core
-            .guard()
+        core.guard()
             .resolve_vault_path(trimmed, AccessMode::Read)
             .map_err(|e| e.to_payload())?
     };
@@ -200,7 +204,8 @@ fn vault_open_external(
     path: String,
 ) -> Result<(), CoreErrorPayload> {
     let abs = state
-        .core
+        .host
+        .active_app()
         .guard()
         .resolve_vault_path(path.trim(), AccessMode::Read)
         .map_err(|e| e.to_payload())?;
@@ -236,7 +241,8 @@ async fn vault_search(
         .parse::<SearchMode>()
         .map_err(|e| CoreError::InvalidInput(e).to_payload())?;
     let resp = state
-        .core
+        .host
+        .active_app()
         .memsearch()
         .search(
             &query,
@@ -257,7 +263,7 @@ async fn vault_search(
 
 #[tauri::command]
 async fn memory_index_status(state: State<'_, AppState>) -> Result<IndexStatus, CoreErrorPayload> {
-    Ok(state.core.memsearch().status().await)
+    Ok(state.host.active_app().memsearch().status().await)
 }
 
 #[tauri::command]
@@ -266,7 +272,8 @@ async fn memory_reindex(
     force: Option<bool>,
 ) -> Result<ReindexResult, CoreErrorPayload> {
     state
-        .core
+        .host
+        .active_app()
         .memsearch()
         .reindex(force.unwrap_or(false))
         .await
@@ -288,7 +295,8 @@ async fn memory_related_notes(
     limit: Option<usize>,
 ) -> Result<RelatedPayload, CoreErrorPayload> {
     let (hits, degraded, message) = state
-        .core
+        .host
+        .active_app()
         .memsearch()
         .related_notes(&path, limit.unwrap_or(6).clamp(1, 20))
         .await
@@ -302,7 +310,7 @@ async fn memory_related_notes(
 
 #[tauri::command]
 fn memory_sleep_get(state: State<'_, AppState>) -> SleepState {
-    state.core.sleep().get_state()
+    state.host.active_app().sleep().get_state()
 }
 
 #[tauri::command]
@@ -311,7 +319,8 @@ fn memory_sleep_update(
     req: UpdateSleepConfigReq,
 ) -> Result<SleepState, CoreErrorPayload> {
     state
-        .core
+        .host
+        .active_app()
         .sleep()
         .update_config(req)
         .map_err(|e| e.to_payload())
@@ -324,7 +333,8 @@ async fn memory_sleep_run(
     dry_run: Option<bool>,
 ) -> Result<SleepRunReport, CoreErrorPayload> {
     state
-        .core
+        .host
+        .active_app()
         .sleep()
         .run_once(scope.as_deref(), dry_run.unwrap_or(false), SleepTrigger::Manual)
         .await
@@ -333,7 +343,7 @@ async fn memory_sleep_run(
 
 #[tauri::command]
 fn settings_llm_get(state: State<'_, AppState>) -> LlmStatus {
-    state.core.llm().status()
+    state.host.active_app().llm().status()
 }
 
 #[tauri::command]
@@ -349,7 +359,8 @@ fn settings_llm_update(
     gemini_api_key: Option<String>,
 ) -> Result<LlmStatus, CoreErrorPayload> {
     state
-        .core
+        .host
+        .active_app()
         .llm()
         .update_config(
             active_provider,
@@ -365,7 +376,107 @@ fn settings_llm_update(
 
 #[tauri::command]
 fn settings_memsearch_get(state: State<'_, AppState>) -> MemsearchConfig {
-    state.core.memsearch().get_config()
+    state.host.active_app().memsearch().get_config()
+}
+
+#[tauri::command]
+async fn settings_vault_get(state: State<'_, AppState>) -> Result<VaultSettings, CoreErrorPayload> {
+    let core = state.host.active_app();
+    tauri::async_runtime::spawn_blocking(move || core.settings().load())
+        .await
+        .map_err(|e| {
+            CoreError::Internal(format!("settings_vault_get task failed: {e}")).to_payload()
+        })?
+        .map_err(|e| e.to_payload())
+}
+
+#[tauri::command]
+async fn settings_vault_update(
+    state: State<'_, AppState>,
+    settings: VaultSettings,
+) -> Result<VaultSettings, CoreErrorPayload> {
+    let core = state.host.active_app();
+    tauri::async_runtime::spawn_blocking(move || core.update_vault_settings_human(settings))
+        .await
+        .map_err(|e| {
+            CoreError::Internal(format!("settings_vault_update task failed: {e}")).to_payload()
+        })?
+        .map_err(|e| e.to_payload())
+}
+
+#[tauri::command]
+fn settings_app_get(state: State<'_, AppState>) -> Result<AppConfig, CoreErrorPayload> {
+    let mut cfg = state.host.app_config().load().map_err(|e| e.to_payload())?;
+    if cfg.active_vault_root.is_none() {
+        cfg.active_vault_root = Some(state.host.active_info().vault_root);
+    }
+    Ok(cfg)
+}
+
+#[tauri::command]
+fn settings_app_update(
+    state: State<'_, AppState>,
+    ui_preferences: serde_json::Value,
+) -> Result<AppConfig, CoreErrorPayload> {
+    state
+        .host
+        .app_config()
+        .update_preferences(CallerRole::HumanUI, ui_preferences)
+        .map_err(|e| e.to_payload())
+}
+
+#[tauri::command]
+async fn app_switch_vault(
+    state: State<'_, AppState>,
+    vault_root: String,
+) -> Result<VaultSwitchResult, CoreErrorPayload> {
+    state
+        .host
+        .switch_vault(PathBuf::from(vault_root))
+        .await
+        .map_err(|e| e.to_payload())
+}
+
+#[tauri::command]
+async fn app_pick_vault_folder() -> Result<Option<String>, CoreErrorPayload> {
+    #[cfg(target_os = "macos")]
+    {
+        let res = tauri::async_runtime::spawn_blocking(|| {
+            let output = std::process::Command::new("osascript")
+                .args([
+                    "-e",
+                    "POSIX path of (choose folder with prompt \"选择要打开的 Vault 目录\")",
+                ])
+                .output()
+                .map_err(|e| CoreError::Internal(format!("failed to open folder picker: {e}")))?;
+            if output.status.success() {
+                let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let cleaned = raw.trim_end_matches('/').to_string();
+                if cleaned.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(cleaned))
+                }
+            } else {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if stderr.contains("-128") || stderr.to_lowercase().contains("cancel") {
+                    Ok(None)
+                } else {
+                    Err(CoreError::Internal(format!(
+                        "folder picker error: {}",
+                        stderr.trim()
+                    )))
+                }
+            }
+        })
+        .await
+        .map_err(|e| CoreError::Internal(format!("folder picker task failed: {e}")).to_payload())?;
+        res.map_err(|e| e.to_payload())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(None)
+    }
 }
 
 #[tauri::command]
@@ -378,11 +489,12 @@ async fn settings_memsearch_update(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     state
-        .core
+        .host
+        .active_app()
         .memsearch()
         .set_binary_path(path_opt)
         .map_err(|e| e.to_payload())?;
-    Ok(state.core.memsearch().status().await)
+    Ok(state.host.active_app().memsearch().status().await)
 }
 
 #[tauri::command]
@@ -390,7 +502,8 @@ fn agent_list_sessions(
     state: State<'_, AppState>,
 ) -> Result<Vec<AgentSessionSummary>, CoreErrorPayload> {
     state
-        .core
+        .host
+        .active_app()
         .agent()
         .list_sessions()
         .map_err(|e| e.to_payload())
@@ -402,7 +515,8 @@ fn agent_get_session(
     session_id: String,
 ) -> Result<AgentSession, CoreErrorPayload> {
     state
-        .core
+        .host
+        .active_app()
         .agent()
         .get_session(&session_id)
         .map_err(|e| e.to_payload())
@@ -429,7 +543,8 @@ async fn agent_chat_turn(
         }
     });
     let res = state
-        .core
+        .host
+        .active_app()
         .agent()
         .run_turn_streaming(
             &session_id,
@@ -454,7 +569,8 @@ fn vault_get_links(
     path: String,
 ) -> Result<LinkGraph, CoreErrorPayload> {
     state
-        .core
+        .host
+        .active_app()
         .graph()
         .get_links(&path)
         .map_err(|e| e.to_payload())
@@ -467,7 +583,8 @@ fn vault_resolve_link(
     from: Option<String>,
 ) -> Result<Option<String>, CoreErrorPayload> {
     state
-        .core
+        .host
+        .active_app()
         .graph()
         .resolve_link(&target, from.as_deref())
         .map_err(|e| e.to_payload())
@@ -484,11 +601,12 @@ fn vault_save_attachment(
         .decode(content_base64.trim())
         .map_err(|e| CoreError::InvalidInput(format!("invalid base64 payload: {e}")).to_payload())?;
     let rel = state
-        .core
+        .host
+        .active_app()
         .vault()
         .save_pasted_attachment(&note_path, &filename, &bytes)
         .map_err(|e| e.to_payload())?;
-    if let Err(err) = state.core.graph().index_file(&rel) {
+    if let Err(err) = state.host.active_app().graph().index_file(&rel) {
         tracing::warn!(path = %rel, error = %err, "failed to index saved attachment");
     }
     Ok(AttachmentResponse {
@@ -503,7 +621,8 @@ fn vault_read_asset(
     path: String,
 ) -> Result<AssetBase64Response, CoreErrorPayload> {
     let asset = state
-        .core
+        .host
+        .active_app()
         .vault()
         .read_asset(&path)
         .map_err(|e| e.to_payload())?;
@@ -533,12 +652,14 @@ fn proposal_list(
         _ => None,
     };
     let proposals = state
-        .core
+        .host
+        .active_app()
         .proposals()
         .list(parsed_status)
         .map_err(|e| e.to_payload())?;
     let pending_count = state
-        .core
+        .host
+        .active_app()
         .proposals()
         .pending_count()
         .map_err(|e| e.to_payload())?;
@@ -554,7 +675,8 @@ fn proposal_create(
     req: CreateProposalReq,
 ) -> Result<Proposal, CoreErrorPayload> {
     state
-        .core
+        .host
+        .active_app()
         .proposals()
         .create(CallerRole::HumanUI, req)
         .map_err(|e| e.to_payload())
@@ -566,7 +688,8 @@ fn proposal_approve(
     id: String,
 ) -> Result<ApproveResult, CoreErrorPayload> {
     state
-        .core
+        .host
+        .active_app()
         .proposals()
         .approve(CallerRole::HumanUI, &id)
         .map_err(|e| e.to_payload())
@@ -579,7 +702,8 @@ fn proposal_reject(
     reason: Option<String>,
 ) -> Result<Proposal, CoreErrorPayload> {
     state
-        .core
+        .host
+        .active_app()
         .proposals()
         .reject(CallerRole::HumanUI, &id, reason)
         .map_err(|e| e.to_payload())
@@ -593,7 +717,7 @@ struct GlossaryListPayload {
 
 #[tauri::command]
 async fn project_list(state: State<'_, AppState>) -> Result<Vec<ProjectManifest>, CoreErrorPayload> {
-    let projects = state.core.projects().clone();
+    let projects = state.host.active_app().projects().clone();
     tauri::async_runtime::spawn_blocking(move || projects.list())
         .await
         .map_err(|e| CoreError::Internal(format!("project_list task failed: {e}")).to_payload())?
@@ -605,7 +729,7 @@ async fn project_get(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<ProjectManifest, CoreErrorPayload> {
-    let projects = state.core.projects().clone();
+    let projects = state.host.active_app().projects().clone();
     tauri::async_runtime::spawn_blocking(move || projects.get(&id))
         .await
         .map_err(|e| CoreError::Internal(format!("project_get task failed: {e}")).to_payload())?
@@ -617,7 +741,7 @@ async fn space_upsert(
     state: State<'_, AppState>,
     req: UpsertSpaceReq,
 ) -> Result<ProjectManifest, CoreErrorPayload> {
-    let projects = state.core.projects().clone();
+    let projects = state.host.active_app().projects().clone();
     tauri::async_runtime::spawn_blocking(move || projects.upsert_space(CallerRole::HumanUI, req))
         .await
         .map_err(|e| CoreError::Internal(format!("space_upsert task failed: {e}")).to_payload())?
@@ -629,7 +753,7 @@ async fn space_remove(
     state: State<'_, AppState>,
     space_id: String,
 ) -> Result<(), CoreErrorPayload> {
-    let projects = state.core.projects().clone();
+    let projects = state.host.active_app().projects().clone();
     tauri::async_runtime::spawn_blocking(move || projects.remove_space(CallerRole::HumanUI, &space_id))
         .await
         .map_err(|e| CoreError::Internal(format!("space_remove task failed: {e}")).to_payload())?
@@ -641,7 +765,7 @@ async fn space_bind_repo(
     state: State<'_, AppState>,
     req: BindRepoReq,
 ) -> Result<ProjectManifest, CoreErrorPayload> {
-    let projects = state.core.projects().clone();
+    let projects = state.host.active_app().projects().clone();
     tauri::async_runtime::spawn_blocking(move || projects.bind_repo(CallerRole::HumanUI, req))
         .await
         .map_err(|e| CoreError::Internal(format!("space_bind_repo task failed: {e}")).to_payload())?
@@ -654,7 +778,7 @@ async fn space_unbind_repo(
     space_id: String,
     repo_id: String,
 ) -> Result<ProjectManifest, CoreErrorPayload> {
-    let projects = state.core.projects().clone();
+    let projects = state.host.active_app().projects().clone();
     tauri::async_runtime::spawn_blocking(move || {
         projects.unbind_repo(CallerRole::HumanUI, &space_id, &repo_id)
     })
@@ -670,7 +794,7 @@ async fn space_set_embedded_code_dir(
     rel_dir: String,
     enabled: bool,
 ) -> Result<ProjectManifest, CoreErrorPayload> {
-    let projects = state.core.projects().clone();
+    let projects = state.host.active_app().projects().clone();
     tauri::async_runtime::spawn_blocking(move || {
         projects.set_embedded_code_dir(CallerRole::HumanUI, &space_id, &rel_dir, enabled)
     })
@@ -688,7 +812,8 @@ async fn space_backfill_sleep(
     dry_run: Option<bool>,
 ) -> Result<SleepRunReport, CoreErrorPayload> {
     state
-        .core
+        .host
+        .active_app()
         .sleep()
         .backfill_space(&id, dry_run.unwrap_or(false))
         .await
@@ -700,7 +825,7 @@ async fn project_upsert_binding(
     state: State<'_, AppState>,
     req: UpsertProjectBindingReq,
 ) -> Result<ProjectManifest, CoreErrorPayload> {
-    let projects = state.core.projects().clone();
+    let projects = state.host.active_app().projects().clone();
     tauri::async_runtime::spawn_blocking(move || projects.upsert_binding(CallerRole::HumanUI, req))
         .await
         .map_err(|e| {
@@ -716,7 +841,7 @@ async fn project_git_summary(
     repo_id: Option<String>,
     since: Option<String>,
 ) -> Result<GitSummary, CoreErrorPayload> {
-    let projects = state.core.projects().clone();
+    let projects = state.host.active_app().projects().clone();
     tauri::async_runtime::spawn_blocking(move || {
         projects.git_summary(&id, repo_id.as_deref(), since.as_deref())
     })
@@ -734,7 +859,7 @@ async fn project_list_repo_tree(
     repo_id: Option<String>,
     dir: Option<String>,
 ) -> Result<Vec<RepoTreeEntry>, CoreErrorPayload> {
-    let projects = state.core.projects().clone();
+    let projects = state.host.active_app().projects().clone();
     tauri::async_runtime::spawn_blocking(move || {
         projects.list_repo_tree(&id, repo_id.as_deref(), dir.as_deref())
     })
@@ -752,7 +877,7 @@ async fn project_read_repo_file(
     repo_id: Option<String>,
     path: String,
 ) -> Result<RepoFileContent, CoreErrorPayload> {
-    let projects = state.core.projects().clone();
+    let projects = state.host.active_app().projects().clone();
     tauri::async_runtime::spawn_blocking(move || {
         projects.read_repo_file(&id, repo_id.as_deref(), &path)
     })
@@ -810,10 +935,11 @@ fn glossary_list(
     state: State<'_, AppState>,
     project_id: Option<String>,
 ) -> Result<GlossaryListPayload, CoreErrorPayload> {
-    let (file, sha256) = state.core.glossary().load_file().map_err(|e| e.to_payload())?;
+    let (file, sha256) = state.host.active_app().glossary().load_file().map_err(|e| e.to_payload())?;
     let entries = match project_id.as_deref() {
         Some(pid) if !pid.trim().is_empty() => state
-            .core
+            .host
+            .active_app()
             .glossary()
             .list(Some(pid))
             .map_err(|e| e.to_payload())?,
@@ -828,7 +954,8 @@ fn glossary_lookup(
     text: String,
 ) -> Result<Vec<GlossaryEntry>, CoreErrorPayload> {
     state
-        .core
+        .host
+        .active_app()
         .glossary()
         .lookup(&text)
         .map_err(|e| e.to_payload())
@@ -839,7 +966,8 @@ fn capture_gitignore_status(
     state: State<'_, AppState>,
 ) -> Result<GitignoreStatus, CoreErrorPayload> {
     state
-        .core
+        .host
+        .active_app()
         .vault()
         .ensure_audio_gitignore(false)
         .map_err(|e| e.to_payload())
@@ -851,7 +979,8 @@ fn capture_ensure_gitignore(
     confirm: bool,
 ) -> Result<GitignoreStatus, CoreErrorPayload> {
     state
-        .core
+        .host
+        .active_app()
         .vault()
         .ensure_audio_gitignore(confirm)
         .map_err(|e| e.to_payload())
@@ -863,7 +992,8 @@ fn capture_preview_transcript(
     req: ImportTranscriptReq,
 ) -> Result<TranscriptPreview, CoreErrorPayload> {
     state
-        .core
+        .host
+        .active_app()
         .capture()
         .preview_transcript(&req)
         .map_err(|e| e.to_payload())
@@ -875,7 +1005,8 @@ fn capture_import_transcript(
     req: ImportTranscriptReq,
 ) -> Result<ImportResult, CoreErrorPayload> {
     state
-        .core
+        .host
+        .active_app()
         .capture()
         .import_transcript(req)
         .map_err(|e| e.to_payload())
@@ -883,7 +1014,7 @@ fn capture_import_transcript(
 
 #[tauri::command]
 fn capture_recording_status(state: State<'_, AppState>) -> RecordingStatus {
-    state.core.capture().recording_status()
+    state.host.active_app().capture().recording_status()
 }
 
 #[tauri::command]
@@ -891,7 +1022,8 @@ async fn capture_check_permissions(
     state: State<'_, AppState>,
 ) -> Result<PermissionStatus, CoreErrorPayload> {
     state
-        .core
+        .host
+        .active_app()
         .capture()
         .check_permissions()
         .await
@@ -905,7 +1037,8 @@ async fn capture_recording_start(
     mode: CaptureMode,
 ) -> Result<RecordingSession, CoreErrorPayload> {
     state
-        .core
+        .host
+        .active_app()
         .capture()
         .start_recording(&project_id, mode)
         .await
@@ -919,7 +1052,8 @@ async fn capture_recording_stop(
     provider: Option<String>,
 ) -> Result<CaptureJob, CoreErrorPayload> {
     state
-        .core
+        .host
+        .active_app()
         .capture()
         .stop_and_transcribe(&session_id, provider.as_deref())
         .await
@@ -928,7 +1062,7 @@ async fn capture_recording_stop(
 
 #[tauri::command]
 fn capture_list_jobs(state: State<'_, AppState>) -> Result<Vec<CaptureJob>, CoreErrorPayload> {
-    state.core.capture().list_jobs().map_err(|e| e.to_payload())
+    state.host.active_app().capture().list_jobs().map_err(|e| e.to_payload())
 }
 
 #[tauri::command]
@@ -938,7 +1072,8 @@ async fn capture_retry_job(
     provider: Option<String>,
 ) -> Result<CaptureJob, CoreErrorPayload> {
     state
-        .core
+        .host
+        .active_app()
         .capture()
         .retry_job(&job_id, provider.as_deref())
         .await
@@ -954,7 +1089,8 @@ fn capture_set_asr_secret(
     base_url: Option<String>,
 ) -> Result<(), CoreErrorPayload> {
     state
-        .core
+        .host
+        .active_app()
         .capture()
         .set_asr_secret(
             &provider,
@@ -989,29 +1125,13 @@ fn capture_open_privacy_settings(target: String) -> Result<(), CoreErrorPayload>
 
 pub(crate) fn shutdown_runtime(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
-    let taken_watcher = state
-        .watcher_handle
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take());
-    drop(taken_watcher);
+    tauri::async_runtime::block_on(state.host.shutdown());
     let taken = state
         .runtime_handle
         .lock()
         .ok()
         .and_then(|mut slot| slot.take());
     drop(taken);
-}
-
-fn resolve_vault_root() -> PathBuf {
-    if let Ok(env_root) = std::env::var("KNOTE_VAULT_ROOT") {
-        if !env_root.trim().is_empty() {
-            return PathBuf::from(env_root);
-        }
-    }
-    dirs::home_dir()
-        .map(|h| h.join("Documents/KnoteVault"))
-        .unwrap_or_else(|| PathBuf::from("/tmp/knote-vault"))
 }
 
 fn resolve_runtime_dir() -> PathBuf {
@@ -1025,13 +1145,21 @@ fn resolve_runtime_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp/knote-runtime"))
 }
 
+fn default_vault_root() -> PathBuf {
+    dirs::home_dir()
+        .map(|h| h.join("Documents/KnoteVault"))
+        .unwrap_or_else(|| PathBuf::from("/tmp/knote-vault"))
+}
+
 pub fn run() {
-    let vault_root = resolve_vault_root();
+    let runtime_dir = resolve_runtime_dir();
+    let app_cfg = AppConfigStore::new(runtime_dir.clone()).load().unwrap_or_default();
+    let env_vault = std::env::var("KNOTE_VAULT_ROOT").ok();
+    let env_vault_active = env_vault.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let vault_root = resolve_startup_vault_root(&app_cfg, env_vault.as_deref(), default_vault_root());
     if !vault_root.exists() {
         let _ = std::fs::create_dir_all(&vault_root);
     }
-    let runtime_dir = resolve_runtime_dir();
-    let shadow_db_path = runtime_dir.join("shadow.sqlite");
     let http_port = std::env::var("KNOTE_HTTP_PORT")
         .ok()
         .and_then(|s| s.parse::<u16>().ok())
@@ -1040,28 +1168,21 @@ pub fn run() {
     let extra_deny = knote_core::parse_env_path_list("KNOTE_EXTRA_DENY_PATHS");
     let extra_protected = knote_core::parse_env_path_list("KNOTE_PROTECTED_PATHS");
 
-    let core = CoreApp::with_runtime(
-        vault_root.clone(),
+    let host = tauri::async_runtime::block_on(CoreHost::init_with_options(
+        vault_root,
+        runtime_dir,
         extra_deny,
         extra_protected,
-        &shadow_db_path,
-        runtime_dir.clone(),
         Arc::new(KeychainSecretStore::new()),
-    )
-    .expect("failed to initialize Knote CoreApp");
-    let vault_name = core
-        .guard()
-        .vault_root()
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "Knote".into());
+        None,
+        !env_vault_active,
+    ))
+    .expect("failed to initialize Knote CoreHost");
 
-    let core_for_server = core.clone();
+    let host_for_server = host.clone();
     let state = AppState {
-        core,
-        vault_name,
+        host,
         runtime_handle: Mutex::new(None),
-        watcher_handle: Mutex::new(None),
     };
 
     tauri::Builder::default()
@@ -1087,7 +1208,7 @@ pub fn run() {
             }
 
             let handle_app = app.handle().clone();
-            let mut event_rx = core_for_server.subscribe_events();
+            let mut event_rx = host_for_server.subscribe_events();
             let event_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
@@ -1115,32 +1236,7 @@ pub fn run() {
             });
 
             tauri::async_runtime::spawn(async move {
-                let graph_for_index = core_for_server.graph().clone();
-                let events_for_watch = core_for_server.events().clone();
-                let reindex_res = tauri::async_runtime::spawn_blocking(move || {
-                    graph_for_index.full_reindex()
-                })
-                .await;
-                if let Ok(Err(e)) = reindex_res {
-                    eprintln!("warning: initial shadow reindex failed: {e}");
-                }
-
-                match core_for_server.graph().start_watcher(events_for_watch) {
-                    Ok(watcher) => {
-                        let st = handle_app.state::<AppState>();
-                        if let Ok(mut slot) = st.watcher_handle.lock() {
-                            *slot = Some(watcher);
-                        };
-                    }
-                    Err(e) => {
-                        eprintln!("warning: failed to start vault watcher: {e}");
-                    }
-                }
-
-                match core_for_server
-                    .start_uds_server_with_port(&runtime_dir, http_port)
-                    .await
-                {
+                match host_for_server.start_uds_server_with_port(http_port).await {
                     Ok(rt) => {
                         let st = handle_app.state::<AppState>();
                         if let Ok(mut slot) = st.runtime_handle.lock() {
@@ -1151,8 +1247,6 @@ pub fn run() {
                         eprintln!("error: failed to start Knote UDS server: {e}");
                     }
                 }
-
-                let _ = core_for_server.sleep().clone().start_background_ticker();
             });
 
             Ok(())
@@ -1214,6 +1308,12 @@ pub fn run() {
             settings_llm_update,
             settings_memsearch_get,
             settings_memsearch_update,
+            settings_vault_get,
+            settings_vault_update,
+            settings_app_get,
+            settings_app_update,
+            app_switch_vault,
+            app_pick_vault_folder,
             agent_list_sessions,
             agent_get_session,
             agent_chat_turn

@@ -466,6 +466,7 @@ test.describe('Task 7: MCP/Agent Panel, SettingsModal, Sleep Consolidation, /int
     // 1. Configure mock OpenAI-compatible endpoint in SettingsModal
     await page.getByTestId('settings-trigger').click();
     await expect(page.getByTestId('settings-modal')).toBeVisible();
+    await page.getByTestId('settings-nav-llm').click();
     await page.getByTestId('settings-openai-base-url').fill(mockLlmBaseUrl);
     await page.getByTestId('settings-openai-model').fill('mock-knote-llm');
     await page.getByTestId('settings-openai-api-key').fill('sk-e2e-mock-llm');

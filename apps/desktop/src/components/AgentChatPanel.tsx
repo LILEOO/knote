@@ -51,6 +51,7 @@ interface RefOption {
 
 interface AgentChatPanelProps {
   vaultName: string;
+  vaultId?: string;
   entries: TreeEntry[];
   projects: ProjectManifest[];
   activeNotePath: string | null;
@@ -183,6 +184,7 @@ function formatSessionTime(ms: number): string {
 
 export function AgentChatPanel({
   vaultName,
+  vaultId,
   entries,
   projects,
   activeNotePath,
@@ -194,7 +196,8 @@ export function AgentChatPanel({
   onOpenSettings,
   onProposalCreated,
 }: AgentChatPanelProps) {
-  const [sessionId, setSessionId] = useState<string>(() => readSavedSessionId(vaultName));
+  const vaultKey = vaultId || vaultName;
+  const [sessionId, setSessionId] = useState<string>(() => readSavedSessionId(vaultKey));
   const [sessions, setSessions] = useState<AgentSessionSummary[]>([]);
   const [sessionsOpen, setSessionsOpen] = useState(false);
   const [messages, setMessages] = useState<AgentMessage[]>([]);
@@ -210,7 +213,7 @@ export function AgentChatPanel({
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const sessionsMenuRef = useRef<HTMLDivElement | null>(null);
-  const prevVaultRef = useRef(vaultName);
+  const prevVaultRef = useRef(vaultKey);
   const turnSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -260,8 +263,8 @@ export function AgentChatPanel({
 
   // Re-scope persisted session ID cleanly if vault changes.
   useEffect(() => {
-    if (prevVaultRef.current === vaultName) return;
-    prevVaultRef.current = vaultName;
+    if (prevVaultRef.current === vaultKey) return;
+    prevVaultRef.current = vaultKey;
     turnSeqRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
@@ -269,9 +272,11 @@ export function AgentChatPanel({
     setMessages([]);
     setExplicitRefs([]);
     setEgressHint(null);
-    setSessionId(readSavedSessionId(vaultName));
+    setDismissedContextPath(null);
+    setError(null);
+    setSessionId(readSavedSessionId(vaultKey));
     void refreshSessions();
-  }, [vaultName, refreshSessions]);
+  }, [vaultKey, refreshSessions]);
 
   // Reset dismissed context / stale hint when active note switches.
   useEffect(() => {
@@ -280,7 +285,7 @@ export function AgentChatPanel({
   }, [activeNotePath]);
 
   useEffect(() => {
-    saveSessionId(vaultName, sessionId);
+    saveSessionId(vaultKey, sessionId);
     let cancelled = false;
     void coreClient
       .getAgentSession(sessionId)
@@ -303,7 +308,7 @@ export function AgentChatPanel({
     return () => {
       cancelled = true;
     };
-  }, [sessionId, vaultName]);
+  }, [sessionId, vaultKey]);
 
   useEffect(() => {
     void refreshSessions();

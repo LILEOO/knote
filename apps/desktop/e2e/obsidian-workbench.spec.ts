@@ -30,6 +30,10 @@ const TASK5_SCREENSHOT_PATH = path.join(
   REPO_ROOT,
   '.superpowers/sdd/2026-12-26-obsidian-workbench-spaces-plan/task-5-screenshot.png',
 );
+const TASK6_SCREENSHOT_PATH = path.join(
+  REPO_ROOT,
+  '.superpowers/sdd/2026-12-26-obsidian-workbench-spaces-plan/task-6-screenshot.png',
+);
 
 function initTempGitRepo(repoDir: string): void {
   fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
@@ -867,6 +871,199 @@ test.describe('V0.2 Obsidian Workbench Tracer Bullet', () => {
       expect(pageErrors, `page errors: ${pageErrors.join('\n')}`).toEqual([]);
     } finally {
       await new Promise<void>((resolve) => mockLlm.close(() => resolve()));
+    }
+  });
+
+  test('Task 6: Obsidian settings center (Cmd+,), live protected paths, relocate missing space, and isolated multi-vault switching', async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    const unexpectedHttpErrors: string[] = [];
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('response', (res) => {
+      if (res.status() >= 400) {
+        unexpectedHttpErrors.push(`${res.status()} ${res.url()}`);
+      }
+    });
+
+    // Build two vaults sharing the EXACT same basename ("vault") to prove vault_id hash isolation.
+    const pairA = path.join(tempRoot, 't6-pair-a');
+    const vaultA = path.join(pairA, 'vault');
+    const pairB = path.join(tempRoot, 't6-pair-b');
+    const vaultB = path.join(pairB, 'vault');
+    const rtDir = path.join(tempRoot, 't6-runtime');
+
+    fs.mkdirSync(path.join(vaultA, 'notes'), { recursive: true });
+    fs.mkdirSync(path.join(vaultA, '机密草稿'), { recursive: true });
+    fs.mkdirSync(path.join(vaultA, '待整理'), { recursive: true });
+    fs.mkdirSync(path.join(vaultA, '旧空间'), { recursive: true });
+    fs.writeFileSync(path.join(vaultA, 'notes/locked.md'), '# Locked\n');
+    fs.writeFileSync(path.join(vaultA, '机密草稿/draft.md'), '# Secret Draft\n');
+    fs.writeFileSync(path.join(vaultA, '待整理/raw.md'), '# Raw Item\n');
+    fs.writeFileSync(path.join(vaultA, '旧空间/note-a.md'), '# Space A Note\n');
+
+    fs.mkdirSync(path.join(vaultB, 'Beta空间'), { recursive: true });
+    fs.writeFileSync(path.join(vaultB, 'Beta空间/note-b.md'), '# Vault B Only\n');
+
+    const { proc, ready } = await startCoreServer(vaultA, rtDir);
+    const localCleanup = () => stopProcess(proc);
+
+    try {
+      const apiBase = `http://127.0.0.1:${ready.http_port}`;
+      const humanToken = readHumanToken(rtDir);
+
+      // Register a space & create a proposal strictly inside Vault A
+      const upsertRes = await fetch(`${apiBase}/api/v1/spaces/upsert`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${humanToken}`,
+          'Content-Type': 'application/json',
+          'X-Knote-Caller': 'human',
+        },
+        body: JSON.stringify({
+          space_id: 'legacy-space',
+          vault_dir: '旧空间',
+          display_name: '历史空间',
+          sleep_enabled: true,
+        }),
+      });
+      expect(upsertRes.ok).toBeTruthy();
+
+      const propRes = await fetch(`${apiBase}/api/v1/proposals`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${humanToken}`,
+          'Content-Type': 'application/json',
+          'X-Knote-Caller': 'human',
+        },
+        body: JSON.stringify({
+          title: 'Vault A 专属提案',
+          rationale: '隔离校验',
+          ops: [
+            {
+              kind: 'create_file',
+              path: '旧空间/from-prop-a.md',
+              content: '# Prop A\n',
+            },
+          ],
+          source_refs: [],
+        }),
+      });
+      expect(propRes.status).toBe(201);
+
+      // Simulate external Finder rename so 'legacy-space' becomes dir_status: 'missing'
+      fs.renameSync(path.join(vaultA, '旧空间'), path.join(vaultA, '新空间'));
+
+      const appUrl = `${viteUrl}/?api=${encodeURIComponent(apiBase)}&token=${encodeURIComponent(humanToken)}`;
+      await page.goto(appUrl, { waitUntil: 'networkidle' });
+
+      // Open a note in Vault A so we can confirm tab restoration after switching away and back
+      // (directories start expanded by default in the Obsidian file tree).
+      await page.getByTestId('tree-item-新空间/note-a.md').click();
+      await expect(page.getByTestId('breadcrumb')).toContainText('note-a');
+
+      // 1. Open Obsidian Settings Center via Cmd+, / Ctrl+,
+      await page.keyboard.press('ControlOrMeta+,');
+      await expect(page.getByTestId('settings-modal')).toBeVisible();
+      await expect(page.locator('.knote-settings-nav-label')).toHaveText(['工作台', 'AI 与集成']);
+
+      // Verify keyboard shortcuts cheat-sheet under MCP 与快捷键
+      await page.getByTestId('settings-nav-mcp').click();
+      await expect(page.getByTestId('settings-shortcuts-table')).toContainText('⌘ ,');
+
+      // 2. Appearance preferences apply immediately and persist across reload
+      await page.getByTestId('settings-nav-appearance').click();
+      await page.getByTestId('settings-font-size-input').fill('18');
+      await page.getByTestId('settings-max-width-select').selectOption('88');
+      await expect
+        .poll(() =>
+          page.evaluate(() => ({
+            fontSize: document.documentElement.style.getPropertyValue('--editor-font-size'),
+            maxWidth: document.documentElement.style.getPropertyValue('--editor-max-width'),
+          })),
+        )
+        .toEqual({ fontSize: '18px', maxWidth: '88ch' });
+
+      // Save screenshot of the new 2-group Settings Center (Appearance / Workbench view)
+      fs.mkdirSync(path.dirname(TASK6_SCREENSHOT_PATH), { recursive: true });
+      await page.screenshot({ path: TASK6_SCREENSHOT_PATH, fullPage: true });
+
+      // 3. Add custom read-only protected path -> lock icon appears immediately on tree
+      await page.getByTestId('settings-nav-security').click();
+      await page.getByTestId('settings-protected-input').fill('机密草稿');
+      await page.getByTestId('settings-protected-add-btn').click();
+      await expect(page.getByTestId('settings-protected-remove-机密草稿')).toBeVisible();
+
+      // 4. Relocate missing space inside Settings → 沉淀空间与睡眠
+      await page.getByTestId('settings-nav-sleep').click();
+      await expect(page.getByTestId('settings-space-row-legacy-space')).toContainText('目录失联');
+      await page.getByTestId('settings-space-relocate-legacy-space').click();
+      await page.getByTestId('settings-space-relocate-input-legacy-space').fill('新空间');
+      await page.getByTestId('settings-space-relocate-confirm-legacy-space').click();
+      await expect(page.getByTestId('settings-space-row-legacy-space')).not.toContainText('目录失联');
+      await expect(page.getByTestId('settings-space-row-legacy-space')).toContainText('新空间');
+
+      await page.getByTestId('settings-close-btn').click();
+      await expect(page.getByTestId('lock-icon-机密草稿')).toBeVisible();
+
+      // Verify Sidebar right-click: notes/ is locked non-removable; 待整理 can be marked as Inbox
+      await page.getByTestId('tree-item-notes').click({ button: 'right' });
+      await expect(page.getByTestId('ctx-toggle-protected')).toHaveAttribute('aria-disabled', 'true');
+      await expect(page.getByTestId('ctx-toggle-protected')).toContainText('系统默认不可取消');
+      await page.keyboard.press('Escape');
+
+      await page.getByTestId('tree-item-待整理').click({ button: 'right' });
+      await page.getByTestId('ctx-toggle-inbox').click();
+      await expect(page.getByTestId('inbox-badge-待整理')).toBeVisible();
+
+      // Reload confirms fontSize/maxWidth, protected lock, and inbox persist from backend app-config + settings.yaml
+      await page.reload({ waitUntil: 'networkidle' });
+      await expect
+        .poll(() =>
+          page.evaluate(() => ({
+            fontSize: document.documentElement.style.getPropertyValue('--editor-font-size'),
+            maxWidth: document.documentElement.style.getPropertyValue('--editor-max-width'),
+          })),
+        )
+        .toEqual({ fontSize: '18px', maxWidth: '88ch' });
+      await expect(page.getByTestId('lock-icon-机密草稿')).toBeVisible();
+      await expect(page.getByTestId('inbox-badge-待整理')).toBeVisible();
+      await expect(page.getByTestId('proposals-badge')).toHaveText('1');
+
+      // 5. Switch to Vault B via Sidebar top Vault dropdown -> ZERO stale Vault A data
+      await page.getByTestId('vault-switcher-trigger').click();
+      await page.getByTestId('vault-switcher-open-other').click();
+      await page.getByTestId('vault-switcher-path-input').fill(vaultB);
+      await page.getByTestId('vault-switcher-open-submit').click();
+
+      await expect(page.getByTestId('tree-item-Beta空间')).toBeVisible();
+      await expect(page.getByTestId('tree-item-新空间')).toHaveCount(0);
+      await expect(page.getByTestId('tree-item-机密草稿')).toHaveCount(0);
+      await expect(page.getByTestId('proposals-badge')).toHaveText('0');
+      await expect(page.getByTestId('sidebar-filter-spaces')).toContainText('0');
+
+      // 6. Switch back to Vault A via recent vaults list -> tab, space, and proposal restored
+      await page.getByTestId('vault-switcher-trigger').click();
+      const recentItems = page.getByTestId('vault-switcher-menu').locator('[role="menuitem"][data-active="false"]');
+      await recentItems.first().click();
+
+      await expect(page.getByTestId('tree-item-新空间')).toBeVisible();
+      await expect(page.getByTestId('tree-item-Beta空间')).toHaveCount(0);
+      await expect(page.getByTestId('breadcrumb')).toContainText('note-a');
+      await expect(page.getByTestId('proposals-badge')).toHaveText('1');
+      await expect(page.getByTestId('sidebar-filter-spaces')).toContainText('1');
+
+      // Hard-gate assertions
+      await assertMediaIntact(page);
+      expect(unexpectedHttpErrors, `unexpected HTTP >= 400: ${unexpectedHttpErrors.join(', ')}`).toEqual([]);
+      expect(consoleErrors, `console errors: ${consoleErrors.join('\n')}`).toEqual([]);
+      expect(pageErrors, `page errors: ${pageErrors.join('\n')}`).toEqual([]);
+    } finally {
+      await localCleanup();
     }
   });
 });

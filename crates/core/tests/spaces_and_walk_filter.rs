@@ -3,7 +3,7 @@ use std::fs;
 use knote_core::policy::settings::VaultSettings;
 use knote_core::policy::walk_filter::{VaultWalkFilter, WalkPurpose};
 use knote_core::project::embedded_index::EmbeddedRepoRef;
-use knote_core::project::registry::{SpaceDirStatus, UpsertSpaceReq};
+use knote_core::project::registry::{SpaceDirStatus, UpsertProjectBindingReq, UpsertSpaceReq};
 use knote_core::proposal::types::CallerRole;
 use knote_core::{CoreApp, CoreError, TreeEntry};
 use tempfile::TempDir;
@@ -458,4 +458,182 @@ async fn http_spaces_upsert_and_remove_enforce_human_ui_acl() {
     assert!(app.projects().list().unwrap().is_empty());
 
     handle.shutdown().await;
+}
+
+#[test]
+fn upsert_space_disambiguates_colliding_auto_ids_for_hyphen_and_nested_dirs() {
+    let (tmp, app) = setup_app();
+    let root = app.guard().vault_root();
+    fs::create_dir_all(root.join("a-b")).unwrap();
+    fs::create_dir_all(root.join("a/b")).unwrap();
+    fs::create_dir_all(root.join("wiki")).unwrap();
+    fs::write(root.join("wiki/ab.md"), "# AB wiki\n").unwrap();
+    fs::write(root.join("a-b/doc.md"), "# dash doc\n").unwrap();
+    fs::write(root.join("a/b/doc.md"), "# nested doc\n").unwrap();
+
+    let repo_dir = tmp.path().join("ab-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let dash_space = app
+        .projects()
+        .upsert_space(
+            CallerRole::HumanUI,
+            UpsertSpaceReq {
+                space_id: None,
+                vault_dir: "a-b".into(),
+                display_name: Some("Dash Space".into()),
+                sleep_enabled: Some(true),
+                wiki_page: Some("wiki/ab.md".into()),
+            },
+        )
+        .expect("register a-b");
+    assert_eq!(dash_space.id, "a-b");
+
+    app.projects()
+        .upsert_binding(
+            CallerRole::HumanUI,
+            UpsertProjectBindingReq {
+                project_id: "a-b".into(),
+                repo_path: repo_dir.clone(),
+                allow_source_egress: false,
+                display_name: None,
+                vault_dir: None,
+                wiki_page: None,
+                base_sha256: None,
+            },
+        )
+        .expect("bind repo to a-b");
+
+    // Register nested `a/b` with space_id: None — MUST NOT overwrite `a-b`!
+    let nested_space = app
+        .projects()
+        .upsert_space(
+            CallerRole::HumanUI,
+            UpsertSpaceReq {
+                space_id: None,
+                vault_dir: "a/b".into(),
+                display_name: Some("Nested Space".into()),
+                sleep_enabled: Some(true),
+                wiki_page: None,
+            },
+        )
+        .expect("register a/b");
+    assert_ne!(
+        nested_space.id, dash_space.id,
+        "a/b must not collide with and overwrite a-b"
+    );
+
+    let all = app.projects().list().expect("list both spaces");
+    assert_eq!(all.len(), 2, "expected 2 distinct spaces, got {all:?}");
+
+    let reloaded_dash = app.projects().get("a-b").expect("get a-b");
+    assert_eq!(reloaded_dash.vault_dir, "a-b");
+    assert_eq!(reloaded_dash.display_name, "Dash Space");
+    assert_eq!(reloaded_dash.wiki_page.as_deref(), Some("wiki/ab.md"));
+    assert_eq!(reloaded_dash.repos.len(), 1);
+    assert_eq!(reloaded_dash.repos[0].path, repo_dir);
+
+    let reloaded_nested = app.projects().get(&nested_space.id).expect("get nested");
+    assert_eq!(reloaded_nested.vault_dir, "a/b");
+    assert_eq!(reloaded_nested.display_name, "Nested Space");
+    assert_eq!(reloaded_nested.wiki_page, None);
+    assert!(reloaded_nested.repos.is_empty());
+
+    // Re-calling upsert_space with space_id: None on `a/b` updates it idempotently.
+    let updated_nested = app
+        .projects()
+        .upsert_space(
+            CallerRole::HumanUI,
+            UpsertSpaceReq {
+                space_id: None,
+                vault_dir: "a/b".into(),
+                display_name: None,
+                sleep_enabled: Some(false),
+                wiki_page: None,
+            },
+        )
+        .expect("update a/b idempotently");
+    assert_eq!(updated_nested.id, nested_space.id);
+    assert!(!updated_nested.sleep_enabled);
+    assert_eq!(app.projects().list().unwrap().len(), 2);
+
+    // space_for_path resolves each directory to its own distinct winner.
+    assert_eq!(
+        app.projects().space_for_path("a-b/doc.md").unwrap().unwrap().id,
+        "a-b"
+    );
+    assert_eq!(
+        app.projects().space_for_path("a/b/doc.md").unwrap().unwrap().id,
+        nested_space.id
+    );
+}
+
+#[test]
+fn upsert_binding_deduplicates_apfs_unicode_vault_dirs_across_distinct_ids() {
+    let (tmp, app) = setup_app();
+    let root = app.guard().vault_root();
+    let nfc_dir: String = "café绑定".nfc().collect();
+    let nfd_dir: String = "café绑定".nfd().collect();
+    assert_ne!(nfc_dir, nfd_dir);
+    fs::create_dir_all(root.join(&nfc_dir)).unwrap();
+
+    let repo_dir = tmp.path().join("bind-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let first = app
+        .projects()
+        .upsert_binding(
+            CallerRole::HumanUI,
+            UpsertProjectBindingReq {
+                project_id: "bind-nfc".into(),
+                repo_path: repo_dir.clone(),
+                allow_source_egress: false,
+                display_name: None,
+                vault_dir: Some(nfc_dir),
+                wiki_page: None,
+                base_sha256: None,
+            },
+        )
+        .expect("first binding succeeds");
+    assert_eq!(first.id, "bind-nfc");
+
+    // Distinct project_id with explicit NFD vault_dir MUST return Conflict.
+    let dup_explicit = app.projects().upsert_binding(
+        CallerRole::HumanUI,
+        UpsertProjectBindingReq {
+            project_id: "bind-nfd".into(),
+            repo_path: repo_dir.clone(),
+            allow_source_egress: false,
+            display_name: None,
+            vault_dir: Some(nfd_dir.clone()),
+            wiki_page: None,
+            base_sha256: None,
+        },
+    );
+    assert!(
+        matches!(dup_explicit, Err(CoreError::Conflict(_))),
+        "expected Conflict for NFD vault_dir in upsert_binding, got {dup_explicit:?}"
+    );
+
+    // Distinct project_id matching NFD directory with vault_dir: None MUST also return Conflict.
+    let dup_implicit = app.projects().upsert_binding(
+        CallerRole::HumanUI,
+        UpsertProjectBindingReq {
+            project_id: nfd_dir,
+            repo_path: repo_dir,
+            allow_source_egress: false,
+            display_name: None,
+            vault_dir: None,
+            wiki_page: None,
+            base_sha256: None,
+        },
+    );
+    assert!(
+        matches!(dup_implicit, Err(CoreError::Conflict(_))),
+        "expected Conflict for implicit NFD vault_dir in upsert_binding, got {dup_implicit:?}"
+    );
+
+    let all = app.projects().list().unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].id, "bind-nfc");
 }

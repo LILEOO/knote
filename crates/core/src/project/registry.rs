@@ -234,18 +234,19 @@ impl ProjectRegistry {
 
     /// Resolves the owning Special Folder for any Vault-relative path using longest-prefix
     /// matching (NFC + lowercase segment boundary aware). Missing spaces are ignored.
+    /// Builds the manifest strictly for the single winning space without scanning siblings.
     pub fn space_for_path(&self, rel: &str) -> CoreResult<Option<ProjectManifest>> {
         let target_key = norm_rel_dir_key(rel);
         if target_key.is_empty() {
             return Ok(None);
         }
 
-        let matched = self
-            .list()?
-            .into_iter()
-            .filter(|m| m.dir_status == SpaceDirStatus::Ok)
-            .filter_map(|m| {
-                let dir_key = norm_rel_dir_key(&m.vault_dir);
+        let projects_file = self.load_projects_file()?;
+        let mut candidates: Vec<(usize, &String, &SpaceEntry)> = projects_file
+            .spaces
+            .iter()
+            .filter_map(|(id, entry)| {
+                let dir_key = norm_rel_dir_key(&entry.vault_dir);
                 if dir_key.is_empty() {
                     return None;
                 }
@@ -253,12 +254,21 @@ impl ProjectRegistry {
                     || target_key
                         .strip_prefix(&dir_key)
                         .is_some_and(|rest| rest.starts_with('/'));
-                is_match.then(|| (dir_key.len(), m))
+                is_match.then_some((dir_key.len(), id, entry))
             })
-            .max_by_key(|(len, _)| *len)
-            .map(|(_, m)| m);
+            .collect();
 
-        Ok(matched)
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, id, entry) in candidates {
+            if matches!(
+                self.guard.resolve_vault_path(&entry.vault_dir, AccessMode::List),
+                Ok(abs) if abs.is_dir()
+            ) {
+                return Ok(Some(self.build_manifest(id, entry)));
+            }
+        }
+
+        Ok(None)
     }
 
     /// Registers or updates an explicit Special Folder ("沉淀空间") in `.agent-kb/projects.yaml` (V2).
@@ -316,19 +326,18 @@ impl ProjectRegistry {
         }
 
         let dir_key = norm_rel_dir_key(&clean_dir);
-        let resolved_id = req
+        let explicit_id = req
             .space_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| clean_dir.replace('/', "-"));
+            .map(str::to_string);
 
         let projects_abs = self
             .guard
             .resolve_vault_path(PROJECTS_REL_PATH, AccessMode::WriteHuman)?;
 
-        let updated_file = {
+        let (resolved_id, updated_file) = {
             let _lock = self.vault.lock_write()?;
             let existing = match fs::read(&projects_abs) {
                 Ok(bytes) => bytes,
@@ -339,14 +348,12 @@ impl ProjectRegistry {
             let mut doc = parse_projects_yaml(&existing)?;
             doc.version = 2;
 
-            // Enforce APFS NFC/NFD deduplication across distinct space IDs.
-            for (other_id, other_entry) in &doc.spaces {
-                if other_id != &resolved_id && norm_rel_dir_key(&other_entry.vault_dir) == dir_key {
-                    return Err(CoreError::Conflict(format!(
-                        "directory '{clean_dir}' is already registered under space '{other_id}'"
-                    )));
-                }
-            }
+            let resolved_id = match explicit_id {
+                Some(id) => id,
+                None => resolve_auto_space_id(&doc, &clean_dir, &dir_key),
+            };
+
+            ensure_unique_vault_dir(&doc, &resolved_id, &clean_dir)?;
 
             let prev = doc.spaces.get(&resolved_id).cloned();
             let display_name = match req.display_name.as_deref() {
@@ -393,7 +400,7 @@ impl ProjectRegistry {
                 fs::create_dir_all(parent)?;
             }
             atomic_write_bytes(parent, &projects_abs, yaml.as_bytes())?;
-            doc
+            (resolved_id, doc)
         };
 
         self.refresh_embedded_index(&updated_file);
@@ -1115,6 +1122,8 @@ pub(crate) fn merge_projects_yaml_with_metadata(
     )
     .unwrap_or_else(|| clean_id.to_string());
 
+    ensure_unique_vault_dir(&doc, clean_id, &vault_dir)?;
+
     let mut repos = prev.as_ref().map(|p| p.repos.clone()).unwrap_or_default();
     if let Some(slot) = repos.iter_mut().find(|r| r.kind == RepoKind::External) {
         slot.path = repo_path.to_path_buf();
@@ -1383,6 +1392,48 @@ fn should_skip_repo_entry(name: &str) -> bool {
 
 fn norm_dir_key(s: &str) -> String {
     s.trim().nfc().flat_map(char::to_lowercase).collect()
+}
+
+fn ensure_unique_vault_dir(doc: &ProjectsFile, target_id: &str, vault_dir: &str) -> CoreResult<()> {
+    let dir_key = norm_rel_dir_key(vault_dir);
+    for (other_id, other_entry) in &doc.spaces {
+        if other_id != target_id && norm_rel_dir_key(&other_entry.vault_dir) == dir_key {
+            return Err(CoreError::Conflict(format!(
+                "directory '{vault_dir}' is already registered under space '{other_id}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_auto_space_id(doc: &ProjectsFile, clean_dir: &str, dir_key: &str) -> String {
+    if let Some((existing_id, _)) = doc
+        .spaces
+        .iter()
+        .find(|(_, entry)| norm_rel_dir_key(&entry.vault_dir) == dir_key)
+    {
+        return existing_id.clone();
+    }
+
+    let base = clean_dir.replace('/', "-");
+    let id_taken = |candidate: &str| {
+        let cand_key = norm_dir_key(candidate);
+        doc.spaces
+            .keys()
+            .any(|k| k.as_str() == candidate || norm_dir_key(k) == cand_key)
+    };
+    if !id_taken(&base) {
+        return base;
+    }
+
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if !id_taken(&candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
 }
 
 fn norm_rel_dir_key(s: &str) -> String {

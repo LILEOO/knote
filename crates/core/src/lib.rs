@@ -51,9 +51,9 @@ pub use policy::walk_filter::{VaultWalkFilter, WalkPurpose, HEAVY_BUILD_DIRS};
 pub use project::embedded_index::{EmbeddedRepoIndex, EmbeddedRepoRef};
 pub use project::glossary::{GlossaryService, GLOSSARY_REL_PATH};
 pub use project::registry::{
-    GitCommitSummary, GitSummary, ProjectManifest, ProjectRegistry, RepoFileContent, RepoManifest,
-    RepoStatus, RepoTreeEntry, SpaceDirStatus, UpsertProjectBindingReq, UpsertSpaceReq,
-    PROJECTS_REL_PATH,
+    BindRepoReq, GitCommitSummary, GitSummary, ProjectManifest, ProjectRegistry, RepoFileContent,
+    RepoManifest, RepoStatus, RepoTreeEntry, SpaceDirStatus, UpsertProjectBindingReq,
+    UpsertSpaceReq, PROJECTS_REL_PATH,
 };
 pub use proposal::service::ProposalService;
 pub use proposal::types::{
@@ -166,11 +166,15 @@ impl CoreApp {
                 .with_events(events.clone()),
         );
         let embedded_index = Arc::new(EmbeddedRepoIndex::new());
-        let egress = Arc::new(EgressPolicy::new(Arc::clone(&guard)));
+        let egress = Arc::new(
+            EgressPolicy::new(Arc::clone(&guard))
+                .with_embedded_index(Arc::clone(&embedded_index)),
+        );
         let vault = Arc::new(
             VaultService::new(Arc::clone(&guard))
                 .with_events(events.clone())
-                .with_settings(Arc::clone(&settings)),
+                .with_settings(Arc::clone(&settings))
+                .with_embedded_index(Arc::clone(&embedded_index)),
         );
         let graph = match shadow_db_path {
             Some(db_path) => Arc::new(
@@ -192,16 +196,19 @@ impl CoreApp {
             )
             .with_embedded_index(Arc::clone(&embedded_index)),
         );
-        projects.sync_embedded_index();
+        projects.refresh_embedded_index();
         let glossary = Arc::new(GlossaryService::new(Arc::clone(&guard)));
         let proposals_dir = shadow_db_path.map(|_| runtime_dir.join("proposals"));
-        let proposals = Arc::new(ProposalService::new(
-            Arc::clone(&guard),
-            Arc::clone(&vault),
-            Arc::clone(&graph),
-            events.clone(),
-            proposals_dir,
-        )?);
+        let proposals = Arc::new(
+            ProposalService::new(
+                Arc::clone(&guard),
+                Arc::clone(&vault),
+                Arc::clone(&graph),
+                events.clone(),
+                proposals_dir,
+            )?
+            .with_embedded_index(Arc::clone(&embedded_index)),
+        );
         let capture = Arc::new(CaptureOrchestrator::new(
             Arc::clone(&guard),
             Arc::clone(&vault),
@@ -212,12 +219,15 @@ impl CoreApp {
             Arc::clone(&secrets),
         ));
         let llm = Arc::new(LlmManager::new(runtime_dir.clone(), Arc::clone(&secrets)));
-        let memsearch = Arc::new(MemsearchBridge::new(
-            Arc::clone(&guard),
-            Arc::clone(&graph),
-            Arc::clone(&glossary),
-            runtime_dir.clone(),
-        ));
+        let memsearch = Arc::new(
+            MemsearchBridge::new(
+                Arc::clone(&guard),
+                Arc::clone(&graph),
+                Arc::clone(&glossary),
+                runtime_dir.clone(),
+            )
+            .with_embedded_index(Arc::clone(&embedded_index)),
+        );
         let sleep_slot: Arc<OnceLock<Weak<SleepScheduler>>> = Arc::new(OnceLock::new());
         let tf_vault = Arc::clone(&vault);
         let tf_graph = Arc::clone(&graph);

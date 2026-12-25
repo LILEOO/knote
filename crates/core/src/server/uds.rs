@@ -38,7 +38,7 @@ use crate::capture::orchestrator::{
 use crate::error::{CoreError, CoreResult};
 use crate::project::glossary::GlossaryService;
 use crate::project::registry::{
-    GitSummary, ProjectManifest, ProjectRegistry, RepoFileContent, RepoTreeEntry,
+    BindRepoReq, GitSummary, ProjectManifest, ProjectRegistry, RepoFileContent, RepoTreeEntry,
     UpsertProjectBindingReq, UpsertSpaceReq,
 };
 use crate::proposal::service::ProposalService;
@@ -362,6 +362,12 @@ fn build_router(state: ServerState) -> Router {
         .route("/api/v1/projects", get(projects_list_handler))
         .route("/api/v1/spaces/upsert", post(spaces_upsert_handler))
         .route("/api/v1/spaces/remove", post(spaces_remove_handler))
+        .route("/api/v1/spaces/repos/bind", post(spaces_bind_repo_handler))
+        .route("/api/v1/spaces/repos/unbind", post(spaces_unbind_repo_handler))
+        .route(
+            "/api/v1/spaces/embedded-code-dir",
+            post(spaces_set_embedded_code_dir_handler),
+        )
         .route("/api/v1/projects/{id}", get(projects_get_handler))
         .route(
             "/api/v1/projects/{id}/binding",
@@ -556,9 +562,14 @@ struct TreeResponse {
 
 async fn vault_tree_handler(
     State(state): State<ServerState>,
+    Extension(scope): Extension<AuthScope>,
+    headers: HeaderMap,
     Query(query): Query<TreeQuery>,
 ) -> Result<Json<TreeResponse>, ApiError> {
-    let entries = state.vault.list_tree(query.dir.as_deref())?;
+    let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
+    let entries = state
+        .vault
+        .list_tree_for_caller(caller, query.dir.as_deref())?;
     Ok(Json(TreeResponse { entries }))
 }
 
@@ -569,9 +580,12 @@ struct ReadNoteQuery {
 
 async fn vault_read_note_handler(
     State(state): State<ServerState>,
+    Extension(scope): Extension<AuthScope>,
+    headers: HeaderMap,
     Query(query): Query<ReadNoteQuery>,
 ) -> Result<Json<NoteDocument>, ApiError> {
-    let doc = state.vault.read_note(&query.path)?;
+    let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
+    let doc = state.vault.read_note_for_caller(caller, &query.path)?;
     Ok(Json(doc))
 }
 
@@ -783,9 +797,12 @@ struct LinksQuery {
 
 async fn vault_links_handler(
     State(state): State<ServerState>,
+    Extension(scope): Extension<AuthScope>,
+    headers: HeaderMap,
     Query(query): Query<LinksQuery>,
 ) -> Result<Json<LinkGraph>, ApiError> {
-    let graph = state.graph.get_links(&query.path)?;
+    let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
+    let graph = state.graph.get_links_for_caller(caller, &query.path)?;
     Ok(Json(graph))
 }
 
@@ -1135,6 +1152,78 @@ async fn spaces_remove_handler(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
+async fn spaces_bind_repo_handler(
+    State(state): State<ServerState>,
+    Extension(scope): Extension<AuthScope>,
+    headers: HeaderMap,
+    Json(req): Json<BindRepoReq>,
+) -> Result<Json<ProjectManifest>, ApiError> {
+    let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
+    if caller != CallerRole::HumanUI {
+        return Err(CoreError::AccessDenied(
+            "only HumanUI token may invoke POST /api/v1/spaces/repos/bind".into(),
+        )
+        .into());
+    }
+    let projects_svc = Arc::clone(&state.projects);
+    let manifest = run_blocking(move || projects_svc.bind_repo(caller, req)).await?;
+    Ok(Json(manifest))
+}
+
+#[derive(Deserialize)]
+struct UnbindRepoBody {
+    space_id: String,
+    repo_id: String,
+}
+
+async fn spaces_unbind_repo_handler(
+    State(state): State<ServerState>,
+    Extension(scope): Extension<AuthScope>,
+    headers: HeaderMap,
+    Json(body): Json<UnbindRepoBody>,
+) -> Result<Json<ProjectManifest>, ApiError> {
+    let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
+    if caller != CallerRole::HumanUI {
+        return Err(CoreError::AccessDenied(
+            "only HumanUI token may invoke POST /api/v1/spaces/repos/unbind".into(),
+        )
+        .into());
+    }
+    let projects_svc = Arc::clone(&state.projects);
+    let manifest =
+        run_blocking(move || projects_svc.unbind_repo(caller, &body.space_id, &body.repo_id))
+            .await?;
+    Ok(Json(manifest))
+}
+
+#[derive(Deserialize)]
+struct SetEmbeddedCodeDirBody {
+    space_id: String,
+    rel_dir: String,
+    enabled: bool,
+}
+
+async fn spaces_set_embedded_code_dir_handler(
+    State(state): State<ServerState>,
+    Extension(scope): Extension<AuthScope>,
+    headers: HeaderMap,
+    Json(body): Json<SetEmbeddedCodeDirBody>,
+) -> Result<Json<ProjectManifest>, ApiError> {
+    let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
+    if caller != CallerRole::HumanUI {
+        return Err(CoreError::AccessDenied(
+            "only HumanUI token may invoke POST /api/v1/spaces/embedded-code-dir".into(),
+        )
+        .into());
+    }
+    let projects_svc = Arc::clone(&state.projects);
+    let manifest = run_blocking(move || {
+        projects_svc.set_embedded_code_dir(caller, &body.space_id, &body.rel_dir, body.enabled)
+    })
+    .await?;
+    Ok(Json(manifest))
+}
+
 async fn projects_get_handler(
     State(state): State<ServerState>,
     AxumPath(id): AxumPath<String>,
@@ -1183,6 +1272,7 @@ async fn projects_upsert_binding_handler(
 
 #[derive(Deserialize)]
 struct GitSummaryQuery {
+    repo_id: Option<String>,
     since: Option<String>,
 }
 
@@ -1192,14 +1282,17 @@ async fn projects_git_summary_handler(
     Query(query): Query<GitSummaryQuery>,
 ) -> Result<Json<GitSummary>, ApiError> {
     let projects_svc = Arc::clone(&state.projects);
+    let repo_id = query.repo_id;
     let since = query.since;
     let summary =
-        run_blocking(move || projects_svc.git_summary(&id, since.as_deref())).await?;
+        run_blocking(move || projects_svc.git_summary(&id, repo_id.as_deref(), since.as_deref()))
+            .await?;
     Ok(Json(summary))
 }
 
 #[derive(Deserialize)]
 struct RepoTreeQuery {
+    repo_id: Option<String>,
     dir: Option<String>,
 }
 
@@ -1214,14 +1307,17 @@ async fn projects_repo_tree_handler(
     Query(query): Query<RepoTreeQuery>,
 ) -> Result<Json<RepoTreeResponse>, ApiError> {
     let projects_svc = Arc::clone(&state.projects);
+    let repo_id = query.repo_id;
     let dir = query.dir;
     let entries =
-        run_blocking(move || projects_svc.list_repo_tree(&id, dir.as_deref())).await?;
+        run_blocking(move || projects_svc.list_repo_tree(&id, repo_id.as_deref(), dir.as_deref()))
+            .await?;
     Ok(Json(RepoTreeResponse { entries }))
 }
 
 #[derive(Deserialize)]
 struct RepoFileQuery {
+    repo_id: Option<String>,
     path: String,
 }
 
@@ -1231,8 +1327,10 @@ async fn projects_repo_file_handler(
     Query(query): Query<RepoFileQuery>,
 ) -> Result<Json<RepoFileContent>, ApiError> {
     let projects_svc = Arc::clone(&state.projects);
+    let repo_id = query.repo_id;
     let path = query.path;
-    let content = run_blocking(move || projects_svc.read_repo_file(&id, &path)).await?;
+    let content =
+        run_blocking(move || projects_svc.read_repo_file(&id, repo_id.as_deref(), &path)).await?;
     Ok(Json(content))
 }
 

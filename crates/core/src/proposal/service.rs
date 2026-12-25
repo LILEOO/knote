@@ -10,9 +10,11 @@ use uuid::Uuid;
 use crate::error::{CoreError, CoreResult};
 use crate::policy::egress::{EgressContext, EgressDecision, EgressPolicy};
 use crate::policy::path_guard::{path_to_forward_slashes, AccessMode, PathGuard};
+use crate::project::embedded_index::EmbeddedRepoIndex;
 use crate::project::glossary::{merge_glossary_yaml, GLOSSARY_REL_PATH};
 use crate::project::registry::{
-    merge_projects_yaml, validate_external_repo_not_overlapping_vault, PROJECTS_REL_PATH,
+    merge_projects_yaml_with_repo, validate_external_repo_not_overlapping_vault,
+    PROJECTS_REL_PATH,
 };
 use crate::proposal::types::{
     compute_unified_diff, ApproveResult, CallerRole, CreateProposalReq, EditFileOp, Proposal,
@@ -33,6 +35,7 @@ pub struct ProposalService {
     storage_dir: Option<PathBuf>,
     memory_store: Mutex<BTreeMap<String, Proposal>>,
     store_lock: Mutex<()>,
+    embedded_index: Option<Arc<EmbeddedRepoIndex>>,
 }
 
 impl ProposalService {
@@ -54,7 +57,26 @@ impl ProposalService {
             storage_dir,
             memory_store: Mutex::new(BTreeMap::new()),
             store_lock: Mutex::new(()),
+            embedded_index: None,
         })
+    }
+
+    pub fn with_embedded_index(mut self, embedded_index: Arc<EmbeddedRepoIndex>) -> Self {
+        self.embedded_index = Some(embedded_index);
+        self
+    }
+
+    fn reject_if_embedded(&self, rel_path: &str) -> CoreResult<()> {
+        if self
+            .embedded_index
+            .as_ref()
+            .is_some_and(|idx| idx.is_embedded_repo_path(rel_path))
+        {
+            return Err(CoreError::AccessDenied(format!(
+                "proposals may not modify files inside embedded code repo '{rel_path}'"
+            )));
+        }
+        Ok(())
     }
 
     pub fn storage_dir(&self) -> Option<&Path> {
@@ -124,6 +146,7 @@ impl ProposalService {
                         .guard
                         .resolve_vault_path(&path, AccessMode::WriteAgent)?;
                     let canonical_rel = self.guard.relative_path(&abs)?;
+                    self.reject_if_embedded(&canonical_rel)?;
                     let old_content = fs::read_to_string(&abs).map_err(|e| {
                         if e.kind() == std::io::ErrorKind::NotFound {
                             CoreError::NotFound(format!("edit target not found: {canonical_rel}"))
@@ -151,6 +174,7 @@ impl ProposalService {
                         .guard
                         .resolve_vault_path(&path, AccessMode::WriteAgent)?;
                     let canonical_rel = self.guard.relative_path(&abs)?;
+                    self.reject_if_embedded(&canonical_rel)?;
                     normalized_ops.push(ProposalOp::CreateFile {
                         path: canonical_rel,
                         content,
@@ -200,6 +224,8 @@ impl ProposalService {
                 ProposalOp::ProjectBind {
                     base_sha256,
                     project_id,
+                    repo_id,
+                    vault_dir,
                     repo_path,
                     allow_source_egress,
                 } => {
@@ -209,6 +235,26 @@ impl ProposalService {
                             "project_bind project_id must not be empty".into(),
                         ));
                     }
+                    let clean_repo_id = repo_id
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let clean_vault_dir = match vault_dir {
+                        Some(raw) => {
+                            let t = raw.trim().replace('\\', "/").trim_matches('/').to_string();
+                            if t.is_empty() {
+                                None
+                            } else {
+                                if is_agent_kb_rel_path(&t) {
+                                    return Err(CoreError::AccessDenied(
+                                        "project_bind vault_dir cannot target '.agent-kb'".into(),
+                                    ));
+                                }
+                                let _ = self.guard.resolve_vault_path(&t, AccessMode::List)?;
+                                Some(t)
+                            }
+                        }
+                        None => None,
+                    };
                     if !repo_path.is_absolute() {
                         return Err(CoreError::InvalidInput(format!(
                             "project_bind repo_path must be absolute: {}",
@@ -230,6 +276,8 @@ impl ProposalService {
                     normalized_ops.push(ProposalOp::ProjectBind {
                         base_sha256: locked_sha,
                         project_id: clean_id,
+                        repo_id: clean_repo_id,
+                        vault_dir: clean_vault_dir,
                         repo_path,
                         allow_source_egress,
                     });
@@ -416,6 +464,8 @@ impl ProposalService {
         }
         let from_rel = self.guard.relative_path(&from_abs)?;
         let to_rel = self.guard.relative_path(&to_abs)?;
+        self.reject_if_embedded(&from_rel)?;
+        self.reject_if_embedded(&to_rel)?;
         if from_rel == to_rel {
             return Err(CoreError::InvalidInput(format!(
                 "move source and destination are identical: {from_rel}"
@@ -458,6 +508,8 @@ impl ProposalService {
             }
             let af_rel = self.guard.relative_path(&af_abs)?;
             let at_rel = self.guard.relative_path(&at_abs)?;
+            self.reject_if_embedded(&af_rel)?;
+            self.reject_if_embedded(&at_rel)?;
             if seen_audio_from.insert(af_rel.clone()) {
                 locks.insert(af_rel.clone(), sha256_hex(&fs::read(&af_abs)?));
                 audio_moves.push((af_rel, at_rel));
@@ -508,6 +560,7 @@ impl ProposalService {
                 .guard
                 .resolve_vault_path(&edit.path, AccessMode::WriteAgent)?;
             let e_rel = self.guard.relative_path(&e_abs)?;
+            self.reject_if_embedded(&e_rel)?;
             let old_content = fs::read_to_string(&e_abs).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     CoreError::NotFound(format!("relink edit target not found: {e_rel}"))
@@ -585,6 +638,7 @@ impl ProposalService {
                         .guard
                         .resolve_vault_path(path, AccessMode::WriteAgent)?;
                     let rel = self.guard.relative_path(&abs)?;
+                    self.reject_if_embedded(&rel)?;
                     let current = verify_existing_sha256(&abs, &rel, base_sha256)?;
                     if !claimed_writes.insert(abs.clone()) {
                         return Err(CoreError::Conflict(format!(
@@ -603,6 +657,7 @@ impl ProposalService {
                         .guard
                         .resolve_vault_path(path, AccessMode::WriteAgent)?;
                     let rel = self.guard.relative_path(&abs)?;
+                    self.reject_if_embedded(&rel)?;
                     if abs.exists() {
                         return Err(CoreError::Conflict(format!(
                             "create target already exists on disk: {rel}"
@@ -634,6 +689,8 @@ impl ProposalService {
                         .resolve_vault_path(to, AccessMode::WriteAgent)?;
                     let from_rel = self.guard.relative_path(&from_abs)?;
                     let to_rel = self.guard.relative_path(&to_abs)?;
+                    self.reject_if_embedded(&from_rel)?;
+                    self.reject_if_embedded(&to_rel)?;
 
                     if !from_abs.exists() || from_abs.is_dir() {
                         return Err(CoreError::Conflict(format!(
@@ -691,6 +748,8 @@ impl ProposalService {
                             .resolve_vault_path(a_to, AccessMode::WriteAgent)?;
                         let af_rel = self.guard.relative_path(&af_abs)?;
                         let at_rel = self.guard.relative_path(&at_abs)?;
+                        self.reject_if_embedded(&af_rel)?;
+                        self.reject_if_embedded(&at_rel)?;
 
                         if !af_abs.exists() || af_abs.is_dir() {
                             return Err(CoreError::Conflict(format!(
@@ -729,6 +788,7 @@ impl ProposalService {
                             .guard
                             .resolve_vault_path(&edit.path, AccessMode::WriteAgent)?;
                         let e_rel = self.guard.relative_path(&e_abs)?;
+                        self.reject_if_embedded(&e_rel)?;
                         let current = verify_existing_sha256(&e_abs, &e_rel, &edit.base_sha256)?;
                         if !claimed_writes.insert(e_abs.clone()) {
                             return Err(CoreError::Conflict(format!(
@@ -767,6 +827,8 @@ impl ProposalService {
                 ProposalOp::ProjectBind {
                     base_sha256,
                     project_id,
+                    repo_id,
+                    vault_dir,
                     repo_path,
                     allow_source_egress,
                 } => {
@@ -774,6 +836,14 @@ impl ProposalService {
                         repo_path,
                         self.guard.vault_root(),
                     )?;
+                    if let Some(ref vd) = vault_dir {
+                        if is_agent_kb_rel_path(vd) {
+                            return Err(CoreError::AccessDenied(
+                                "project_bind vault_dir cannot target '.agent-kb'".into(),
+                            ));
+                        }
+                        let _ = self.guard.resolve_vault_path(vd, AccessMode::List)?;
+                    }
                     let abs = self
                         .guard
                         .resolve_vault_path(PROJECTS_REL_PATH, AccessMode::WriteAgent)?;
@@ -788,8 +858,16 @@ impl ProposalService {
                         )?
                         .unwrap_or_default()
                     };
-                    let merged =
-                        merge_projects_yaml(&base_bytes, project_id, repo_path, *allow_source_egress)?;
+                    let merged = merge_projects_yaml_with_repo(
+                        &base_bytes,
+                        project_id,
+                        repo_id.as_deref(),
+                        repo_path,
+                        *allow_source_egress,
+                        None,
+                        vault_dir.as_deref(),
+                        None,
+                    )?;
                     pending_projects = Some((rel, merged));
                 }
             }

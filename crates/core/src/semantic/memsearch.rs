@@ -14,6 +14,8 @@ use uuid::Uuid;
 
 use crate::error::{CoreError, CoreResult};
 use crate::policy::path_guard::{AccessMode, PathGuard};
+use crate::policy::walk_filter::{VaultWalkFilter, WalkPurpose};
+use crate::project::embedded_index::EmbeddedRepoIndex;
 use crate::project::glossary::GlossaryService;
 use crate::vault::graph::{IndexStats, MarkdownGraphEngine, SearchHit};
 
@@ -111,6 +113,7 @@ pub struct MemsearchBridge {
     runtime_dir: PathBuf,
     config: StdMutex<MemsearchConfig>,
     writer_lock: AsyncMutex<()>,
+    embedded_index: Option<Arc<EmbeddedRepoIndex>>,
 }
 
 impl MemsearchBridge {
@@ -128,7 +131,19 @@ impl MemsearchBridge {
             runtime_dir,
             config: StdMutex::new(cfg),
             writer_lock: AsyncMutex::new(()),
+            embedded_index: None,
         }
+    }
+
+    pub fn with_embedded_index(mut self, embedded_index: Arc<EmbeddedRepoIndex>) -> Self {
+        self.embedded_index = Some(embedded_index);
+        self
+    }
+
+    fn is_embedded(&self, rel: &str) -> bool {
+        self.embedded_index
+            .as_ref()
+            .is_some_and(|idx| idx.is_embedded_repo_path(rel))
     }
 
     pub fn milvus_db_path(&self) -> PathBuf {
@@ -240,9 +255,6 @@ impl MemsearchBridge {
         };
         for item in entries.flatten() {
             let file_name = item.file_name().to_string_lossy().into_owned();
-            if file_name == ".DS_Store" || file_name.starts_with(".knote.tmp.") {
-                continue;
-            }
             let raw_path = item.path();
             if self.guard.is_hard_denied_abs(&raw_path) {
                 continue;
@@ -250,21 +262,44 @@ impl MemsearchBridge {
             let Ok(sym_meta) = fs::symlink_metadata(&raw_path) else {
                 continue;
             };
+            let raw_is_dir = sym_meta.file_type().is_dir();
+            if VaultWalkFilter::should_skip_entry(
+                &file_name,
+                raw_is_dir,
+                WalkPurpose::IndexAndSleep,
+                false,
+            ) {
+                continue;
+            }
             let Some(safe_path) = self.guard.resolve_for_listing(&raw_path) else {
                 continue;
             };
+            let Ok(rel_entry) = self.guard.relative_path(&raw_path) else {
+                continue;
+            };
+            if self.is_embedded(&rel_entry) {
+                continue;
+            }
             if safe_path.is_dir() {
-                if sym_meta.file_type().is_symlink() {
+                if sym_meta.file_type().is_symlink()
+                    || VaultWalkFilter::should_skip_entry(
+                        &file_name,
+                        true,
+                        WalkPurpose::IndexAndSleep,
+                        false,
+                    )
+                {
                     continue;
                 }
                 self.walk_whitelist(&safe_path, visited_dirs, out);
             } else if safe_path.is_file() && is_markdown_file(&safe_path) {
                 // Double-verify through relative_path + Read guard before whitelisting.
                 if let Ok(rel) = self.guard.relative_path(&safe_path) {
-                    if self
-                        .guard
-                        .resolve_vault_path(&rel, AccessMode::Read)
-                        .is_ok()
+                    if !self.is_embedded(&rel)
+                        && self
+                            .guard
+                            .resolve_vault_path(&rel, AccessMode::Read)
+                            .is_ok()
                         && !self.guard.is_hard_denied_abs(&safe_path)
                     {
                         out.push(safe_path);
@@ -611,7 +646,18 @@ impl MemsearchBridge {
         if !resolved.is_file() {
             return None;
         }
-        self.guard.relative_path(&resolved).ok()
+        let canon_rel = self.guard.relative_path(&resolved).ok()?;
+        if self.is_embedded(&canon_rel)
+            || VaultWalkFilter::should_skip_rel_path(
+                &canon_rel,
+                false,
+                WalkPurpose::IndexAndSleep,
+                false,
+            )
+        {
+            return None;
+        }
+        Some(canon_rel)
     }
 
     fn record_error(&self, err: Option<String>) {

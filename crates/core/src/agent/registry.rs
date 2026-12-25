@@ -9,7 +9,9 @@ use crate::capture::audio_host::CaptureMode;
 use crate::capture::orchestrator::{CaptureOrchestrator, ImportTranscriptReq};
 use crate::error::{CoreError, CoreResult};
 use crate::project::glossary::GlossaryService;
-use crate::project::registry::{ProjectRegistry, UpsertProjectBindingReq, UpsertSpaceReq};
+use crate::project::registry::{
+    BindRepoReq, ProjectRegistry, UpsertProjectBindingReq, UpsertSpaceReq,
+};
 use crate::proposal::service::ProposalService;
 use crate::proposal::types::{CallerRole, CreateProposalReq, ProposalStatus};
 use crate::semantic::memsearch::{MemsearchBridge, SearchMode};
@@ -154,12 +156,16 @@ impl ToolRegistry {
             // Read-only tools: allowed for all 3 roles.
             "vault.list_tree" => {
                 let req: ListTreeArgs = parse_args(tool, args)?;
-                let entries = self.vault.list_tree(req.dir.as_deref())?;
+                let entries = self
+                    .vault
+                    .list_tree_for_caller(caller, req.dir.as_deref())?;
                 Ok(json!({ "entries": entries }))
             }
             "vault.read_note" => {
                 let req: PathArgs = parse_args(tool, args)?;
-                Ok(serde_json::to_value(self.vault.read_note(&req.path)?)?)
+                Ok(serde_json::to_value(
+                    self.vault.read_note_for_caller(caller, &req.path)?,
+                )?)
             }
             "vault.search" => {
                 let req: SearchArgs = parse_args(tool, args)?;
@@ -192,22 +198,28 @@ impl ToolRegistry {
             }
             "project.git_summary" => {
                 let req: GitSummaryArgs = parse_args(tool, args)?;
-                Ok(serde_json::to_value(
-                    self.projects.git_summary(&req.id, req.since.as_deref())?,
-                )?)
+                Ok(serde_json::to_value(self.projects.git_summary(
+                    &req.id,
+                    req.repo_id.as_deref(),
+                    req.since.as_deref(),
+                )?)?)
             }
             "project.list_repo_tree" => {
                 let req: RepoTreeArgs = parse_args(tool, args)?;
-                let entries = self
-                    .projects
-                    .list_repo_tree(&req.id, req.dir.as_deref())?;
+                let entries = self.projects.list_repo_tree(
+                    &req.id,
+                    req.repo_id.as_deref(),
+                    req.dir.as_deref(),
+                )?;
                 Ok(json!({ "entries": entries }))
             }
             "project.read_repo_file" => {
                 let req: RepoFileArgs = parse_args(tool, args)?;
-                Ok(serde_json::to_value(
-                    self.projects.read_repo_file(&req.id, &req.path)?,
-                )?)
+                Ok(serde_json::to_value(self.projects.read_repo_file(
+                    &req.id,
+                    req.repo_id.as_deref(),
+                    &req.path,
+                )?)?)
             }
             "glossary.list" => {
                 let req: GlossaryListArgs = parse_args(tool, args)?;
@@ -230,7 +242,9 @@ impl ToolRegistry {
             }
             "vault.get_links" => {
                 let req: PathArgs = parse_args(tool, args)?;
-                Ok(serde_json::to_value(self.graph.get_links(&req.path)?)?)
+                Ok(serde_json::to_value(
+                    self.graph.get_links_for_caller(caller, &req.path)?,
+                )?)
             }
             "vault.resolve_link" => {
                 let req: ResolveLinkArgs = parse_args(tool, args)?;
@@ -310,6 +324,31 @@ impl ToolRegistry {
                 let req: SpaceIdArgs = parse_args(tool, args)?;
                 self.projects.remove_space(caller, &req.space_id)?;
                 Ok(json!({ "ok": true }))
+            }
+            "space.bind_repo" => {
+                require_human(caller, tool)?;
+                let req: BindRepoReq = parse_args(tool, args)?;
+                let manifest = self.projects.bind_repo(caller, req)?;
+                Ok(serde_json::to_value(manifest)?)
+            }
+            "space.unbind_repo" => {
+                require_human(caller, tool)?;
+                let req: UnbindRepoArgs = parse_args(tool, args)?;
+                let manifest = self
+                    .projects
+                    .unbind_repo(caller, &req.space_id, &req.repo_id)?;
+                Ok(serde_json::to_value(manifest)?)
+            }
+            "space.set_embedded_code_dir" => {
+                require_human(caller, tool)?;
+                let req: SetEmbeddedCodeDirArgs = parse_args(tool, args)?;
+                let manifest = self.projects.set_embedded_code_dir(
+                    caller,
+                    &req.space_id,
+                    &req.rel_dir,
+                    req.enabled,
+                )?;
+                Ok(serde_json::to_value(manifest)?)
             }
             "project.upsert_binding" => {
                 require_human(caller, tool)?;
@@ -462,8 +501,23 @@ struct SpaceIdArgs {
 }
 
 #[derive(Deserialize)]
+struct UnbindRepoArgs {
+    space_id: String,
+    repo_id: String,
+}
+
+#[derive(Deserialize)]
+struct SetEmbeddedCodeDirArgs {
+    space_id: String,
+    rel_dir: String,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
 struct GitSummaryArgs {
     id: String,
+    #[serde(default)]
+    repo_id: Option<String>,
     #[serde(default)]
     since: Option<String>,
 }
@@ -472,12 +526,16 @@ struct GitSummaryArgs {
 struct RepoTreeArgs {
     id: String,
     #[serde(default)]
+    repo_id: Option<String>,
+    #[serde(default)]
     dir: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct RepoFileArgs {
     id: String,
+    #[serde(default)]
+    repo_id: Option<String>,
     path: String,
 }
 

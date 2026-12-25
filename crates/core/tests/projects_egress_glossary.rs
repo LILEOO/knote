@@ -208,19 +208,19 @@ fn project_registry_gates_repo_egress_blocks_escapes_and_handles_missing_repo() 
         Err(CoreError::EgressDenied(_))
     ));
 
-    let summary = projects.git_summary("demo", None).expect("git_summary");
+    let summary = projects.git_summary("demo", None, None).expect("git_summary");
     assert_eq!(summary.repo_status, RepoStatus::Connected);
     assert_eq!(summary.branch.as_deref(), Some("main"));
     assert_eq!(summary.commits.len(), 2);
     assert!(summary.commits[0].subject.contains("add main entry point"));
 
-    let tree = projects.list_repo_tree("demo", None).expect("list_repo_tree");
+    let tree = projects.list_repo_tree("demo", None, None).expect("list_repo_tree");
     assert!(tree.iter().any(|e| e.path == "README.md"));
     assert!(tree.iter().any(|e| e.path == "src"));
     assert!(tree.iter().all(|e| !e.path.starts_with(".git")));
 
     // Source read MUST fail with EgressDenied when allow_source_egress == false.
-    let denied_src = projects.read_repo_file("demo", "src/main.rs");
+    let denied_src = projects.read_repo_file("demo", None, "src/main.rs");
     assert!(
         matches!(denied_src, Err(CoreError::EgressDenied(_))),
         "expected EgressDenied, got {denied_src:?}"
@@ -237,6 +237,8 @@ fn project_registry_gates_repo_egress_blocks_escapes_and_handles_missing_repo() 
                 ops: vec![ProposalOp::ProjectBind {
                     base_sha256: None,
                     project_id: "demo".into(),
+                    repo_id: None,
+                    vault_dir: None,
                     repo_path: repo_dir.clone(),
                     allow_source_egress: true,
                 }],
@@ -257,19 +259,19 @@ fn project_registry_gates_repo_egress_blocks_escapes_and_handles_missing_repo() 
 
     // Source read now succeeds for legitimate repo files.
     let file = projects
-        .read_repo_file("demo", "src/main.rs")
+        .read_repo_file("demo", None, "src/main.rs")
         .expect("source read allowed after toggle");
     assert!(file.content.contains("secret-source"));
 
     // Symlink escape, traversal, and .git reads MUST STILL return AccessDenied!
-    let sym_err = projects.read_repo_file("demo", "escape-link");
+    let sym_err = projects.read_repo_file("demo", None, "escape-link");
     assert!(
         matches!(sym_err, Err(CoreError::AccessDenied(_))),
         "expected AccessDenied for symlink escape, got {sym_err:?}"
     );
-    let trav_err = projects.read_repo_file("demo", "../vault/星辰平台/README.md");
+    let trav_err = projects.read_repo_file("demo", None, "../vault/星辰平台/README.md");
     assert!(matches!(trav_err, Err(CoreError::AccessDenied(_))));
-    let git_err = projects.read_repo_file("demo", ".git/HEAD");
+    let git_err = projects.read_repo_file("demo", None, ".git/HEAD");
     assert!(matches!(git_err, Err(CoreError::AccessDenied(_))));
 
     // Moving/removing external repo produces graceful RepoStatus::Missing without breaking Vault reads.
@@ -279,7 +281,7 @@ fn project_registry_gates_repo_egress_blocks_escapes_and_handles_missing_repo() 
     let missing_manifest = projects.get("demo").expect("missing repo must not error");
     assert_eq!(missing_manifest.repo_status, RepoStatus::Missing);
     let missing_summary = projects
-        .git_summary("demo", None)
+        .git_summary("demo", None, None)
         .expect("git_summary on missing repo must return graceful status");
     assert_eq!(missing_summary.repo_status, RepoStatus::Missing);
     assert!(missing_summary.commits.is_empty());
@@ -560,6 +562,8 @@ fn rejects_overlapping_vault_repo_bindings_and_non_git_dirs_and_clears_wiki_page
                 ops: vec![ProposalOp::ProjectBind {
                     base_sha256: None,
                     project_id: "bad".into(),
+                    repo_id: None,
+                    vault_dir: None,
                     repo_path: bad_path.clone(),
                     allow_source_egress: true,
                 }],
@@ -584,19 +588,19 @@ fn rejects_overlapping_vault_repo_bindings_and_non_git_dirs_and_clears_wiki_page
     )
     .unwrap();
     assert!(matches!(
-        app.projects().git_summary("sneaky", None),
+        app.projects().git_summary("sneaky", None, None),
         Err(CoreError::AccessDenied(_))
     ));
     assert!(matches!(
-        app.projects().list_repo_tree("sneaky", None),
+        app.projects().list_repo_tree("sneaky", None, None),
         Err(CoreError::AccessDenied(_))
     ));
     assert!(matches!(
-        app.projects().read_repo_file("sneaky", "k.md"),
+        app.projects().read_repo_file("sneaky", None, "k.md"),
         Err(CoreError::AccessDenied(_))
     ));
 
-    // 4. Non-git directory outside vault MUST be rejected by list_repo_tree and read_repo_file even when egress is ON.
+    // 4. Non-git directory outside vault now returns RepoStatus::DirectoryConnected and supports tree/file read.
     let plain_dir = tmp.path().join("plain-not-git");
     fs::create_dir_all(&plain_dir).unwrap();
     fs::write(plain_dir.join("hello.txt"), "not a git repo").unwrap();
@@ -615,16 +619,18 @@ fn rejects_overlapping_vault_repo_bindings_and_non_git_dirs_and_clears_wiki_page
             },
         )
         .unwrap();
-    assert_eq!(plain.repo_status, RepoStatus::NotGitRepo);
+    assert_eq!(plain.repo_status, RepoStatus::DirectoryConnected);
     assert_eq!(plain.wiki_page.as_deref(), Some("wiki/p.md"));
-    assert!(matches!(
-        app.projects().list_repo_tree("plain", None),
-        Err(CoreError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        app.projects().read_repo_file("plain", "hello.txt"),
-        Err(CoreError::InvalidInput(_))
-    ));
+    let plain_summary = app.projects().git_summary("plain", None, None).unwrap();
+    assert_eq!(plain_summary.repo_status, RepoStatus::DirectoryConnected);
+    assert!(plain_summary.commits.is_empty());
+    let plain_tree = app.projects().list_repo_tree("plain", None, None).unwrap();
+    assert!(plain_tree.iter().any(|e| e.path == "hello.txt"));
+    let plain_file = app
+        .projects()
+        .read_repo_file("plain", None, "hello.txt")
+        .unwrap();
+    assert_eq!(plain_file.content, "not a git repo");
 
     // 5. Tri-state wiki_page: None preserves existing, Some("") clears it from projects.yaml.
     let preserved = app
@@ -675,6 +681,8 @@ fn rejects_overlapping_vault_repo_bindings_and_non_git_dirs_and_clears_wiki_page
                 ops: vec![ProposalOp::ProjectBind {
                     base_sha256: None,
                     project_id: "swap".into(),
+                    repo_id: None,
+                    vault_dir: None,
                     repo_path: bad_dir.clone(),
                     allow_source_egress: true,
                 }],

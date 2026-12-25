@@ -6,6 +6,8 @@ import {
   ExternalLink,
   FilePlus,
   FileText,
+  FolderCode,
+  FolderGit2,
   FolderOpen,
   FolderPlus,
   Link2,
@@ -19,8 +21,16 @@ import type { ProjectManifest, TreeEntry } from '../lib/coreClient';
 interface FileContextMenuProps {
   entry: TreeEntry;
   space?: ProjectManifest | null;
+  parentSpace?: ProjectManifest | null;
+  isEmbeddedCodeDir?: boolean;
   children: ReactNode;
   onToggleSpace: (entry: TreeEntry, currentSpace: ProjectManifest | null) => void;
+  onBindRepo?: (entry: TreeEntry, currentSpace: ProjectManifest | null) => void;
+  onToggleEmbeddedCodeDir?: (
+    space: ProjectManifest,
+    entry: TreeEntry,
+    enabled: boolean,
+  ) => void;
   onOpenNote?: (path: string, opts?: { split?: boolean }) => void;
   onNewNote?: (parentDir: string) => void;
   onNewFolder?: (parentDir: string) => void;
@@ -36,8 +46,12 @@ interface FileContextMenuProps {
 export function FileContextMenu({
   entry,
   space = null,
+  parentSpace = null,
+  isEmbeddedCodeDir = false,
   children,
   onToggleSpace,
+  onBindRepo,
+  onToggleEmbeddedCodeDir,
   onOpenNote,
   onNewNote,
   onNewFolder,
@@ -106,6 +120,28 @@ export function FileContextMenu({
                   </>
                 )}
               </ContextMenu.Item>
+
+              {onBindRepo && (
+                <ContextMenu.Item
+                  className="knote-context-menu-item"
+                  data-testid="ctx-bind-repo"
+                  onSelect={() => onBindRepo(entry, space)}
+                >
+                  <FolderGit2 size={13.5} strokeWidth={1.85} style={{ color: 'var(--accent)' }} />
+                  <span>关联代码仓…</span>
+                </ContextMenu.Item>
+              )}
+
+              {parentSpace && !space && onToggleEmbeddedCodeDir && (
+                <ContextMenu.Item
+                  className="knote-context-menu-item"
+                  data-testid={isEmbeddedCodeDir ? 'ctx-unmark-embedded-dir' : 'ctx-mark-embedded-dir'}
+                  onSelect={() => onToggleEmbeddedCodeDir(parentSpace, entry, !isEmbeddedCodeDir)}
+                >
+                  <FolderCode size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
+                  <span>{isEmbeddedCodeDir ? '取消本地代码目录' : '标为本地代码目录'}</span>
+                </ContextMenu.Item>
+              )}
 
               <ContextMenu.Separator className="knote-context-menu-sep" />
 

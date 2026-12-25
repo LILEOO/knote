@@ -27,6 +27,7 @@ import {
   CoreApiError,
   coreClient,
   isTauriRuntime,
+  type BindRepoReq,
   type CaptureJob,
   type GitSummary,
   type GlossaryEntry,
@@ -37,8 +38,9 @@ import {
   type RecordingSession,
   type RecordingState,
   type RecordingStatus,
+  type RepoManifest,
   type TreeEntry,
-  type UpsertProjectBindingReq,
+  type UpsertSpaceReq,
 } from '../lib/coreClient';
 import { Sidebar } from './Sidebar';
 import { EditorPane } from './EditorPane';
@@ -51,7 +53,7 @@ import { ProposalWorkbench } from './ProposalWorkbench';
 import { RightContextRail } from './RightContextRail';
 import { WelcomePane } from './WelcomePane';
 import { GlossaryView } from './GlossaryView';
-import { ProjectSettingsSheet } from './ProjectSettingsSheet';
+import { SpaceSettingsSheet } from './SpaceSettingsSheet';
 import { CaptureModal } from './CaptureModal';
 import { RecordingPill } from './RecordingPill';
 import { SettingsModal } from './SettingsModal';
@@ -238,14 +240,18 @@ export function AppShell() {
   const [projects, setProjects] = useState<ProjectManifest[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [rightRailOpen, setRightRailOpen] = useState(true);
-  const [gitSummary, setGitSummary] = useState<GitSummary | null>(null);
+  const [gitSummaries, setGitSummaries] = useState<Record<string, GitSummary>>({});
   const [loadingGit, setLoadingGit] = useState(false);
-  const [togglingEgress, setTogglingEgress] = useState(false);
+  const [togglingRepoId, setTogglingRepoId] = useState<string | null>(null);
   const [glossaryViewOpen, setGlossaryViewOpen] = useState(false);
   const [glossaryEntries, setGlossaryEntries] = useState<GlossaryEntry[]>([]);
   const [glossarySha, setGlossarySha] = useState<string | null>(null);
-  const [projectSheetOpen, setProjectSheetOpen] = useState(false);
-  const [editingProject, setEditingProject] = useState<ProjectManifest | null>(null);
+  const [spaceSheetOpen, setSpaceSheetOpen] = useState(false);
+  const [editingSpaceId, setEditingSpaceId] = useState<string | null>(null);
+  const [editingTargetFolder, setEditingTargetFolder] = useState<{
+    path: string;
+    name: string;
+  } | null>(null);
 
   const [captureOpen, setCaptureOpen] = useState(false);
   const [captureInitialTab, setCaptureInitialTab] = useState<'doubao' | 'record'>('doubao');
@@ -704,22 +710,42 @@ export function AppShell() {
     }
   }, []);
 
-  const refreshGitSummary = useCallback(async (project: ProjectManifest | null) => {
+  const editingSpace = useMemo(
+    () => (editingSpaceId ? (projects.find((p) => p.id === editingSpaceId) ?? null) : null),
+    [editingSpaceId, projects],
+  );
+
+  const refreshGitSummaries = useCallback(async (project: ProjectManifest | null) => {
     const seq = ++gitSummarySeqRef.current;
-    if (!project || !project.repo_path) {
-      setGitSummary(null);
+    if (!project || project.repos.length === 0) {
+      setGitSummaries({});
       setLoadingGit(false);
       return;
     }
-    setGitSummary((prev) => (prev?.project_id === project.id ? prev : null));
+    const connectedRepos = project.repos.filter((r) => r.repo_status === 'connected');
+    if (connectedRepos.length === 0) {
+      setGitSummaries({});
+      setLoadingGit(false);
+      return;
+    }
     setLoadingGit(true);
     try {
-      const summary = await coreClient.getProjectGitSummary(project.id);
+      const results = await Promise.all(
+        connectedRepos.map(async (repo) => {
+          try {
+            const summary = await coreClient.getProjectGitSummary(project.id, undefined, repo.id);
+            return [repo.id, summary] as const;
+          } catch {
+            return null;
+          }
+        }),
+      );
       if (gitSummarySeqRef.current !== seq) return;
-      setGitSummary(summary);
-    } catch {
-      if (gitSummarySeqRef.current !== seq) return;
-      setGitSummary(null);
+      const next: Record<string, GitSummary> = {};
+      for (const pair of results) {
+        if (pair) next[pair[0]] = pair[1];
+      }
+      setGitSummaries(next);
     } finally {
       if (gitSummarySeqRef.current === seq) {
         setLoadingGit(false);
@@ -806,9 +832,15 @@ export function AppShell() {
     [openNote, refreshProposals, refreshProjects, refreshGlossary, refreshCaptureState],
   );
 
+  const activeRepoSignature = activeProject
+    ? `${activeProject.id}:${activeProject.repos
+        .map((r) => `${r.id}:${r.repo_status}:${r.allow_source_egress}:${r.path}`)
+        .join('|')}`
+    : '';
+
   useEffect(() => {
-    void refreshGitSummary(activeProject);
-  }, [activeProject?.id, activeProject?.repo_path, activeProject?.repo_status, activeProject?.allow_source_egress, refreshGitSummary]);
+    void refreshGitSummaries(activeProject);
+  }, [activeRepoSignature, refreshGitSummaries]);
 
   useEffect(() => {
     void refreshTree(true);
@@ -1021,39 +1053,90 @@ export function AppShell() {
     [refreshProposals],
   );
 
-  const handleSaveProjectBinding = useCallback(
-    async (req: UpsertProjectBindingReq) => {
-      const saved = await coreClient.upsertProjectBinding(req);
+  const handleSaveSpaceMeta = useCallback(
+    async (req: UpsertSpaceReq): Promise<ProjectManifest> => {
+      const saved = await coreClient.upsertSpace(req);
       setSelectedProjectId(saved.id);
+      setEditingSpaceId(saved.id);
+      setEditingTargetFolder(null);
       await refreshProjects();
-      await refreshGitSummary(saved);
+      await refreshGitSummaries(saved);
       void refreshTree(false);
+      return saved;
     },
-    [refreshProjects, refreshGitSummary, refreshTree],
+    [refreshProjects, refreshGitSummaries, refreshTree],
   );
 
-  const handleToggleSourceEgress = useCallback(
-    async (project: ProjectManifest, nextAllow: boolean) => {
-      if (!project.repo_path) return;
-      setTogglingEgress(true);
+  const handleBindRepo = useCallback(
+    async (req: BindRepoReq): Promise<ProjectManifest> => {
+      const saved = await coreClient.bindRepo(req);
+      setSelectedProjectId(saved.id);
+      setEditingSpaceId(saved.id);
+      await refreshProjects();
+      await refreshGitSummaries(saved);
+      void refreshTree(false);
+      return saved;
+    },
+    [refreshProjects, refreshGitSummaries, refreshTree],
+  );
+
+  const handleUnbindRepo = useCallback(
+    async (spaceId: string, repoId: string): Promise<ProjectManifest> => {
+      const saved = await coreClient.unbindRepo(spaceId, repoId);
+      await refreshProjects();
+      await refreshGitSummaries(saved);
+      void refreshTree(false);
+      return saved;
+    },
+    [refreshProjects, refreshGitSummaries, refreshTree],
+  );
+
+  const handleSetEmbeddedCodeDir = useCallback(
+    async (
+      spaceId: string,
+      relDir: string,
+      enabled: boolean,
+    ): Promise<ProjectManifest> => {
+      const saved = await coreClient.setEmbeddedCodeDir(spaceId, relDir, enabled);
+      await refreshProjects();
+      await refreshGitSummaries(saved);
+      void refreshTree(false);
+      return saved;
+    },
+    [refreshProjects, refreshGitSummaries, refreshTree],
+  );
+
+  const handleToggleRepoEgress = useCallback(
+    async (project: ProjectManifest, repo: RepoManifest, nextAllow: boolean) => {
+      setTogglingRepoId(repo.id);
       try {
-        const updated = await coreClient.upsertProjectBinding({
-          project_id: project.id,
-          repo_path: project.repo_path,
+        const updated = await coreClient.bindRepo({
+          space_id: project.id,
+          repo_id: repo.id,
+          kind: repo.kind,
+          path: repo.path,
+          label: repo.label ?? null,
           allow_source_egress: nextAllow,
-          display_name: project.display_name,
-          vault_dir: project.vault_dir,
-          wiki_page: null,
+          focus_paths: repo.focus_paths ?? [],
         });
         await refreshProjects();
-        await refreshGitSummary(updated);
+        await refreshGitSummaries(updated);
       } catch (err) {
         setErrorBanner(err instanceof Error ? err.message : '更新出站策略失败');
       } finally {
-        setTogglingEgress(false);
+        setTogglingRepoId(null);
       }
     },
-    [refreshProjects, refreshGitSummary],
+    [refreshProjects, refreshGitSummaries],
+  );
+
+  const openSpaceSheetForEntry = useCallback(
+    (entry: TreeEntry, currentSpace: ProjectManifest | null) => {
+      setEditingSpaceId(currentSpace?.id ?? null);
+      setEditingTargetFolder(currentSpace ? null : { path: entry.path, name: entry.name });
+      setSpaceSheetOpen(true);
+    },
+    [],
   );
 
   const handleToggleSpace = useCallback(
@@ -1424,8 +1507,15 @@ export function AppShell() {
             onToggleSpace={(entry, currentSpace) => void handleToggleSpace(entry, currentSpace)}
             onRemoveSpaceById={(spaceId) => void handleRemoveSpaceById(spaceId)}
             onOpenProjectSettings={(project) => {
-              setEditingProject(project);
-              setProjectSheetOpen(true);
+              setEditingSpaceId(project?.id ?? activeProject?.id ?? projects[0]?.id ?? null);
+              setEditingTargetFolder(null);
+              setSpaceSheetOpen(true);
+            }}
+            onBindRepo={openSpaceSheetForEntry}
+            onToggleEmbeddedCodeDir={(space, entry, enabled) => {
+              void handleSetEmbeddedCodeDir(space.id, entry.path, enabled).catch((err) => {
+                setErrorBanner(err instanceof Error ? err.message : '更新本地代码目录失败');
+              });
             }}
             onOpenGlossary={() => setGlossaryViewOpen(true)}
             onRefresh={() => void refreshTree(false)}
@@ -1927,18 +2017,21 @@ export function AppShell() {
           activeSha256={activeDoc?.sha256 ?? null}
           refreshLinksTick={refreshLinksTick}
           project={activeProject}
-          gitSummary={gitSummary}
+          gitSummaries={gitSummaries}
           loadingGit={loadingGit}
-          togglingEgress={togglingEgress}
+          togglingRepoId={togglingRepoId}
           onOpenNote={(path, opts) => {
             setGlossaryViewOpen(false);
             void openNote(path, opts);
           }}
           onOpenProjectSettings={(project) => {
-            setEditingProject(project);
-            setProjectSheetOpen(true);
+            setEditingSpaceId(project?.id ?? null);
+            setEditingTargetFolder(null);
+            setSpaceSheetOpen(true);
           }}
-          onToggleSourceEgress={(project, nextAllow) => void handleToggleSourceEgress(project, nextAllow)}
+          onToggleRepoEgress={(project, repo, nextAllow) =>
+            void handleToggleRepoEgress(project, repo, nextAllow)
+          }
           onOpenProposal={(proposalId) => {
             setFocusedProposalId(proposalId);
             setProposalsOpen(true);
@@ -1982,11 +2075,15 @@ export function AppShell() {
         onSleepRan={() => void refreshProposals()}
       />
 
-      <ProjectSettingsSheet
-        open={projectSheetOpen}
-        project={editingProject}
-        onClose={() => setProjectSheetOpen(false)}
-        onSave={handleSaveProjectBinding}
+      <SpaceSettingsSheet
+        open={spaceSheetOpen}
+        space={editingSpace}
+        targetFolder={editingTargetFolder}
+        onClose={() => setSpaceSheetOpen(false)}
+        onSaveSpaceMeta={handleSaveSpaceMeta}
+        onBindRepo={handleBindRepo}
+        onUnbindRepo={handleUnbindRepo}
+        onSetEmbeddedCodeDir={handleSetEmbeddedCodeDir}
       />
 
       <FileActionDialog

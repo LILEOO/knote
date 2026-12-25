@@ -5,7 +5,8 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::error::{CoreError, CoreResult};
 use crate::policy::path_guard::{AccessMode, PathGuard};
-use crate::project::registry::ProjectManifest;
+use crate::project::embedded_index::EmbeddedRepoIndex;
+use crate::project::registry::{ProjectManifest, RepoManifest};
 
 pub const DEFAULT_ARCHIVE_TOP_DIR: &str = "归档";
 
@@ -38,20 +39,31 @@ pub enum RepoReadKind {
     SourceOrDiff,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EgressPolicy {
     guard: Arc<PathGuard>,
+    embedded_index: Option<Arc<EmbeddedRepoIndex>>,
 }
 
 impl EgressPolicy {
     pub fn new(guard: Arc<PathGuard>) -> Self {
-        Self { guard }
+        Self {
+            guard,
+            embedded_index: None,
+        }
+    }
+
+    pub fn with_embedded_index(mut self, embedded_index: Arc<EmbeddedRepoIndex>) -> Self {
+        self.embedded_index = Some(embedded_index);
+        self
     }
 
     /// Evaluates whether a Vault-relative path may leave the device under `mode`.
     ///
     /// Rules (from `docs/TRUTH.md` §2):
     /// - Hard-deny zones (`秘钥存储/`, `.git/`, `.vault-meta/`, `.obsidian/`, escapes) => `Deny` always.
+    /// - Embedded code repos => `Skip` under auto/sleep; under `InteractiveExplicit`, `Allow` only
+    ///   when that repo's `allow_source_egress` is enabled, otherwise `Deny`.
     /// - Read-only personal protected zones (`notes/`, `private/`, plus configured `KNOTE_PROTECTED_PATHS`) => `Allow`
     ///   only under `InteractiveExplicit`, otherwise `Skip`.
     /// - Cold archive (`归档/`) => `Skip` under `SleepScheduled`, `Allow` on interactive modes.
@@ -62,6 +74,25 @@ impl EgressPolicy {
             Err(CoreError::AccessDenied(_)) => return Ok(EgressDecision::Deny),
             Err(other) => return Err(other),
         };
+
+        if let Ok(canonical_rel) = self.guard.relative_path(&resolved) {
+            if let Some(ref idx) = self.embedded_index {
+                if let Some(embedded) = idx.is_in_embedded_repo(&canonical_rel) {
+                    return Ok(match mode {
+                        EgressContext::InteractiveExplicit => {
+                            if embedded.allow_source_egress {
+                                EgressDecision::Allow
+                            } else {
+                                EgressDecision::Deny
+                            }
+                        }
+                        EgressContext::InteractiveAuto | EgressContext::SleepScheduled => {
+                            EgressDecision::Skip
+                        }
+                    });
+                }
+            }
+        }
 
         if self.guard.is_protected(&resolved) {
             return Ok(match mode {
@@ -81,7 +112,29 @@ impl EgressPolicy {
         Ok(EgressDecision::Allow)
     }
 
-    /// Enforces outbound policy for external read-only code repositories.
+    /// Enforces outbound policy for a specific repository entry (external or embedded).
+    pub fn check_repo_entry_read(
+        &self,
+        space_id: &str,
+        repo: &RepoManifest,
+        kind: RepoReadKind,
+    ) -> CoreResult<()> {
+        match kind {
+            RepoReadKind::Metadata => Ok(()),
+            RepoReadKind::SourceOrDiff => {
+                if repo.allow_source_egress {
+                    Ok(())
+                } else {
+                    Err(CoreError::EgressDenied(format!(
+                        "source egress is disabled for repo '{}' in space '{}' (metadata_only default); enable allow_source_egress in space settings",
+                        repo.id, space_id
+                    )))
+                }
+            }
+        }
+    }
+
+    /// Enforces outbound policy for the space's default code repository.
     pub fn check_repo_read(&self, project: &ProjectManifest, kind: RepoReadKind) -> CoreResult<()> {
         match kind {
             RepoReadKind::Metadata => Ok(()),

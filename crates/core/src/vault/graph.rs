@@ -16,6 +16,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::policy::path_guard::{AccessMode, PathGuard};
 use crate::policy::walk_filter::{VaultWalkFilter, WalkPurpose};
 use crate::project::embedded_index::EmbeddedRepoIndex;
+use crate::proposal::types::CallerRole;
 use crate::server::uds::CoreEvent;
 use crate::vault::frontmatter::parse_frontmatter;
 use crate::vault::service::sha256_hex;
@@ -658,6 +659,9 @@ impl MarkdownGraphEngine {
                         continue;
                     }
                 }
+                if self.is_embedded(&path) {
+                    continue;
+                }
                 if self
                     .guard
                     .resolve_vault_path(&path, AccessMode::Read)
@@ -732,7 +736,7 @@ impl MarkdownGraphEngine {
         let resolver = load_resolver_from_db(&conn)?;
         let resolved = resolver.resolve(&key, from_path);
         if let Some(ref p) = resolved {
-            if self.guard.resolve_vault_path(p, AccessMode::Read).is_err() {
+            if self.is_embedded(p) || self.guard.resolve_vault_path(p, AccessMode::Read).is_err() {
                 return Ok(None);
             }
         }
@@ -740,8 +744,21 @@ impl MarkdownGraphEngine {
     }
 
     pub fn get_links(&self, rel_path: &str) -> CoreResult<LinkGraph> {
+        self.get_links_for_caller(CallerRole::HumanUI, rel_path)
+    }
+
+    pub fn get_links_for_caller(
+        &self,
+        caller: CallerRole,
+        rel_path: &str,
+    ) -> CoreResult<LinkGraph> {
         let abs_path = self.guard.resolve_vault_path(rel_path, AccessMode::Read)?;
         let canonical_rel = self.guard.relative_path(&abs_path)?;
+        if caller != CallerRole::HumanUI && self.is_embedded(&canonical_rel) {
+            return Err(CoreError::AccessDenied(format!(
+                "path '{canonical_rel}' is inside an embedded code repo; non-human callers may not query vault links inside it"
+            )));
+        }
 
         let conn = self
             .conn
@@ -775,6 +792,10 @@ impl MarkdownGraphEngine {
                 let (src_path, raw_target, resolved_path, alias, embed, line) =
                     row.map_err(sqlite_err)?;
                 let target_key = extract_target_key(&raw_target);
+                let resolved_path = match resolved_path {
+                    Some(rp) if caller != CallerRole::HumanUI && self.is_embedded(&rp) => None,
+                    other => other,
+                };
                 if resolved_path.is_none()
                     && !target_key.is_empty()
                     && unresolved_seen.insert(raw_target.clone())
@@ -820,6 +841,9 @@ impl MarkdownGraphEngine {
             for row in rows {
                 let (src_path, raw_target, resolved_path, alias, embed, line) =
                     row.map_err(sqlite_err)?;
+                if caller != CallerRole::HumanUI && self.is_embedded(&src_path) {
+                    continue;
+                }
                 if self
                     .guard
                     .resolve_vault_path(&src_path, AccessMode::Read)

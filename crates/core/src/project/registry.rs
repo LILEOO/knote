@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use unicode_normalization::UnicodeNormalization;
@@ -14,7 +15,7 @@ use crate::policy::path_guard::{
     canonicalize_existing_ancestor, normalize_segment_key, path_starts_with_normalized,
     path_to_forward_slashes, AccessMode, OwnedComponent, PathGuard,
 };
-use crate::policy::walk_filter::{VaultWalkFilter, WalkPurpose};
+use crate::policy::walk_filter::{VaultWalkFilter, WalkPurpose, HEAVY_BUILD_DIRS};
 use crate::project::embedded_index::{EmbeddedRepoIndex, EmbeddedRepoRef};
 use crate::proposal::types::{
     CallerRole, ProjectsFile, RepoBindingEntry, RepoKind, SpaceEntry,
@@ -27,7 +28,8 @@ pub const PROJECTS_REL_PATH: &str = ".agent-kb/projects.yaml";
 const ABSENT_SHA_SENTINEL: &str = "ABSENT";
 const MAX_REPO_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SYMLINK_DEPTH: usize = 32;
-const REPO_SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".DS_Store"];
+const MAX_EMBEDDED_GIT_SCAN_DEPTH: usize = 3;
+const REPO_SKIP_FILES: &[&str] = &[".git", ".DS_Store"];
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -40,8 +42,8 @@ pub enum SpaceDirStatus {
 #[serde(rename_all = "snake_case")]
 pub enum RepoStatus {
     Connected,
+    DirectoryConnected,
     Missing,
-    NotGitRepo,
     Unbound,
 }
 
@@ -103,6 +105,8 @@ pub struct GitCommitSummary {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GitSummary {
     pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
     pub repo_status: RepoStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
@@ -124,10 +128,28 @@ pub struct RepoTreeEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RepoFileContent {
     pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
     pub path: String,
     pub content: String,
     pub sha256: String,
     pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BindRepoReq {
+    pub space_id: String,
+    #[serde(default)]
+    pub repo_id: Option<String>,
+    #[serde(default)]
+    pub kind: Option<RepoKind>,
+    pub path: PathBuf,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub allow_source_egress: bool,
+    #[serde(default)]
+    pub focus_paths: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,22 +214,26 @@ impl ProjectRegistry {
         self
     }
 
-    pub fn sync_embedded_index(&self) {
+    pub fn refresh_embedded_index(&self) {
         if let Ok(file) = self.load_projects_file() {
-            self.refresh_embedded_index(&file);
+            self.refresh_embedded_index_from_file(&file);
         }
+    }
+
+    pub fn sync_embedded_index(&self) {
+        self.refresh_embedded_index();
     }
 
     /// Returns only explicitly registered Special Folders ("沉淀空间") from `.agent-kb/projects.yaml`.
     /// Never auto-promotes unbound top-level directories.
     pub fn list(&self) -> CoreResult<Vec<ProjectManifest>> {
         let projects_file = self.load_projects_file()?;
-        self.refresh_embedded_index(&projects_file);
+        self.refresh_embedded_index_from_file(&projects_file);
         let mut manifests = BTreeMap::<String, ProjectManifest>::new();
 
-        for (id, entry) in projects_file.spaces {
-            let manifest = self.build_manifest(&id, &entry);
-            manifests.insert(id, manifest);
+        for (id, entry) in &projects_file.spaces {
+            let manifest = self.build_manifest(id, entry, &projects_file.spaces);
+            manifests.insert(id.clone(), manifest);
         }
 
         Ok(manifests.into_values().collect())
@@ -226,7 +252,7 @@ impl ProjectRegistry {
             .iter()
             .find(|(k, _)| k.as_str() == clean || norm_dir_key(k) == target_key)
         {
-            return Ok(self.build_manifest(found_id, entry));
+            return Ok(self.build_manifest(found_id, entry, &projects_file.spaces));
         }
 
         Err(CoreError::NotFound(format!("space not found: {clean}")))
@@ -264,7 +290,7 @@ impl ProjectRegistry {
                 self.guard.resolve_vault_path(&entry.vault_dir, AccessMode::List),
                 Ok(abs) if abs.is_dir()
             ) {
-                return Ok(Some(self.build_manifest(id, entry)));
+                return Ok(Some(self.build_manifest(id, entry, &projects_file.spaces)));
             }
         }
 
@@ -403,7 +429,7 @@ impl ProjectRegistry {
             (resolved_id, doc)
         };
 
-        self.refresh_embedded_index(&updated_file);
+        self.refresh_embedded_index_from_file(&updated_file);
         let _ = self.events.send(CoreEvent::VaultChanged);
         self.get(&resolved_id)
     }
@@ -462,9 +488,415 @@ impl ProjectRegistry {
             doc
         };
 
-        self.refresh_embedded_index(&updated_file);
+        self.refresh_embedded_index_from_file(&updated_file);
         let _ = self.events.send(CoreEvent::VaultChanged);
         Ok(())
+    }
+
+    /// Binds or updates an external or embedded code repository / directory inside a space.
+    /// Strictly restricted to `CallerRole::HumanUI`.
+    pub fn bind_repo(&self, caller: CallerRole, req: BindRepoReq) -> CoreResult<ProjectManifest> {
+        if caller != CallerRole::HumanUI {
+            return Err(CoreError::AccessDenied(format!(
+                "caller '{:?}' is not permitted to invoke 'space.bind_repo' (HumanUI required)",
+                caller
+            )));
+        }
+
+        let clean_space = req.space_id.trim();
+        if clean_space.is_empty() {
+            return Err(CoreError::InvalidInput("space_id must not be empty".into()));
+        }
+        let kind = req.kind.unwrap_or(RepoKind::External);
+
+        let projects_abs = self
+            .guard
+            .resolve_vault_path(PROJECTS_REL_PATH, AccessMode::WriteHuman)?;
+
+        let (found_space_id, updated_file) = {
+            let _lock = self.vault.lock_write()?;
+            let existing = match fs::read(&projects_abs) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(CoreError::NotFound(format!("space not found: {clean_space}")));
+                }
+                Err(e) => return Err(CoreError::Io(e)),
+            };
+
+            let mut doc = parse_projects_yaml(&existing)?;
+            doc.version = 2;
+            let space_key_norm = norm_dir_key(clean_space);
+            let found_space_id = doc
+                .spaces
+                .keys()
+                .find(|k| k.as_str() == clean_space || norm_dir_key(k) == space_key_norm)
+                .cloned()
+                .ok_or_else(|| CoreError::NotFound(format!("space not found: {clean_space}")))?;
+
+            let entry_vault_dir = doc.spaces[&found_space_id].vault_dir.clone();
+            let normalized_path = match kind {
+                RepoKind::External => {
+                    if !req.path.is_absolute() {
+                        return Err(CoreError::InvalidInput(format!(
+                            "external repo path must be absolute: {}",
+                            req.path.display()
+                        )));
+                    }
+                    validate_external_repo_not_overlapping_vault(
+                        &req.path,
+                        self.guard.vault_root(),
+                    )?;
+                    req.path.clone()
+                }
+                RepoKind::Embedded => {
+                    let rel = self.validate_embedded_repo_rel_path(
+                        &entry_vault_dir,
+                        &req.path.to_string_lossy(),
+                    )?;
+                    PathBuf::from(rel)
+                }
+            };
+
+            let norm_target_key = if kind == RepoKind::Embedded {
+                norm_rel_dir_key(&path_to_forward_slashes(&normalized_path))
+            } else {
+                normalize_lexical_path(&canonicalize_existing_ancestor(&normalized_path))
+                    .to_string_lossy()
+                    .into_owned()
+            };
+
+            let space_entry = doc.spaces.get_mut(&found_space_id).expect("space exists");
+            if kind == RepoKind::Embedded {
+                space_entry
+                    .ignored_embedded_repos
+                    .retain(|p| norm_rel_dir_key(p) != norm_target_key);
+            }
+
+            let explicit_repo_id = req
+                .repo_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            let match_idx = space_entry.repos.iter().position(|r| {
+                if let Some(ref rid) = explicit_repo_id {
+                    if r.id == *rid || norm_dir_key(&r.id) == norm_dir_key(rid) {
+                        return true;
+                    }
+                }
+                if r.kind != kind {
+                    return false;
+                }
+                if kind == RepoKind::Embedded {
+                    norm_rel_dir_key(&path_to_forward_slashes(&r.path)) == norm_target_key
+                } else {
+                    normalize_lexical_path(&canonicalize_existing_ancestor(&r.path))
+                        .to_string_lossy()
+                        == norm_target_key
+                }
+            });
+
+            let normalized_focus = req.focus_paths.map(|items| {
+                items
+                    .into_iter()
+                    .map(|p| {
+                        p.trim()
+                            .replace('\\', "/")
+                            .trim_start_matches("./")
+                            .trim_matches('/')
+                            .to_string()
+                    })
+                    .filter(|p| !p.is_empty())
+                    .collect::<Vec<_>>()
+            });
+
+            if let Some(idx) = match_idx {
+                let slot = &mut space_entry.repos[idx];
+                if let Some(rid) = explicit_repo_id {
+                    slot.id = rid;
+                }
+                slot.kind = kind;
+                slot.path = normalized_path;
+                slot.allow_source_egress = req.allow_source_egress;
+                if let Some(raw_label) = req.label.as_deref() {
+                    let t = raw_label.trim();
+                    slot.label = (!t.is_empty()).then(|| t.to_string());
+                }
+                if let Some(focus) = normalized_focus {
+                    slot.focus_paths = focus;
+                }
+            } else {
+                let existing_ids: BTreeSet<String> =
+                    space_entry.repos.iter().map(|r| norm_dir_key(&r.id)).collect();
+                let repo_id = explicit_repo_id.unwrap_or_else(|| {
+                    let base_name = normalized_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "repo".into());
+                    resolve_auto_repo_id(&existing_ids, &base_name)
+                });
+                let label = req
+                    .label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                space_entry.repos.push(RepoBindingEntry {
+                    id: repo_id,
+                    kind,
+                    path: normalized_path,
+                    label,
+                    allow_source_egress: req.allow_source_egress,
+                    focus_paths: normalized_focus.unwrap_or_default(),
+                });
+            }
+
+            let yaml = serde_yaml::to_string(&doc).map_err(|e| {
+                CoreError::Internal(format!("failed to serialize projects.yaml: {e}"))
+            })?;
+            let parent = projects_abs
+                .parent()
+                .ok_or_else(|| CoreError::InvalidInput("projects.yaml has no parent dir".into()))?;
+            if !parent.exists() {
+                fs::create_dir_all(parent)?;
+            }
+            atomic_write_bytes(parent, &projects_abs, yaml.as_bytes())?;
+            (found_space_id, doc)
+        };
+
+        self.refresh_embedded_index_from_file(&updated_file);
+        let _ = self.events.send(CoreEvent::VaultChanged);
+        self.get(&found_space_id)
+    }
+
+    /// Removes a bound repo from a space. If the repo corresponds to an auto-detected embedded
+    /// `.git` directory, adds it to `ignored_embedded_repos` so it does not immediately reappear.
+    /// Strictly restricted to `CallerRole::HumanUI`.
+    pub fn unbind_repo(
+        &self,
+        caller: CallerRole,
+        space_id: &str,
+        repo_id: &str,
+    ) -> CoreResult<ProjectManifest> {
+        if caller != CallerRole::HumanUI {
+            return Err(CoreError::AccessDenied(format!(
+                "caller '{:?}' is not permitted to invoke 'space.unbind_repo' (HumanUI required)",
+                caller
+            )));
+        }
+
+        let clean_space = space_id.trim();
+        let clean_repo = repo_id.trim();
+        if clean_space.is_empty() || clean_repo.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "space_id and repo_id must not be empty".into(),
+            ));
+        }
+
+        let projects_abs = self
+            .guard
+            .resolve_vault_path(PROJECTS_REL_PATH, AccessMode::WriteHuman)?;
+
+        let (found_space_id, updated_file) = {
+            let _lock = self.vault.lock_write()?;
+            let existing = match fs::read(&projects_abs) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(CoreError::NotFound(format!("space not found: {clean_space}")));
+                }
+                Err(e) => return Err(CoreError::Io(e)),
+            };
+
+            let mut doc = parse_projects_yaml(&existing)?;
+            doc.version = 2;
+            let space_key_norm = norm_dir_key(clean_space);
+            let found_space_id = doc
+                .spaces
+                .keys()
+                .find(|k| k.as_str() == clean_space || norm_dir_key(k) == space_key_norm)
+                .cloned()
+                .ok_or_else(|| CoreError::NotFound(format!("space not found: {clean_space}")))?;
+
+            let repo_key_norm = norm_dir_key(clean_repo);
+            let snapshot_repos =
+                self.resolve_space_repos(&found_space_id, &doc.spaces[&found_space_id], &doc.spaces);
+            let matched_effective = snapshot_repos
+                .iter()
+                .find(|r| r.id == clean_repo || norm_dir_key(&r.id) == repo_key_norm)
+                .cloned();
+
+            let space_entry = doc.spaces.get_mut(&found_space_id).expect("space exists");
+            let prev_len = space_entry.repos.len();
+            space_entry
+                .repos
+                .retain(|r| r.id != clean_repo && norm_dir_key(&r.id) != repo_key_norm);
+            let removed_explicit = space_entry.repos.len() != prev_len;
+
+            let mut ignored_added = false;
+            if let Some(eff) = matched_effective {
+                if eff.kind == RepoKind::Embedded && eff.auto_detected {
+                    let rel = path_to_forward_slashes(&eff.path);
+                    let rel_key = norm_rel_dir_key(&rel);
+                    if !space_entry
+                        .ignored_embedded_repos
+                        .iter()
+                        .any(|p| norm_rel_dir_key(p) == rel_key)
+                    {
+                        space_entry.ignored_embedded_repos.push(rel);
+                        ignored_added = true;
+                    }
+                }
+            }
+
+            if !removed_explicit && !ignored_added {
+                return Err(CoreError::NotFound(format!(
+                    "repo '{clean_repo}' not found in space '{found_space_id}'"
+                )));
+            }
+
+            let yaml = serde_yaml::to_string(&doc).map_err(|e| {
+                CoreError::Internal(format!("failed to serialize projects.yaml: {e}"))
+            })?;
+            let parent = projects_abs
+                .parent()
+                .ok_or_else(|| CoreError::InvalidInput("projects.yaml has no parent dir".into()))?;
+            if !parent.exists() {
+                fs::create_dir_all(parent)?;
+            }
+            atomic_write_bytes(parent, &projects_abs, yaml.as_bytes())?;
+            (found_space_id, doc)
+        };
+
+        self.refresh_embedded_index_from_file(&updated_file);
+        let _ = self.events.send(CoreEvent::VaultChanged);
+        self.get(&found_space_id)
+    }
+
+    /// Manually marks or unmarks a subdirectory inside a space as an embedded code directory.
+    /// Setting `enabled: false` on an auto-detected `.git` subdir records it in `ignored_embedded_repos`.
+    /// Strictly restricted to `CallerRole::HumanUI`.
+    pub fn set_embedded_code_dir(
+        &self,
+        caller: CallerRole,
+        space_id: &str,
+        rel_dir: &str,
+        enabled: bool,
+    ) -> CoreResult<ProjectManifest> {
+        if caller != CallerRole::HumanUI {
+            return Err(CoreError::AccessDenied(format!(
+                "caller '{:?}' is not permitted to invoke 'space.set_embedded_code_dir' (HumanUI required)",
+                caller
+            )));
+        }
+
+        let clean_space = space_id.trim();
+        if clean_space.is_empty() {
+            return Err(CoreError::InvalidInput("space_id must not be empty".into()));
+        }
+
+        let projects_abs = self
+            .guard
+            .resolve_vault_path(PROJECTS_REL_PATH, AccessMode::WriteHuman)?;
+
+        let (found_space_id, updated_file) = {
+            let _lock = self.vault.lock_write()?;
+            let existing = match fs::read(&projects_abs) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(CoreError::NotFound(format!("space not found: {clean_space}")));
+                }
+                Err(e) => return Err(CoreError::Io(e)),
+            };
+
+            let mut doc = parse_projects_yaml(&existing)?;
+            doc.version = 2;
+            let space_key_norm = norm_dir_key(clean_space);
+            let found_space_id = doc
+                .spaces
+                .keys()
+                .find(|k| k.as_str() == clean_space || norm_dir_key(k) == space_key_norm)
+                .cloned()
+                .ok_or_else(|| CoreError::NotFound(format!("space not found: {clean_space}")))?;
+
+            let space_vault_dir = doc.spaces[&found_space_id].vault_dir.clone();
+            let space_entry = doc.spaces.get_mut(&found_space_id).expect("space exists");
+
+            if enabled {
+                let canonical_rel =
+                    self.validate_embedded_repo_rel_path(&space_vault_dir, rel_dir)?;
+                let rel_key = norm_rel_dir_key(&canonical_rel);
+                space_entry
+                    .ignored_embedded_repos
+                    .retain(|p| norm_rel_dir_key(p) != rel_key);
+
+                let already_present = space_entry.repos.iter().any(|r| {
+                    r.kind == RepoKind::Embedded
+                        && norm_rel_dir_key(&path_to_forward_slashes(&r.path)) == rel_key
+                });
+                if !already_present {
+                    let existing_ids: BTreeSet<String> =
+                        space_entry.repos.iter().map(|r| norm_dir_key(&r.id)).collect();
+                    let base = Path::new(&canonical_rel)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "code".into());
+                    let repo_id = resolve_auto_repo_id(&existing_ids, &base);
+                    space_entry.repos.push(RepoBindingEntry {
+                        id: repo_id,
+                        kind: RepoKind::Embedded,
+                        path: PathBuf::from(canonical_rel),
+                        label: None,
+                        allow_source_egress: false,
+                        focus_paths: Vec::new(),
+                    });
+                }
+            } else {
+                let clean_rel = rel_dir.trim().replace('\\', "/");
+                let clean_rel = clean_rel.trim_start_matches("./").trim_matches('/');
+                if clean_rel.is_empty() {
+                    return Err(CoreError::InvalidInput("rel_dir must not be empty".into()));
+                }
+                let canonical_rel = self
+                    .guard
+                    .resolve_vault_path(clean_rel, AccessMode::List)
+                    .ok()
+                    .and_then(|abs| self.guard.relative_path(&abs).ok())
+                    .unwrap_or_else(|| clean_rel.to_string());
+                let rel_key = norm_rel_dir_key(&canonical_rel);
+
+                space_entry.repos.retain(|r| {
+                    !(r.kind == RepoKind::Embedded
+                        && norm_rel_dir_key(&path_to_forward_slashes(&r.path)) == rel_key)
+                });
+
+                let abs_dir = self.guard.vault_root().join(&canonical_rel);
+                if has_valid_embedded_git(&abs_dir, self.guard.as_ref())
+                    && !space_entry
+                        .ignored_embedded_repos
+                        .iter()
+                        .any(|p| norm_rel_dir_key(p) == rel_key)
+                {
+                    space_entry.ignored_embedded_repos.push(canonical_rel);
+                }
+            }
+
+            let yaml = serde_yaml::to_string(&doc).map_err(|e| {
+                CoreError::Internal(format!("failed to serialize projects.yaml: {e}"))
+            })?;
+            let parent = projects_abs
+                .parent()
+                .ok_or_else(|| CoreError::InvalidInput("projects.yaml has no parent dir".into()))?;
+            if !parent.exists() {
+                fs::create_dir_all(parent)?;
+            }
+            atomic_write_bytes(parent, &projects_abs, yaml.as_bytes())?;
+            (found_space_id, doc)
+        };
+
+        self.refresh_embedded_index_from_file(&updated_file);
+        let _ = self.events.send(CoreEvent::VaultChanged);
+        self.get(&found_space_id)
     }
 
     /// Writes or updates a project binding directly in `.agent-kb/projects.yaml`.
@@ -581,13 +1013,18 @@ impl ProjectRegistry {
 
     /// Runs strictly read-only git metadata inspection (`rev-parse` + `git log --stat`).
     /// Allowed even when `allow_source_egress == false` (`RepoReadKind::Metadata`).
-    pub fn git_summary(&self, id: &str, since: Option<&str>) -> CoreResult<GitSummary> {
+    /// Returns graceful `RepoStatus::DirectoryConnected` with empty commits for non-Git directories.
+    pub fn git_summary(
+        &self,
+        id: &str,
+        repo_id: Option<&str>,
+        since: Option<&str>,
+    ) -> CoreResult<GitSummary> {
         let project = self.get(id)?;
-        self.egress.check_repo_read(&project, RepoReadKind::Metadata)?;
-
-        let Some(ref repo_path) = project.repo_path else {
+        let Some(repo) = resolve_repo_for_space(&project, repo_id)? else {
             return Ok(GitSummary {
                 project_id: project.id,
+                repo_id: None,
                 repo_status: RepoStatus::Unbound,
                 branch: None,
                 commits: Vec::new(),
@@ -595,12 +1032,14 @@ impl ProjectRegistry {
             });
         };
 
-        validate_external_repo_not_overlapping_vault(repo_path, self.guard.vault_root())?;
-
-        let status = inspect_repo_status(repo_path);
+        self.egress
+            .check_repo_entry_read(&project.id, repo, RepoReadKind::Metadata)?;
+        let repo_root = self.resolve_repo_root_checked(&project.vault_dir, repo)?;
+        let status = inspect_repo_status(&repo_root, repo.kind);
         if status != RepoStatus::Connected {
             return Ok(GitSummary {
-                project_id: project.id,
+                project_id: project.id.clone(),
+                repo_id: Some(repo.id.clone()),
                 repo_status: status,
                 branch: None,
                 commits: Vec::new(),
@@ -608,8 +1047,8 @@ impl ProjectRegistry {
             });
         }
 
-        let canon_root = fs::canonicalize(repo_path).map_err(|_| {
-            CoreError::NotFound(format!("external repo path is missing: {}", repo_path.display()))
+        let canon_root = fs::canonicalize(&repo_root).map_err(|_| {
+            CoreError::NotFound(format!("repo path is missing: {}", repo_root.display()))
         })?;
 
         let branch = Command::new("git")
@@ -662,7 +1101,8 @@ impl ProjectRegistry {
             // Empty repo with zero commits is valid — return empty commit list cleanly.
             if stderr.contains("does not have any commits yet") {
                 return Ok(GitSummary {
-                    project_id: project.id,
+                    project_id: project.id.clone(),
+                    repo_id: Some(repo.id.clone()),
                     repo_status: RepoStatus::Connected,
                     branch,
                     commits: Vec::new(),
@@ -670,8 +1110,9 @@ impl ProjectRegistry {
                 });
             }
             return Ok(GitSummary {
-                project_id: project.id,
-                repo_status: RepoStatus::NotGitRepo,
+                project_id: project.id.clone(),
+                repo_id: Some(repo.id.clone()),
+                repo_status: RepoStatus::DirectoryConnected,
                 branch: None,
                 commits: Vec::new(),
                 raw_stat: String::new(),
@@ -683,7 +1124,8 @@ impl ProjectRegistry {
         let raw_stat = stdout.replace("__KNOTE_COMMIT__\u{1f}", "").trim().to_string();
 
         Ok(GitSummary {
-            project_id: project.id,
+            project_id: project.id.clone(),
+            repo_id: Some(repo.id.clone()),
             repo_status: RepoStatus::Connected,
             branch,
             commits,
@@ -691,13 +1133,31 @@ impl ProjectRegistry {
         })
     }
 
-    /// Lists read-only entries inside the bound external repo (omitting `.git/` and escaping symlinks).
-    pub fn list_repo_tree(&self, id: &str, dir: Option<&str>) -> CoreResult<Vec<RepoTreeEntry>> {
+    /// Lists read-only entries inside a bound external or embedded repo/directory.
+    /// Uses `ignore::WalkBuilder` (with `require_git(false)`) plus `HEAVY_BUILD_DIRS` hard filtering,
+    /// omitting `.git/`, build artifacts, gitignored files, and escaping symlinks.
+    pub fn list_repo_tree(
+        &self,
+        id: &str,
+        repo_id: Option<&str>,
+        dir: Option<&str>,
+    ) -> CoreResult<Vec<RepoTreeEntry>> {
         let project = self.get(id)?;
-        self.egress.check_repo_read(&project, RepoReadKind::Metadata)?;
+        let repo = resolve_repo_for_space(&project, repo_id)?.ok_or_else(|| {
+            CoreError::NotFound(format!("project '{}' has no bound code repo", project.id))
+        })?;
+        self.egress
+            .check_repo_entry_read(&project.id, repo, RepoReadKind::Metadata)?;
 
-        let repo_root = self.require_connected_repo_path(&project)?;
-        let (canon_root, target_dir) = resolve_external_repo_path(&repo_root, dir.unwrap_or(""), true)?;
+        let repo_root = self.require_accessible_repo_root(&project, repo)?;
+        let is_embedded = repo.kind == RepoKind::Embedded;
+        let (canon_root, target_dir) = resolve_repo_path(
+            &repo_root,
+            dir.unwrap_or(""),
+            true,
+            is_embedded,
+            self.guard.as_ref(),
+        )?;
         if !target_dir.exists() {
             return Err(CoreError::NotFound(format!(
                 "repo directory not found: {}",
@@ -711,19 +1171,49 @@ impl ProjectRegistry {
             )));
         }
 
+        let root_gitignore = VaultWalkFilter::build_gitignore_matcher(&canon_root);
         let mut entries = Vec::new();
-        for item in fs::read_dir(&target_dir)? {
-            let Ok(item) = item else { continue };
-            let name = item.file_name().to_string_lossy().into_owned();
-            if should_skip_repo_entry(&name) {
+        let mut builder = WalkBuilder::new(&target_dir);
+        builder
+            .max_depth(Some(1))
+            .hidden(false)
+            .ignore(false)
+            .git_ignore(true)
+            .git_global(false)
+            .git_exclude(false)
+            .require_git(false)
+            .follow_links(false);
+
+        let guard = Arc::clone(&self.guard);
+        builder.filter_entry(move |dent| {
+            if dent.depth() == 0 {
+                return true;
+            }
+            let name = dent.file_name().to_string_lossy();
+            let is_dir = dent.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+            if should_skip_repo_entry(&name, is_dir) {
+                return false;
+            }
+            if is_embedded
+                && (guard.is_hard_denied_abs(dent.path()) || guard.is_protected(dent.path()))
+            {
+                return false;
+            }
+            true
+        });
+
+        for result in builder.build() {
+            let Ok(dent) = result else { continue };
+            if dent.depth() == 0 {
                 continue;
             }
-            let raw_path = item.path();
-            let Ok(smeta) = fs::symlink_metadata(&raw_path) else {
+            let raw_path = dent.path();
+            let name = dent.file_name().to_string_lossy().into_owned();
+            let Ok(smeta) = fs::symlink_metadata(raw_path) else {
                 continue;
             };
             let is_symlink = smeta.file_type().is_symlink();
-            let Ok(canon_entry) = fs::canonicalize(&raw_path) else {
+            let Ok(canon_entry) = fs::canonicalize(raw_path) else {
                 continue;
             };
             if !path_starts_with_normalized(&canon_entry, &canon_root) {
@@ -732,27 +1222,49 @@ impl ProjectRegistry {
             if contains_git_segment(&canon_entry, &canon_root) {
                 continue;
             }
-            let Ok(rel) = raw_path.strip_prefix(&canon_root) else {
+            if is_embedded
+                && (self.guard.is_hard_denied_abs(&canon_entry)
+                    || self.guard.is_protected(&canon_entry))
+            {
                 continue;
-            };
-            let rel_str = path_to_forward_slashes(rel);
+            }
             let Ok(meta) = fs::metadata(&canon_entry) else {
                 continue;
             };
+            if should_skip_repo_entry(&name, meta.is_dir()) {
+                continue;
+            }
+            if let Some(ref gi) = root_gitignore {
+                if gi
+                    .matched_path_or_any_parents(&canon_entry, meta.is_dir())
+                    .is_ignore()
+                {
+                    continue;
+                }
+            }
+            let Ok(rel) = raw_path.strip_prefix(&target_dir) else {
+                continue;
+            };
+            let full_rel_path = if let Ok(from_root) = raw_path.strip_prefix(&canon_root) {
+                path_to_forward_slashes(from_root)
+            } else {
+                path_to_forward_slashes(rel)
+            };
+
             if meta.is_dir() {
                 if is_symlink {
                     continue;
                 }
                 entries.push(RepoTreeEntry {
                     name,
-                    path: rel_str,
+                    path: full_rel_path,
                     kind: TreeEntryKind::Dir,
                     size_bytes: None,
                 });
             } else if meta.is_file() {
                 entries.push(RepoTreeEntry {
                     name,
-                    path: rel_str,
+                    path: full_rel_path,
                     kind: TreeEntryKind::File,
                     size_bytes: Some(meta.len()),
                 });
@@ -768,19 +1280,30 @@ impl ProjectRegistry {
         Ok(entries)
     }
 
-    /// Reads a source file from the bound external repo.
-    /// Enforces strict repo-root canonicalization (blocking `../`, `.git/`, escaping symlinks -> `AccessDenied`)
-    /// AND `EgressPolicy::check_repo_read(SourceOrDiff)` (`allow_source_egress == false` -> `EgressDenied`).
-    pub fn read_repo_file(&self, id: &str, rel_path: &str) -> CoreResult<RepoFileContent> {
+    /// Reads a source file from a bound external or embedded repo/directory.
+    /// Enforces strict repo-root canonicalization (blocking `../`, `.git/`, escaping symlinks,
+    /// and for embedded repos hard-deny/protected zones -> `AccessDenied`) FIRST,
+    /// AND THEN enforces `EgressPolicy::check_repo_entry_read(SourceOrDiff)` (`EgressDenied`).
+    pub fn read_repo_file(
+        &self,
+        id: &str,
+        repo_id: Option<&str>,
+        rel_path: &str,
+    ) -> CoreResult<RepoFileContent> {
         let project = self.get(id)?;
-        let repo_root = self.require_connected_repo_path(&project)?;
+        let repo = resolve_repo_for_space(&project, repo_id)?.ok_or_else(|| {
+            CoreError::NotFound(format!("project '{}' has no bound code repo", project.id))
+        })?;
+        let repo_root = self.require_accessible_repo_root(&project, repo)?;
+        let is_embedded = repo.kind == RepoKind::Embedded;
 
-        // Always run path confinement FIRST so escaping symlinks / `.git/` / `../` cannot be probed.
-        let (canon_root, abs_file) = resolve_external_repo_path(&repo_root, rel_path, false)?;
+        // Always run path confinement FIRST so escaping symlinks / `.git/` / `../` / `秘钥存储` cannot be probed.
+        let (canon_root, abs_file) =
+            resolve_repo_path(&repo_root, rel_path, false, is_embedded, self.guard.as_ref())?;
 
-        // Then enforce the two-axis outbound source egress gate.
+        // Then enforce the two-axis outbound source egress gate for THIS specific repo.
         self.egress
-            .check_repo_read(&project, RepoReadKind::SourceOrDiff)?;
+            .check_repo_entry_read(&project.id, repo, RepoReadKind::SourceOrDiff)?;
 
         if !abs_file.exists() {
             return Err(CoreError::NotFound(format!(
@@ -811,7 +1334,8 @@ impl ProjectRegistry {
         })?;
 
         Ok(RepoFileContent {
-            project_id: project.id,
+            project_id: project.id.clone(),
+            repo_id: Some(repo.id.clone()),
             path: path_to_forward_slashes(rel),
             content,
             sha256,
@@ -830,18 +1354,29 @@ impl ProjectRegistry {
         }
     }
 
-    fn refresh_embedded_index(&self, file: &ProjectsFile) {
+    fn refresh_embedded_index_from_file(&self, file: &ProjectsFile) {
         let Some(ref idx) = self.embedded_index else {
             return;
         };
+        let prev_keys: BTreeSet<String> = idx
+            .snapshot()
+            .into_iter()
+            .map(|r| norm_rel_dir_key(&r.root_rel))
+            .collect();
+
         let mut refs = Vec::new();
         for (space_id, entry) in &file.spaces {
-            for repo in &entry.repos {
-                if repo.kind == RepoKind::Embedded {
+            for repo in self.resolve_space_repos(space_id, entry, &file.spaces) {
+                if repo.kind == RepoKind::Embedded && repo.repo_status != RepoStatus::Missing {
+                    let root_rel = path_to_forward_slashes(&repo.path);
+                    let root_key = norm_rel_dir_key(&root_rel);
+                    if !prev_keys.contains(&root_key) {
+                        let _ = self.graph.remove_path_or_prefix(&root_rel);
+                    }
                     refs.push(EmbeddedRepoRef {
                         space_id: space_id.clone(),
-                        repo_id: repo.id.clone(),
-                        root_rel: path_to_forward_slashes(&repo.path),
+                        repo_id: repo.id,
+                        root_rel,
                         allow_source_egress: repo.allow_source_egress,
                     });
                 }
@@ -927,7 +1462,7 @@ impl ProjectRegistry {
         }
         atomic_write_bytes(parent, &abs, bytes)?;
         if let Ok(doc) = parse_projects_yaml(bytes) {
-            self.refresh_embedded_index(&doc);
+            self.refresh_embedded_index_from_file(&doc);
         }
         Ok(())
     }
@@ -942,7 +1477,7 @@ impl ProjectRegistry {
             Some(bytes) => self.write_projects_yaml_unlocked(bytes),
             None => {
                 let _ = fs::remove_file(&abs);
-                self.refresh_embedded_index(&ProjectsFile::default());
+                self.refresh_embedded_index_from_file(&ProjectsFile::default());
                 Ok(())
             }
         }
@@ -1013,7 +1548,12 @@ impl ProjectRegistry {
         Ok(removed_spaces)
     }
 
-    fn build_manifest(&self, id: &str, entry: &SpaceEntry) -> ProjectManifest {
+    fn build_manifest(
+        &self,
+        id: &str,
+        entry: &SpaceEntry,
+        all_spaces: &BTreeMap<String, SpaceEntry>,
+    ) -> ProjectManifest {
         let display_name = entry
             .display_name
             .as_deref()
@@ -1048,33 +1588,18 @@ impl ProjectRegistry {
             .map(|p| p.is_file())
             .unwrap_or(false);
 
+        let repos = self.resolve_space_repos(id, entry, all_spaces);
+
         let (docs, audio_files) = if dir_status == SpaceDirStatus::Ok {
-            self.scan_project_vault_dir(&vault_dir)
+            let local_embedded_keys: BTreeSet<String> = repos
+                .iter()
+                .filter(|r| r.kind == RepoKind::Embedded && r.repo_status != RepoStatus::Missing)
+                .map(|r| norm_rel_dir_key(&path_to_forward_slashes(&r.path)))
+                .collect();
+            self.scan_project_vault_dir(&vault_dir, &local_embedded_keys)
         } else {
             (Vec::new(), Vec::new())
         };
-
-        let repos: Vec<RepoManifest> = entry
-            .repos
-            .iter()
-            .map(|r| {
-                let abs_repo_path = if r.kind == RepoKind::Embedded && r.path.is_relative() {
-                    self.guard.vault_root().join(&r.path)
-                } else {
-                    r.path.clone()
-                };
-                RepoManifest {
-                    id: r.id.clone(),
-                    kind: r.kind,
-                    path: r.path.clone(),
-                    label: r.label.clone(),
-                    allow_source_egress: r.allow_source_egress,
-                    focus_paths: r.focus_paths.clone(),
-                    auto_detected: false,
-                    repo_status: inspect_repo_status(&abs_repo_path),
-                }
-            })
-            .collect();
 
         let (repo_path, allow_source_egress, repo_status) = match repos.first() {
             Some(first) => (
@@ -1104,7 +1629,306 @@ impl ProjectRegistry {
         }
     }
 
-    fn scan_project_vault_dir(&self, vault_dir: &str) -> (Vec<String>, Vec<String>) {
+    fn resolve_space_repos(
+        &self,
+        _space_id: &str,
+        entry: &SpaceEntry,
+        all_spaces: &BTreeMap<String, SpaceEntry>,
+    ) -> Vec<RepoManifest> {
+        let space_key = norm_rel_dir_key(&entry.vault_dir);
+        let child_space_keys: BTreeSet<String> = all_spaces
+            .values()
+            .filter_map(|other| {
+                let other_key = norm_rel_dir_key(&other.vault_dir);
+                if other_key != space_key
+                    && other_key
+                        .strip_prefix(&space_key)
+                        .is_some_and(|rest| rest.starts_with('/'))
+                {
+                    Some(other_key)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let ignored_keys: BTreeSet<String> = entry
+            .ignored_embedded_repos
+            .iter()
+            .map(|p| norm_rel_dir_key(p))
+            .collect();
+
+        let detected =
+            self.detect_embedded_git_repos(&entry.vault_dir, &ignored_keys, &child_space_keys);
+        let detected_keys: BTreeSet<String> =
+            detected.iter().map(|p| norm_rel_dir_key(p)).collect();
+
+        let mut out: Vec<RepoManifest> = Vec::new();
+        let mut seen_embedded_keys: BTreeSet<String> = BTreeSet::new();
+        let mut used_ids: BTreeSet<String> = BTreeSet::new();
+
+        for r in &entry.repos {
+            let (norm_path, status, auto_detected) = match r.kind {
+                RepoKind::External => {
+                    let st = if validate_external_repo_not_overlapping_vault(
+                        &r.path,
+                        self.guard.vault_root(),
+                    )
+                    .is_ok()
+                    {
+                        inspect_repo_status(&r.path, RepoKind::External)
+                    } else {
+                        RepoStatus::Missing
+                    };
+                    (r.path.clone(), st, false)
+                }
+                RepoKind::Embedded => {
+                    let rel_raw = path_to_forward_slashes(&r.path);
+                    let valid_abs = self
+                        .validate_embedded_repo_rel_path(&entry.vault_dir, &rel_raw)
+                        .ok()
+                        .map(|canon_rel| (canon_rel, self.guard.vault_root().join(&rel_raw)));
+                    match valid_abs {
+                        Some((canon_rel, _)) => {
+                            let rel_key = norm_rel_dir_key(&canon_rel);
+                            seen_embedded_keys.insert(rel_key.clone());
+                            let abs_canon = self.guard.vault_root().join(&canon_rel);
+                            let st = inspect_repo_status(&abs_canon, RepoKind::Embedded);
+                            let is_auto = detected_keys.contains(&rel_key);
+                            (PathBuf::from(canon_rel), st, is_auto)
+                        }
+                        None => (r.path.clone(), RepoStatus::Missing, false),
+                    }
+                }
+            };
+            used_ids.insert(norm_dir_key(&r.id));
+            out.push(RepoManifest {
+                id: r.id.clone(),
+                kind: r.kind,
+                path: norm_path,
+                label: r.label.clone(),
+                allow_source_egress: r.allow_source_egress,
+                focus_paths: r.focus_paths.clone(),
+                auto_detected,
+                repo_status: status,
+            });
+        }
+
+        for det_rel in detected {
+            let det_key = norm_rel_dir_key(&det_rel);
+            if seen_embedded_keys.contains(&det_key) {
+                continue;
+            }
+            let base = Path::new(&det_rel)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "repo".into());
+            let repo_id = resolve_auto_repo_id(&used_ids, &base);
+            used_ids.insert(norm_dir_key(&repo_id));
+            out.push(RepoManifest {
+                id: repo_id,
+                kind: RepoKind::Embedded,
+                path: PathBuf::from(det_rel),
+                label: None,
+                allow_source_egress: false,
+                focus_paths: Vec::new(),
+                auto_detected: true,
+                repo_status: RepoStatus::Connected,
+            });
+        }
+
+        out
+    }
+
+    fn detect_embedded_git_repos(
+        &self,
+        vault_dir: &str,
+        ignored_keys: &BTreeSet<String>,
+        child_space_keys: &BTreeSet<String>,
+    ) -> Vec<String> {
+        let Ok(space_abs) = self.guard.resolve_vault_path(vault_dir, AccessMode::List) else {
+            return Vec::new();
+        };
+        if !space_abs.is_dir() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut visited = BTreeSet::new();
+        self.walk_detect_embedded_git(
+            &space_abs,
+            0,
+            ignored_keys,
+            child_space_keys,
+            &mut visited,
+            &mut out,
+        );
+        out.sort();
+        out
+    }
+
+    fn walk_detect_embedded_git(
+        &self,
+        dir: &Path,
+        depth: usize,
+        ignored_keys: &BTreeSet<String>,
+        child_space_keys: &BTreeSet<String>,
+        visited: &mut BTreeSet<PathBuf>,
+        out: &mut Vec<String>,
+    ) {
+        if depth >= MAX_EMBEDDED_GIT_SCAN_DEPTH {
+            return;
+        }
+        let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if !visited.insert(canon.clone()) {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            visited.remove(&canon);
+            return;
+        };
+        let mut children: Vec<(String, PathBuf)> = rd
+            .flatten()
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+            .collect();
+        children.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+
+        for (name, raw_path) in children {
+            let Ok(smeta) = fs::symlink_metadata(&raw_path) else {
+                continue;
+            };
+            if smeta.file_type().is_symlink() || !smeta.file_type().is_dir() {
+                continue;
+            }
+            if VaultWalkFilter::should_skip_entry(&name, true, WalkPurpose::IndexAndSleep, false) {
+                continue;
+            }
+            let Ok(rel) = self.guard.relative_path(&raw_path) else {
+                continue;
+            };
+            // Reject hard-deny, extra-deny, escaping symlinks, and read-only protected zones.
+            let Ok(safe_dir) = self.guard.resolve_vault_path(&rel, AccessMode::WriteAgent) else {
+                continue;
+            };
+            let Ok(canon_rel) = self.guard.relative_path(&safe_dir) else {
+                continue;
+            };
+            let rel_key = norm_rel_dir_key(&canon_rel);
+            if child_space_keys.contains(&rel_key) {
+                continue;
+            }
+            if ignored_keys.contains(&rel_key) {
+                continue;
+            }
+            if has_valid_embedded_git(&safe_dir, self.guard.as_ref()) {
+                out.push(canon_rel);
+                continue;
+            }
+            self.walk_detect_embedded_git(
+                &safe_dir,
+                depth + 1,
+                ignored_keys,
+                child_space_keys,
+                visited,
+                out,
+            );
+        }
+        visited.remove(&canon);
+    }
+
+    fn validate_embedded_repo_rel_path(
+        &self,
+        space_vault_dir: &str,
+        raw_rel: &str,
+    ) -> CoreResult<String> {
+        if raw_rel.contains('\0') {
+            return Err(CoreError::AccessDenied(
+                "embedded repo path contains null byte".into(),
+            ));
+        }
+        let cleaned = raw_rel.trim().replace('\\', "/");
+        if cleaned.starts_with('/') {
+            return Err(CoreError::AccessDenied(format!(
+                "embedded repo path must be vault-relative: {raw_rel}"
+            )));
+        }
+        let cleaned = cleaned.trim_start_matches("./").trim_matches('/');
+        if cleaned.is_empty() || cleaned == "." {
+            return Err(CoreError::InvalidInput(
+                "embedded repo path must not be empty".into(),
+            ));
+        }
+        if let Some(first_seg) = cleaned.split('/').find(|s| !s.is_empty()) {
+            if normalize_segment_key(first_seg) == ".agent-kb" {
+                return Err(CoreError::AccessDenied(
+                    "embedded repo path cannot target '.agent-kb'".into(),
+                ));
+            }
+        }
+        // WriteAgent validates hard-deny, extra-deny, symlink escapes, AND protected zones (notes/private).
+        let abs = self
+            .guard
+            .resolve_vault_path(cleaned, AccessMode::WriteAgent)?;
+        let canon_rel = self.guard.relative_path(&abs)?;
+        if !abs.exists() {
+            return Err(CoreError::NotFound(format!(
+                "embedded repo directory does not exist: {cleaned}"
+            )));
+        }
+        if !abs.is_dir() {
+            return Err(CoreError::InvalidInput(format!(
+                "embedded repo path is not a directory: {cleaned}"
+            )));
+        }
+        let space_key = norm_rel_dir_key(space_vault_dir);
+        let target_key = norm_rel_dir_key(&canon_rel);
+        if target_key == space_key {
+            return Err(CoreError::InvalidInput(
+                "cannot mark the entire special folder root as an embedded code repo".into(),
+            ));
+        }
+        if !is_same_or_child_rel(&canon_rel, space_vault_dir) {
+            return Err(CoreError::AccessDenied(format!(
+                "embedded repo path '{canon_rel}' must reside inside space directory '{space_vault_dir}'"
+            )));
+        }
+        Ok(canon_rel)
+    }
+
+    fn resolve_repo_root_checked(&self, space_vault_dir: &str, repo: &RepoManifest) -> CoreResult<PathBuf> {
+        match repo.kind {
+            RepoKind::External => {
+                validate_external_repo_not_overlapping_vault(&repo.path, self.guard.vault_root())?;
+                Ok(repo.path.clone())
+            }
+            RepoKind::Embedded => {
+                let rel = path_to_forward_slashes(&repo.path);
+                let canon_rel = self.validate_embedded_repo_rel_path(space_vault_dir, &rel)?;
+                Ok(self.guard.vault_root().join(canon_rel))
+            }
+        }
+    }
+
+    fn require_accessible_repo_root(
+        &self,
+        project: &ProjectManifest,
+        repo: &RepoManifest,
+    ) -> CoreResult<PathBuf> {
+        let root = self.resolve_repo_root_checked(&project.vault_dir, repo)?;
+        match inspect_repo_status(&root, repo.kind) {
+            RepoStatus::Connected | RepoStatus::DirectoryConnected => Ok(root),
+            RepoStatus::Missing | RepoStatus::Unbound => Err(CoreError::NotFound(format!(
+                "repo path '{}' for space '{}' is missing: {}",
+                repo.id,
+                project.id,
+                root.display()
+            ))),
+        }
+    }
+
+    fn scan_project_vault_dir(
+        &self,
+        vault_dir: &str,
+        local_embedded_keys: &BTreeSet<String>,
+    ) -> (Vec<String>, Vec<String>) {
         let Ok(abs_dir) = self.guard.resolve_vault_path(vault_dir, AccessMode::List) else {
             return (Vec::new(), Vec::new());
         };
@@ -1114,7 +1938,13 @@ impl ProjectRegistry {
         let mut docs = Vec::new();
         let mut audio_files = Vec::new();
         let mut visited = BTreeSet::new();
-        self.walk_project_dir(&abs_dir, &mut visited, &mut docs, &mut audio_files);
+        self.walk_project_dir(
+            &abs_dir,
+            local_embedded_keys,
+            &mut visited,
+            &mut docs,
+            &mut audio_files,
+        );
         docs.sort();
         audio_files.sort();
         (docs, audio_files)
@@ -1123,6 +1953,7 @@ impl ProjectRegistry {
     fn walk_project_dir(
         &self,
         dir: &Path,
+        local_embedded_keys: &BTreeSet<String>,
         visited: &mut BTreeSet<PathBuf>,
         docs: &mut Vec<String>,
         audio_files: &mut Vec<String>,
@@ -1159,10 +1990,12 @@ impl ProjectRegistry {
             let Ok(rel) = self.guard.relative_path(&raw) else {
                 continue;
             };
-            if self
-                .embedded_index
-                .as_ref()
-                .is_some_and(|idx| idx.is_embedded_repo_path(&rel))
+            let rel_key = norm_rel_dir_key(&rel);
+            if local_embedded_keys.contains(&rel_key)
+                || self
+                    .embedded_index
+                    .as_ref()
+                    .is_some_and(|idx| idx.is_embedded_repo_path(&rel))
             {
                 continue;
             }
@@ -1175,7 +2008,7 @@ impl ProjectRegistry {
                         false,
                     )
                 {
-                    self.walk_project_dir(&safe, visited, docs, audio_files);
+                    self.walk_project_dir(&safe, local_embedded_keys, visited, docs, audio_files);
                 }
             } else if meta.is_file() {
                 let lower = name.to_ascii_lowercase();
@@ -1191,29 +2024,6 @@ impl ProjectRegistry {
         }
         visited.remove(&canon);
     }
-
-    fn require_connected_repo_path(&self, project: &ProjectManifest) -> CoreResult<PathBuf> {
-        let Some(ref path) = project.repo_path else {
-            return Err(CoreError::NotFound(format!(
-                "project '{}' has no bound external repo",
-                project.id
-            )));
-        };
-        validate_external_repo_not_overlapping_vault(path, self.guard.vault_root())?;
-        match inspect_repo_status(path) {
-            RepoStatus::Connected => Ok(path.clone()),
-            RepoStatus::Missing | RepoStatus::Unbound => Err(CoreError::NotFound(format!(
-                "external repo path for project '{}' is missing: {}",
-                project.id,
-                path.display()
-            ))),
-            RepoStatus::NotGitRepo => Err(CoreError::InvalidInput(format!(
-                "external repo path for project '{}' is not a git repository: {}",
-                project.id,
-                path.display()
-            ))),
-        }
-    }
 }
 
 pub(crate) fn parse_projects_yaml(existing: &[u8]) -> CoreResult<ProjectsFile> {
@@ -1226,26 +2036,32 @@ pub(crate) fn parse_projects_yaml(existing: &[u8]) -> CoreResult<ProjectsFile> {
 
 /// Canonical merge implementation shared by `ProposalService` (`ProposalOp::ProjectBind`)
 /// and `ProjectRegistry::upsert_binding`. Preserves existing optional metadata fields.
-pub(crate) fn merge_projects_yaml(
+pub(crate) fn merge_projects_yaml_with_metadata(
     existing: &[u8],
     project_id: &str,
     repo_path: &Path,
     allow_source_egress: bool,
+    display_name: Option<&str>,
+    vault_dir: Option<&str>,
+    wiki_page: Option<&str>,
 ) -> CoreResult<Vec<u8>> {
-    merge_projects_yaml_with_metadata(
+    merge_projects_yaml_with_repo(
         existing,
         project_id,
+        None,
         repo_path,
         allow_source_egress,
-        None,
-        None,
-        None,
+        display_name,
+        vault_dir,
+        wiki_page,
     )
 }
 
-pub(crate) fn merge_projects_yaml_with_metadata(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn merge_projects_yaml_with_repo(
     existing: &[u8],
     project_id: &str,
+    repo_id: Option<&str>,
     repo_path: &Path,
     allow_source_egress: bool,
     display_name: Option<&str>,
@@ -1288,7 +2104,27 @@ pub(crate) fn merge_projects_yaml_with_metadata(
     ensure_unique_vault_dir(&doc, clean_id, &vault_dir)?;
 
     let mut repos = prev.as_ref().map(|p| p.repos.clone()).unwrap_or_default();
-    if let Some(slot) = repos.iter_mut().find(|r| r.kind == RepoKind::External) {
+    let explicit_rid = repo_id.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(rid) = explicit_rid {
+        let rid_key = norm_dir_key(rid);
+        if let Some(slot) = repos
+            .iter_mut()
+            .find(|r| r.id == rid || norm_dir_key(&r.id) == rid_key)
+        {
+            slot.kind = RepoKind::External;
+            slot.path = repo_path.to_path_buf();
+            slot.allow_source_egress = allow_source_egress;
+        } else {
+            repos.push(RepoBindingEntry {
+                id: rid.to_string(),
+                kind: RepoKind::External,
+                path: repo_path.to_path_buf(),
+                label: None,
+                allow_source_egress,
+                focus_paths: Vec::new(),
+            });
+        }
+    } else if let Some(slot) = repos.iter_mut().find(|r| r.kind == RepoKind::External) {
         slot.path = repo_path.to_path_buf();
         slot.allow_source_egress = allow_source_egress;
     } else {
@@ -1379,13 +2215,63 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     out
 }
 
-fn inspect_repo_status(repo_path: &Path) -> RepoStatus {
+fn resolve_repo_for_space<'a>(
+    project: &'a ProjectManifest,
+    repo_id: Option<&str>,
+) -> CoreResult<Option<&'a RepoManifest>> {
+    match repo_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(rid) => {
+            let rid_key = norm_dir_key(rid);
+            project
+                .repos
+                .iter()
+                .find(|r| r.id == rid || norm_dir_key(&r.id) == rid_key)
+                .map(Some)
+                .ok_or_else(|| {
+                    CoreError::NotFound(format!(
+                        "repo '{rid}' not found in space '{}'",
+                        project.id
+                    ))
+                })
+        }
+        None => Ok(project.repos.first()),
+    }
+}
+
+fn has_valid_embedded_git(dir: &Path, guard: &PathGuard) -> bool {
+    let git_entry = dir.join(".git");
+    let Ok(meta) = fs::symlink_metadata(&git_entry) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        let Ok(canon) = fs::canonicalize(&git_entry) else {
+            return false;
+        };
+        let Ok(canon_dir) = fs::canonicalize(dir) else {
+            return false;
+        };
+        if !path_starts_with_normalized(&canon, &canon_dir) {
+            return false;
+        }
+        if guard.is_hard_denied_abs(&canon) && !canon.ends_with(".git") {
+            return false;
+        }
+    }
+    meta.file_type().is_dir() || meta.file_type().is_file()
+}
+
+fn inspect_repo_status(repo_path: &Path, kind: RepoKind) -> RepoStatus {
     if !repo_path.exists() || !repo_path.is_dir() {
         return RepoStatus::Missing;
     }
     let Ok(canon) = fs::canonicalize(repo_path) else {
         return RepoStatus::Missing;
     };
+    // For embedded directories inside a Git-backed Vault, require a local `.git` entry
+    // so non-Git subdirectories don't falsely inherit the Vault's parent `.git`.
+    if kind == RepoKind::Embedded && !canon.join(".git").exists() {
+        return RepoStatus::DirectoryConnected;
+    }
     let ok = Command::new("git")
         .args([
             "-C",
@@ -1402,26 +2288,29 @@ fn inspect_repo_status(repo_path: &Path) -> RepoStatus {
     if ok {
         RepoStatus::Connected
     } else {
-        RepoStatus::NotGitRepo
+        RepoStatus::DirectoryConnected
     }
 }
 
-/// Resolves a relative path strictly inside an external code repository root.
+/// Resolves a relative path strictly inside a code repository root.
 /// Blocks null bytes, absolute paths, `..` traversal, `.git/` segments, and escaping symlinks.
-fn resolve_external_repo_path(
+/// When `is_embedded` is `true`, also enforces Vault `PathGuard` hard-deny and protected rules.
+fn resolve_repo_path(
     repo_root: &Path,
     rel: &str,
     allow_root: bool,
+    is_embedded: bool,
+    guard: &PathGuard,
 ) -> CoreResult<(PathBuf, PathBuf)> {
     let canon_root = fs::canonicalize(repo_root).map_err(|e| {
         CoreError::NotFound(format!(
-            "external repo root '{}' is not accessible: {e}",
+            "repo root '{}' is not accessible: {e}",
             repo_root.display()
         ))
     })?;
     if !canon_root.is_dir() {
         return Err(CoreError::NotFound(format!(
-            "external repo root '{}' is not a directory",
+            "repo root '{}' is not a directory",
             canon_root.display()
         )));
     }
@@ -1470,11 +2359,18 @@ fn resolve_external_repo_path(
                 if let Some(s) = part.to_str() {
                     if normalize_segment_key(s) == ".git" {
                         return Err(CoreError::AccessDenied(
-                            "access to '.git' inside external repo is denied".into(),
+                            "access to '.git' inside repo is denied".into(),
                         ));
                     }
                 }
                 current.push(&part);
+                if is_embedded
+                    && (guard.is_hard_denied_abs(&current) || guard.is_protected(&current))
+                {
+                    return Err(CoreError::AccessDenied(format!(
+                        "embedded repo path enters denied/protected zone: {rel}"
+                    )));
+                }
 
                 match fs::symlink_metadata(&current) {
                     Ok(meta) if meta.file_type().is_symlink() => {
@@ -1485,14 +2381,21 @@ fn resolve_external_repo_path(
                             ));
                         }
                         if let Ok(canon) = fs::canonicalize(&current) {
+                            if is_embedded
+                                && (guard.is_hard_denied_abs(&canon) || guard.is_protected(&canon))
+                            {
+                                return Err(CoreError::AccessDenied(
+                                    "symlink enters hard-deny or protected zone".into(),
+                                ));
+                            }
                             if !path_starts_with_normalized(&canon, &canon_root) {
                                 return Err(CoreError::AccessDenied(
-                                    "symlink escapes external repo root".into(),
+                                    "symlink escapes repo root".into(),
                                 ));
                             }
                             if contains_git_segment(&canon, &canon_root) {
                                 return Err(CoreError::AccessDenied(
-                                    "symlink enters '.git' directory inside external repo".into(),
+                                    "symlink enters '.git' directory inside repo".into(),
                                 ));
                             }
                             current = canon;
@@ -1505,7 +2408,7 @@ fn resolve_external_repo_path(
                         current.pop();
                         if target.is_absolute() {
                             return Err(CoreError::AccessDenied(
-                                "absolute symlink target escapes external repo root".into(),
+                                "absolute symlink target escapes repo root".into(),
                             ));
                         }
                         for tc in target.components().rev() {
@@ -1514,6 +2417,13 @@ fn resolve_external_repo_path(
                     }
                     Ok(_) => {
                         let canon = fs::canonicalize(&current).map_err(CoreError::Io)?;
+                        if is_embedded
+                            && (guard.is_hard_denied_abs(&canon) || guard.is_protected(&canon))
+                        {
+                            return Err(CoreError::AccessDenied(
+                                "embedded repo path enters hard-deny or protected zone".into(),
+                            ));
+                        }
                         if !path_starts_with_normalized(&canon, &canon_root) {
                             return Err(CoreError::AccessDenied(
                                 "repo path escapes root".into(),
@@ -1521,7 +2431,7 @@ fn resolve_external_repo_path(
                         }
                         if contains_git_segment(&canon, &canon_root) {
                             return Err(CoreError::AccessDenied(
-                                "access to '.git' inside external repo is denied".into(),
+                                "access to '.git' inside repo is denied".into(),
                             ));
                         }
                         current = canon;
@@ -1546,11 +2456,52 @@ fn contains_git_segment(abs_path: &Path, root: &Path) -> bool {
     })
 }
 
-fn should_skip_repo_entry(name: &str) -> bool {
+fn should_skip_repo_entry(name: &str, is_dir: bool) -> bool {
     let key = normalize_segment_key(name);
-    REPO_SKIP_DIRS
+    if REPO_SKIP_FILES
         .iter()
         .any(|skip| key == normalize_segment_key(skip))
+    {
+        return true;
+    }
+    if is_dir
+        && HEAVY_BUILD_DIRS
+            .iter()
+            .any(|skip| key == normalize_segment_key(skip))
+    {
+        return true;
+    }
+    false
+}
+
+fn resolve_auto_repo_id(used_keys: &BTreeSet<String>, base_name: &str) -> String {
+    let sanitized: String = base_name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_whitespace() || c == '/' || c == '\\' {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let base = if sanitized.is_empty() {
+        "repo".to_string()
+    } else {
+        sanitized
+    };
+    if !used_keys.contains(&norm_dir_key(&base)) {
+        return base;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if !used_keys.contains(&norm_dir_key(&candidate)) {
+            return candidate;
+        }
+        suffix += 1;
+    }
 }
 
 fn norm_dir_key(s: &str) -> String {

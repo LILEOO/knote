@@ -116,11 +116,12 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ),
         def(
             "project.git_summary",
-            "Read read-only Git branch and commit metadata for a bound external repository.",
+            "Read read-only Git branch and commit metadata for a bound external or embedded repository.",
             json!({
                 "type": "object",
                 "properties": {
                     "id": { "type": "string" },
+                    "repo_id": { "type": "string", "description": "Optional repository ID inside the space." },
                     "since": { "type": "string" }
                 },
                 "required": ["id"]
@@ -128,11 +129,12 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ),
         def(
             "project.list_repo_tree",
-            "List read-only directory entries of a bound external repository (metadata_only allowed).",
+            "List read-only directory entries of a bound external or embedded repository (metadata_only allowed, respects .gitignore).",
             json!({
                 "type": "object",
                 "properties": {
                     "id": { "type": "string" },
+                    "repo_id": { "type": "string", "description": "Optional repository ID inside the space." },
                     "dir": { "type": "string" }
                 },
                 "required": ["id"]
@@ -140,11 +142,12 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         ),
         def(
             "project.read_repo_file",
-            "Read source file contents from a bound external repository (requires allow_source_egress: true).",
+            "Read source file contents from a bound external or embedded repository (requires allow_source_egress: true).",
             json!({
                 "type": "object",
                 "properties": {
                     "id": { "type": "string" },
+                    "repo_id": { "type": "string", "description": "Optional repository ID inside the space." },
                     "path": { "type": "string" }
                 },
                 "required": ["id", "path"]

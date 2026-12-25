@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::UNIX_EPOCH;
 
+use ignore::gitignore::Gitignore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
@@ -15,7 +16,8 @@ use crate::error::{CoreError, CoreResult};
 use crate::policy::path_guard::{AccessMode, PathGuard};
 use crate::policy::settings::VaultSettingsService;
 use crate::policy::walk_filter::{VaultWalkFilter, WalkPurpose};
-use crate::proposal::types::ProposalWarning;
+use crate::project::embedded_index::EmbeddedRepoIndex;
+use crate::proposal::types::{CallerRole, ProposalWarning};
 use crate::server::uds::CoreEvent;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -46,6 +48,8 @@ pub struct NoteDocument {
     pub content: String,
     pub sha256: String,
     pub readonly_protected: bool,
+    #[serde(default)]
+    pub in_embedded_repo: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -112,6 +116,7 @@ pub struct VaultService {
     write_lock: Mutex<()>,
     event_tx: Option<broadcast::Sender<CoreEvent>>,
     settings: Option<Arc<VaultSettingsService>>,
+    embedded_index: Option<Arc<EmbeddedRepoIndex>>,
 }
 
 impl VaultService {
@@ -121,6 +126,7 @@ impl VaultService {
             write_lock: Mutex::new(()),
             event_tx: None,
             settings: None,
+            embedded_index: None,
         }
     }
 
@@ -132,6 +138,17 @@ impl VaultService {
     pub fn with_settings(mut self, settings: Arc<VaultSettingsService>) -> Self {
         self.settings = Some(settings);
         self
+    }
+
+    pub fn with_embedded_index(mut self, embedded_index: Arc<EmbeddedRepoIndex>) -> Self {
+        self.embedded_index = Some(embedded_index);
+        self
+    }
+
+    pub fn is_embedded_repo_path(&self, rel: &str) -> bool {
+        self.embedded_index
+            .as_ref()
+            .is_some_and(|idx| idx.is_embedded_repo_path(rel))
     }
 
     pub fn guard(&self) -> &Arc<PathGuard> {
@@ -230,15 +247,16 @@ impl VaultService {
         }
 
         Ok(NoteDocument {
-            path: canonical_rel,
+            path: canonical_rel.clone(),
             content: content.to_string(),
             sha256: new_sha,
             readonly_protected,
+            in_embedded_repo: self.is_embedded_repo_path(&canonical_rel),
         })
     }
 
     /// Safe additive creation used by InteractiveAgent (`vault.create_note`).
-    /// Refuses hard-deny zones, protected zones, `wiki/`, `.agent-kb/`, and existing files.
+    /// Refuses hard-deny zones, protected zones, embedded code repos, `wiki/`, `.agent-kb/`, and existing files.
     pub fn create_note_additive(&self, rel_path: &str, content: &str) -> CoreResult<NoteDocument> {
         let abs_path = self
             .guard
@@ -247,6 +265,11 @@ impl VaultService {
         if is_restricted_agent_create_path(&canonical_rel) {
             return Err(CoreError::AccessDenied(format!(
                 "interactive agent cannot create directly in '{canonical_rel}'; use proposal.create"
+            )));
+        }
+        if self.is_embedded_repo_path(&canonical_rel) {
+            return Err(CoreError::AccessDenied(format!(
+                "interactive agent cannot create files inside embedded code repo '{canonical_rel}'"
             )));
         }
 
@@ -281,10 +304,19 @@ impl VaultService {
             content: content.to_string(),
             sha256: new_sha,
             readonly_protected: false,
+            in_embedded_repo: false,
         })
     }
 
     pub fn list_tree(&self, dir: Option<&str>) -> CoreResult<Vec<TreeEntry>> {
+        self.list_tree_for_caller(CallerRole::HumanUI, dir)
+    }
+
+    pub fn list_tree_for_caller(
+        &self,
+        caller: CallerRole,
+        dir: Option<&str>,
+    ) -> CoreResult<Vec<TreeEntry>> {
         let target_dir = match dir {
             None | Some("") | Some(".") => self.guard.vault_root().to_path_buf(),
             Some(d) => self.guard.resolve_vault_path(d, AccessMode::List)?,
@@ -303,11 +335,45 @@ impl VaultService {
             )));
         }
 
+        let target_rel = self.guard.relative_path(&target_dir).unwrap_or_default();
+        if caller != CallerRole::HumanUI
+            && !target_rel.is_empty()
+            && self.is_embedded_repo_path(&target_rel)
+        {
+            return Err(CoreError::AccessDenied(format!(
+                "directory '{target_rel}' is inside an embedded code repo; non-human callers must use project.list_repo_tree"
+            )));
+        }
+
+        let active_gitignore = if caller == CallerRole::HumanUI && !target_rel.is_empty() {
+            self.embedded_index
+                .as_ref()
+                .and_then(|idx| idx.is_in_embedded_repo(&target_rel))
+                .and_then(|emb| {
+                    VaultWalkFilter::build_gitignore_matcher(&self.guard.vault_root().join(emb.root_rel))
+                })
+        } else {
+            None
+        };
+
         let mut visited_dirs = HashSet::new();
-        self.walk_dir(&target_dir, &mut visited_dirs)
+        self.walk_dir(
+            &target_dir,
+            caller,
+            active_gitignore.as_ref(),
+            &mut visited_dirs,
+        )
     }
 
     pub fn read_note(&self, rel_path: &str) -> CoreResult<NoteDocument> {
+        self.read_note_for_caller(CallerRole::HumanUI, rel_path)
+    }
+
+    pub fn read_note_for_caller(
+        &self,
+        caller: CallerRole,
+        rel_path: &str,
+    ) -> CoreResult<NoteDocument> {
         let abs_path = self.guard.resolve_vault_path(rel_path, AccessMode::Read)?;
         if !abs_path.exists() {
             return Err(CoreError::NotFound(format!("note not found: {rel_path}")));
@@ -318,12 +384,19 @@ impl VaultService {
             )));
         }
 
+        let canonical_rel = self.guard.relative_path(&abs_path)?;
+        let in_embedded_repo = self.is_embedded_repo_path(&canonical_rel);
+        if caller != CallerRole::HumanUI && in_embedded_repo {
+            return Err(CoreError::AccessDenied(format!(
+                "path '{canonical_rel}' is inside an embedded code repo; non-human callers must use project.read_repo_file (gated by allow_source_egress)"
+            )));
+        }
+
         let bytes = fs::read(&abs_path)?;
         let sha256 = sha256_hex(&bytes);
         let content = String::from_utf8(bytes).map_err(|e| {
             CoreError::InvalidInput(format!("note '{rel_path}' is not valid UTF-8: {e}"))
         })?;
-        let canonical_rel = self.guard.relative_path(&abs_path)?;
         let readonly_protected = self.guard.is_protected(&abs_path);
 
         Ok(NoteDocument {
@@ -331,6 +404,7 @@ impl VaultService {
             content,
             sha256,
             readonly_protected,
+            in_embedded_repo,
         })
     }
 
@@ -399,10 +473,11 @@ impl VaultService {
         }
 
         Ok(NoteDocument {
-            path: canonical_rel,
+            path: canonical_rel.clone(),
             content: content.to_string(),
             sha256: new_sha,
             readonly_protected,
+            in_embedded_repo: self.is_embedded_repo_path(&canonical_rel),
         })
     }
 
@@ -634,7 +709,13 @@ impl VaultService {
         })
     }
 
-    fn walk_dir(&self, dir: &Path, visited_dirs: &mut HashSet<PathBuf>) -> CoreResult<Vec<TreeEntry>> {
+    fn walk_dir(
+        &self,
+        dir: &Path,
+        caller: CallerRole,
+        active_gitignore: Option<&Gitignore>,
+        visited_dirs: &mut HashSet<PathBuf>,
+    ) -> CoreResult<Vec<TreeEntry>> {
         let canon_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         if !visited_dirs.insert(canon_dir.clone()) {
             return Ok(Vec::new());
@@ -687,6 +768,15 @@ impl VaultService {
             let Ok(rel) = self.guard.relative_path(&raw_path) else {
                 continue;
             };
+            let is_embedded = self.is_embedded_repo_path(&rel);
+            if caller != CallerRole::HumanUI && is_embedded {
+                continue;
+            }
+            if let Some(matcher) = active_gitignore {
+                if matcher.matched_path_or_any_parents(&safe_path, meta.is_dir()).is_ignore() {
+                    continue;
+                }
+            }
             let modified_ms = meta
                 .modified()
                 .ok()
@@ -700,7 +790,14 @@ impl VaultService {
                 if is_symlink {
                     continue;
                 }
-                let children = self.walk_dir(&safe_path, visited_dirs)?;
+                let next_matcher_owned = if active_gitignore.is_none() && is_embedded {
+                    VaultWalkFilter::build_gitignore_matcher(&safe_path)
+                } else {
+                    None
+                };
+                let next_gitignore = next_matcher_owned.as_ref().or(active_gitignore);
+                let children =
+                    self.walk_dir(&safe_path, caller, next_gitignore, visited_dirs)?;
                 entries.push(TreeEntry {
                     name: file_name,
                     path: rel,

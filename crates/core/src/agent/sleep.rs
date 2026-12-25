@@ -479,7 +479,10 @@ impl SleepScheduler {
                     }
                 }
                 // Metadata-only by default (branch + commit subjects + stat summary).
-                if let Ok(summary) = self.projects.git_summary(&project.id, Some(&since_iso)) {
+                if let Ok(summary) =
+                    self.projects
+                        .git_summary(&project.id, None, Some(&since_iso))
+                {
                     if !summary.commits.is_empty() {
                         let lines: Vec<String> = summary
                             .commits

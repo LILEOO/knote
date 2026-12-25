@@ -504,6 +504,8 @@ fn project_bind_and_glossary_merge_respect_sha256_lock() {
                     ProposalOp::ProjectBind {
                         base_sha256: None,
                         project_id: "knote-core".into(),
+                        repo_id: None,
+                        vault_dir: None,
                         repo_path: repo_dir.clone(),
                         allow_source_egress: false,
                     },
@@ -807,6 +809,8 @@ fn glossary_merge_and_project_bind_conflict_when_absent_file_created_concurrentl
                 ops: vec![ProposalOp::ProjectBind {
                     base_sha256: None,
                     project_id: "proj-a".into(),
+                    repo_id: None,
+                    vault_dir: None,
                     repo_path: repo_dir,
                     allow_source_egress: false,
                 }],

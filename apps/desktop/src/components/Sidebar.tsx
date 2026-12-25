@@ -8,6 +8,7 @@ import {
   FileText,
   FileType,
   Folder,
+  FolderCode,
   FolderOpen,
   FolderPlus,
   Image as ImageIcon,
@@ -39,6 +40,12 @@ interface SidebarProps {
   onToggleSpace: (entry: TreeEntry, currentSpace: ProjectManifest | null) => void;
   onRemoveSpaceById: (spaceId: string) => void;
   onOpenProjectSettings: (project: ProjectManifest | null) => void;
+  onBindRepo: (entry: TreeEntry, currentSpace: ProjectManifest | null) => void;
+  onToggleEmbeddedCodeDir: (
+    space: ProjectManifest,
+    entry: TreeEntry,
+    enabled: boolean,
+  ) => void;
   onOpenGlossary: () => void;
   onRefresh: () => void;
   onCollapse: () => void;
@@ -143,9 +150,25 @@ function fileIcon(name: string, isActive: boolean) {
 
 function hasSpaceWarning(space: ProjectManifest): boolean {
   if (space.dir_status === 'missing') return true;
-  return space.repos.some(
-    (r) => r.repo_status === 'missing' || r.repo_status === 'not_git_repo',
-  );
+  return space.repos.some((r) => r.repo_status === 'missing');
+}
+
+function findAncestorSpace(
+  relPath: string,
+  projects: ProjectManifest[],
+): ProjectManifest | null {
+  const targetKey = normRelKey(relPath);
+  let best: { len: number; space: ProjectManifest } | null = null;
+  for (const p of projects) {
+    const dirKey = normRelKey(p.vault_dir);
+    if (!dirKey || targetKey === dirKey) continue;
+    if (targetKey.startsWith(`${dirKey}/`)) {
+      if (!best || dirKey.length > best.len) {
+        best = { len: dirKey.length, space: p };
+      }
+    }
+  }
+  return best?.space ?? null;
 }
 
 function findNestedEntry(entries: TreeEntry[], relPath: string): TreeEntry | null {
@@ -232,7 +255,9 @@ function TreeNode({
   activePath,
   dirtyPaths,
   expandedDirs,
+  projects,
   spaceByDirKey,
+  embeddedDirKeys,
   renamingPath,
   dragSourceRef,
   dropTargetDir,
@@ -240,6 +265,8 @@ function TreeNode({
   onToggleDir,
   onSelectNote,
   onToggleSpace,
+  onBindRepo,
+  onToggleEmbeddedCodeDir,
   onNewNote,
   onNewFolder,
   onNewFile,
@@ -258,7 +285,9 @@ function TreeNode({
   activePath: string | null;
   dirtyPaths: Set<string>;
   expandedDirs: Set<string>;
+  projects: ProjectManifest[];
   spaceByDirKey: Map<string, ProjectManifest>;
+  embeddedDirKeys: Set<string>;
   renamingPath: string | null;
   dragSourceRef: React.MutableRefObject<string | null>;
   dropTargetDir: string | null;
@@ -266,6 +295,12 @@ function TreeNode({
   onToggleDir: (path: string) => void;
   onSelectNote: (path: string, opts?: { split?: boolean }) => void;
   onToggleSpace: (entry: TreeEntry, currentSpace: ProjectManifest | null) => void;
+  onBindRepo: (entry: TreeEntry, currentSpace: ProjectManifest | null) => void;
+  onToggleEmbeddedCodeDir: (
+    space: ProjectManifest,
+    entry: TreeEntry,
+    enabled: boolean,
+  ) => void;
   onNewNote: (parentDir: string) => void;
   onNewFolder: (parentDir: string) => void;
   onNewFile: (parentDir: string) => void;
@@ -284,7 +319,10 @@ function TreeNode({
   const isActive = activePath === entry.path;
   const isDirty = dirtyPaths.has(entry.path);
   const isRenaming = renamingPath === entry.path;
-  const directSpace = isDir ? (spaceByDirKey.get(normRelKey(entry.path)) ?? null) : null;
+  const entryKey = normRelKey(entry.path);
+  const directSpace = isDir ? (spaceByDirKey.get(entryKey) ?? null) : null;
+  const parentSpace = isDir && !directSpace ? findAncestorSpace(entry.path, projects) : null;
+  const isEmbeddedCodeDir = isDir && embeddedDirKeys.has(entryKey);
   const repoCount = directSpace?.repos.length ?? 0;
   const warn = directSpace ? hasSpaceWarning(directSpace) : false;
   const isDropTarget = isDir && dropTargetDir === entry.path;
@@ -297,7 +335,11 @@ function TreeNode({
       <FileContextMenu
         entry={entry}
         space={directSpace}
+        parentSpace={parentSpace}
+        isEmbeddedCodeDir={isEmbeddedCodeDir}
         onToggleSpace={onToggleSpace}
+        onBindRepo={onBindRepo}
+        onToggleEmbeddedCodeDir={onToggleEmbeddedCodeDir}
         onOpenNote={onSelectNote}
         onNewNote={onNewNote}
         onNewFolder={onNewFolder}
@@ -394,7 +436,13 @@ function TreeNode({
                   transform: isExpanded ? 'rotate(90deg)' : 'rotate(0deg)',
                 }}
               />
-              {isExpanded ? (
+              {isEmbeddedCodeDir ? (
+                <FolderCode
+                  size={14}
+                  strokeWidth={1.8}
+                  style={{ flexShrink: 0, color: 'var(--text-secondary)' }}
+                />
+              ) : isExpanded ? (
                 <FolderOpen
                   size={14}
                   strokeWidth={1.75}
@@ -485,7 +533,9 @@ function TreeNode({
               activePath={activePath}
               dirtyPaths={dirtyPaths}
               expandedDirs={expandedDirs}
+              projects={projects}
               spaceByDirKey={spaceByDirKey}
+              embeddedDirKeys={embeddedDirKeys}
               renamingPath={renamingPath}
               dragSourceRef={dragSourceRef}
               dropTargetDir={dropTargetDir}
@@ -493,6 +543,8 @@ function TreeNode({
               onToggleDir={onToggleDir}
               onSelectNote={onSelectNote}
               onToggleSpace={onToggleSpace}
+              onBindRepo={onBindRepo}
+              onToggleEmbeddedCodeDir={onToggleEmbeddedCodeDir}
               onNewNote={onNewNote}
               onNewFolder={onNewFolder}
               onNewFile={onNewFile}
@@ -529,6 +581,8 @@ export function Sidebar({
   onToggleSpace,
   onRemoveSpaceById,
   onOpenProjectSettings,
+  onBindRepo,
+  onToggleEmbeddedCodeDir,
   onOpenGlossary,
   onRefresh,
   onCollapse,
@@ -561,6 +615,18 @@ export function Sidebar({
       map.set(normRelKey(p.vault_dir), p);
     }
     return map;
+  }, [projects]);
+
+  const embeddedDirKeys = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of projects) {
+      for (const r of p.repos) {
+        if (r.kind === 'embedded' && r.repo_status !== 'missing') {
+          set.add(normRelKey(r.path));
+        }
+      }
+    }
+    return set;
   }, [projects]);
 
   const expandedDirs = useMemo(() => {
@@ -813,7 +879,9 @@ export function Sidebar({
                     activePath={activePath}
                     dirtyPaths={dirtyPaths}
                     expandedDirs={expandedDirs}
+                    projects={projects}
                     spaceByDirKey={spaceByDirKey}
+                    embeddedDirKeys={embeddedDirKeys}
                     renamingPath={renamingPath}
                     dragSourceRef={dragSourceRef}
                     dropTargetDir={dropTargetDir}
@@ -821,6 +889,8 @@ export function Sidebar({
                     onToggleDir={handleToggleDir}
                     onSelectNote={onSelectNote}
                     onToggleSpace={onToggleSpace}
+                    onBindRepo={onBindRepo}
+                    onToggleEmbeddedCodeDir={onToggleEmbeddedCodeDir}
                     onNewNote={onNewNote}
                     onNewFolder={onNewFolder}
                     onNewFile={onNewFile}
@@ -873,6 +943,7 @@ export function Sidebar({
                       onToggleSpace={(_e, cur) => {
                         if (cur) onRemoveSpaceById(cur.id);
                       }}
+                      onBindRepo={onBindRepo}
                       onOpenNote={onSelectNote}
                       onNewNote={onNewNote}
                       onNewFolder={onNewFolder}
@@ -984,7 +1055,9 @@ export function Sidebar({
                             activePath={activePath}
                             dirtyPaths={dirtyPaths}
                             expandedDirs={expandedDirs}
+                            projects={projects}
                             spaceByDirKey={spaceByDirKey}
+                            embeddedDirKeys={embeddedDirKeys}
                             renamingPath={renamingPath}
                             dragSourceRef={dragSourceRef}
                             dropTargetDir={dropTargetDir}
@@ -992,6 +1065,8 @@ export function Sidebar({
                             onToggleDir={handleToggleDir}
                             onSelectNote={onSelectNote}
                             onToggleSpace={onToggleSpace}
+                            onBindRepo={onBindRepo}
+                            onToggleEmbeddedCodeDir={onToggleEmbeddedCodeDir}
                             onNewNote={onNewNote}
                             onNewFolder={onNewFolder}
                             onNewFile={onNewFile}

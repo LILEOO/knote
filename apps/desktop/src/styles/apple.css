@@ -4739,3 +4739,215 @@ html:not(.is-tauri) .knote-titlebar-drag {
   border-radius: 9px;
   padding: 7px 11px;
 }
+
+/* Task 3: Unified 0..N External & Embedded Code Repos */
+.knote-rail-plain-hint {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-tertiary);
+  padding: 2px 6px;
+}
+
+.knote-rail-inline-add {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 560;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 5px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.knote-rail-inline-add:hover {
+  background: var(--accent-soft);
+}
+
+.knote-rail-inline-add:active {
+  transform: scale(0.97);
+}
+
+.knote-rail-repo-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.knote-rail-tag-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.knote-repo-tag {
+  font-size: 10px;
+  font-weight: 580;
+  line-height: 1.2;
+  padding: 2px 6px;
+  border-radius: 9999px;
+  white-space: nowrap;
+}
+
+.knote-repo-tag.is-external {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.knote-repo-tag.is-embedded {
+  background: rgba(52, 199, 89, 0.14);
+  color: var(--semantic-green);
+}
+
+.knote-repo-tag.is-muted {
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+}
+
+.knote-repo-tag.is-subtle {
+  background: transparent;
+  border: 1px solid var(--hairline-strong);
+  color: var(--text-tertiary);
+}
+
+.knote-repo-tag.is-warn {
+  background: rgba(255, 149, 0, 0.14);
+  color: var(--semantic-orange);
+}
+
+.knote-rail-focus-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.knote-rail-focus-chip {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-secondary);
+  background: var(--bg-canvas);
+  border: 1px solid var(--hairline);
+  border-radius: 5px;
+  padding: 1px 5px;
+}
+
+.knote-space-sheet-card {
+  width: min(680px, calc(100vw - 32px));
+  max-height: calc(100vh - 36px);
+  display: flex;
+  flex-direction: column;
+}
+
+.knote-space-sheet-card .knote-modal-header {
+  padding: 13px 18px;
+}
+
+.knote-space-sheet-card .knote-modal-footer {
+  padding: 10px 18px;
+}
+
+.knote-space-sheet-card .knote-modal-body {
+  overflow-y: auto;
+}
+
+.knote-space-sheet-card .knote-modal-body > * {
+  flex-shrink: 0;
+}
+
+.knote-space-dir-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--hairline);
+  flex-shrink: 0;
+}
+
+.knote-space-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.knote-space-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.knote-space-empty-repos {
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--hairline-strong);
+  font-size: 12px;
+  color: var(--text-tertiary);
+  text-align: center;
+}
+
+.knote-space-repo-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.knote-space-repo-row {
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.knote-space-repo-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.knote-space-repo-title-wrap {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.knote-space-repo-egress {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.knote-space-repo-edit {
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+}
+
+.knote-space-add-box {
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--hairline);
+}
+
+.knote-form-feedback.is-ok {
+  color: var(--semantic-green);
+  background: rgba(52, 199, 89, 0.12);
+}

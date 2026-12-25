@@ -292,6 +292,10 @@ pub enum ProposalOp {
         #[serde(default)]
         base_sha256: Option<String>,
         project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vault_dir: Option<String>,
         repo_path: PathBuf,
         #[serde(default)]
         allow_source_egress: bool,

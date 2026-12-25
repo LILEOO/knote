@@ -6,15 +6,15 @@ use std::sync::{Arc, Mutex};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use knote_core::{
-    AccessMode, AgentProposalBadge, AgentSession, AgentSessionSummary, ApproveResult, CallerRole,
-    CaptureJob, CaptureMode, CoreApp, CoreError, CoreErrorPayload, CoreEvent, CreateProposalReq,
-    GitSummary, GitignoreStatus, GlossaryEntry, ImportResult, ImportTranscriptReq, IndexStatus,
-    KeychainSecretStore, LinkGraph, LlmProviderKind, LlmStatus, MemsearchConfig, MoveOpResult,
-    NoteDocument, PermissionStatus, ProjectManifest, Proposal, ProposalStatus, RecordingSession,
-    RecordingState, RecordingStatus, ReindexResult, RelatedNoteHit, RepoFileContent, RepoTreeEntry,
-    RuntimeHandle, SearchHit, SearchMode, SleepRunReport, SleepState, SleepTrigger,
-    TranscriptPreview, TrashOpResult, TreeEntry, UpdateSleepConfigReq, UpsertProjectBindingReq,
-    UpsertSpaceReq, WatcherHandle,
+    AccessMode, AgentProposalBadge, AgentSession, AgentSessionSummary, ApproveResult, BindRepoReq,
+    CallerRole, CaptureJob, CaptureMode, CoreApp, CoreError, CoreErrorPayload, CoreEvent,
+    CreateProposalReq, GitSummary, GitignoreStatus, GlossaryEntry, ImportResult,
+    ImportTranscriptReq, IndexStatus, KeychainSecretStore, LinkGraph, LlmProviderKind, LlmStatus,
+    MemsearchConfig, MoveOpResult, NoteDocument, PermissionStatus, ProjectManifest, Proposal,
+    ProposalStatus, RecordingSession, RecordingState, RecordingStatus, ReindexResult,
+    RelatedNoteHit, RepoFileContent, RepoTreeEntry, RuntimeHandle, SearchHit, SearchMode,
+    SleepRunReport, SleepState, SleepTrigger, TranscriptPreview, TrashOpResult, TreeEntry,
+    UpdateSleepConfigReq, UpsertProjectBindingReq, UpsertSpaceReq, WatcherHandle,
 };
 use serde::Serialize;
 use tauri::{Emitter, Manager, RunEvent, State};
@@ -637,6 +637,51 @@ async fn space_remove(
 }
 
 #[tauri::command]
+async fn space_bind_repo(
+    state: State<'_, AppState>,
+    req: BindRepoReq,
+) -> Result<ProjectManifest, CoreErrorPayload> {
+    let projects = state.core.projects().clone();
+    tauri::async_runtime::spawn_blocking(move || projects.bind_repo(CallerRole::HumanUI, req))
+        .await
+        .map_err(|e| CoreError::Internal(format!("space_bind_repo task failed: {e}")).to_payload())?
+        .map_err(|e| e.to_payload())
+}
+
+#[tauri::command]
+async fn space_unbind_repo(
+    state: State<'_, AppState>,
+    space_id: String,
+    repo_id: String,
+) -> Result<ProjectManifest, CoreErrorPayload> {
+    let projects = state.core.projects().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        projects.unbind_repo(CallerRole::HumanUI, &space_id, &repo_id)
+    })
+    .await
+    .map_err(|e| CoreError::Internal(format!("space_unbind_repo task failed: {e}")).to_payload())?
+    .map_err(|e| e.to_payload())
+}
+
+#[tauri::command]
+async fn space_set_embedded_code_dir(
+    state: State<'_, AppState>,
+    space_id: String,
+    rel_dir: String,
+    enabled: bool,
+) -> Result<ProjectManifest, CoreErrorPayload> {
+    let projects = state.core.projects().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        projects.set_embedded_code_dir(CallerRole::HumanUI, &space_id, &rel_dir, enabled)
+    })
+    .await
+    .map_err(|e| {
+        CoreError::Internal(format!("space_set_embedded_code_dir task failed: {e}")).to_payload()
+    })?
+    .map_err(|e| e.to_payload())
+}
+
+#[tauri::command]
 async fn project_upsert_binding(
     state: State<'_, AppState>,
     req: UpsertProjectBindingReq,
@@ -654,45 +699,54 @@ async fn project_upsert_binding(
 async fn project_git_summary(
     state: State<'_, AppState>,
     id: String,
+    repo_id: Option<String>,
     since: Option<String>,
 ) -> Result<GitSummary, CoreErrorPayload> {
     let projects = state.core.projects().clone();
-    tauri::async_runtime::spawn_blocking(move || projects.git_summary(&id, since.as_deref()))
-        .await
-        .map_err(|e| {
-            CoreError::Internal(format!("project_git_summary task failed: {e}")).to_payload()
-        })?
-        .map_err(|e| e.to_payload())
+    tauri::async_runtime::spawn_blocking(move || {
+        projects.git_summary(&id, repo_id.as_deref(), since.as_deref())
+    })
+    .await
+    .map_err(|e| {
+        CoreError::Internal(format!("project_git_summary task failed: {e}")).to_payload()
+    })?
+    .map_err(|e| e.to_payload())
 }
 
 #[tauri::command]
 async fn project_list_repo_tree(
     state: State<'_, AppState>,
     id: String,
+    repo_id: Option<String>,
     dir: Option<String>,
 ) -> Result<Vec<RepoTreeEntry>, CoreErrorPayload> {
     let projects = state.core.projects().clone();
-    tauri::async_runtime::spawn_blocking(move || projects.list_repo_tree(&id, dir.as_deref()))
-        .await
-        .map_err(|e| {
-            CoreError::Internal(format!("project_list_repo_tree task failed: {e}")).to_payload()
-        })?
-        .map_err(|e| e.to_payload())
+    tauri::async_runtime::spawn_blocking(move || {
+        projects.list_repo_tree(&id, repo_id.as_deref(), dir.as_deref())
+    })
+    .await
+    .map_err(|e| {
+        CoreError::Internal(format!("project_list_repo_tree task failed: {e}")).to_payload()
+    })?
+    .map_err(|e| e.to_payload())
 }
 
 #[tauri::command]
 async fn project_read_repo_file(
     state: State<'_, AppState>,
     id: String,
+    repo_id: Option<String>,
     path: String,
 ) -> Result<RepoFileContent, CoreErrorPayload> {
     let projects = state.core.projects().clone();
-    tauri::async_runtime::spawn_blocking(move || projects.read_repo_file(&id, &path))
-        .await
-        .map_err(|e| {
-            CoreError::Internal(format!("project_read_repo_file task failed: {e}")).to_payload()
-        })?
-        .map_err(|e| e.to_payload())
+    tauri::async_runtime::spawn_blocking(move || {
+        projects.read_repo_file(&id, repo_id.as_deref(), &path)
+    })
+    .await
+    .map_err(|e| {
+        CoreError::Internal(format!("project_read_repo_file task failed: {e}")).to_payload()
+    })?
+    .map_err(|e| e.to_payload())
 }
 
 #[tauri::command]
@@ -1113,6 +1167,9 @@ pub fn run() {
             project_get,
             space_upsert,
             space_remove,
+            space_bind_repo,
+            space_unbind_repo,
+            space_set_embedded_code_dir,
             project_upsert_binding,
             project_git_summary,
             project_list_repo_tree,

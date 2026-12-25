@@ -21,6 +21,7 @@ export interface NoteDocument {
   content: string;
   sha256: string;
   readonly_protected: boolean;
+  in_embedded_repo?: boolean;
 }
 
 export interface MoveOpResult {
@@ -286,6 +287,8 @@ export type ProposalOp =
       kind: 'project_bind';
       base_sha256?: string | null;
       project_id: string;
+      repo_id?: string | null;
+      vault_dir?: string | null;
       repo_path: string;
       allow_source_egress: boolean;
     };
@@ -336,9 +339,19 @@ export interface CreateProposalReq {
   source_refs?: SourceRef[];
 }
 
-export type RepoStatus = 'connected' | 'missing' | 'not_git_repo' | 'unbound';
+export type RepoStatus = 'connected' | 'directory_connected' | 'missing' | 'unbound';
 export type RepoKind = 'external' | 'embedded';
 export type SpaceDirStatus = 'ok' | 'missing';
+
+export interface BindRepoReq {
+  space_id: string;
+  repo_id?: string | null;
+  kind?: RepoKind | null;
+  path: string;
+  label?: string | null;
+  allow_source_egress: boolean;
+  focus_paths?: string[] | null;
+}
 
 export interface RepoManifest {
   id: string;
@@ -388,6 +401,7 @@ export interface GitCommitSummary {
 
 export interface GitSummary {
   project_id: string;
+  repo_id?: string | null;
   repo_status: RepoStatus;
   branch?: string | null;
   commits: GitCommitSummary[];
@@ -403,6 +417,7 @@ export interface RepoTreeEntry {
 
 export interface RepoFileContent {
   project_id: string;
+  repo_id?: string | null;
   path: string;
   content: string;
   sha256: string;
@@ -1226,6 +1241,47 @@ export const coreClient = {
     });
   },
 
+  async bindRepo(req: BindRepoReq): Promise<ProjectManifest> {
+    if (isTauriRuntime()) {
+      return invokeCore<ProjectManifest>('space_bind_repo', { req });
+    }
+    return httpRequest<ProjectManifest>('/api/v1/spaces/repos/bind', {
+      method: 'POST',
+      headers: { 'X-Knote-Caller': 'human' },
+      body: JSON.stringify(req),
+    });
+  },
+
+  async unbindRepo(spaceId: string, repoId: string): Promise<ProjectManifest> {
+    if (isTauriRuntime()) {
+      return invokeCore<ProjectManifest>('space_unbind_repo', { spaceId, repoId });
+    }
+    return httpRequest<ProjectManifest>('/api/v1/spaces/repos/unbind', {
+      method: 'POST',
+      headers: { 'X-Knote-Caller': 'human' },
+      body: JSON.stringify({ space_id: spaceId, repo_id: repoId }),
+    });
+  },
+
+  async setEmbeddedCodeDir(
+    spaceId: string,
+    relDir: string,
+    enabled: boolean,
+  ): Promise<ProjectManifest> {
+    if (isTauriRuntime()) {
+      return invokeCore<ProjectManifest>('space_set_embedded_code_dir', {
+        spaceId,
+        relDir,
+        enabled,
+      });
+    }
+    return httpRequest<ProjectManifest>('/api/v1/spaces/embedded-code-dir', {
+      method: 'POST',
+      headers: { 'X-Knote-Caller': 'human' },
+      body: JSON.stringify({ space_id: spaceId, rel_dir: relDir, enabled }),
+    });
+  },
+
   async upsertProjectBinding(req: UpsertProjectBindingReq): Promise<ProjectManifest> {
     if (isTauriRuntime()) {
       return invokeCore<ProjectManifest>('project_upsert_binding', { req });
@@ -1247,33 +1303,53 @@ export const coreClient = {
     );
   },
 
-  async getProjectGitSummary(id: string, since?: string): Promise<GitSummary> {
+  async getProjectGitSummary(id: string, since?: string, repoId?: string): Promise<GitSummary> {
     if (isTauriRuntime()) {
-      return invokeCore<GitSummary>('project_git_summary', { id, since: since ?? null });
+      return invokeCore<GitSummary>('project_git_summary', {
+        id,
+        repoId: repoId ?? null,
+        since: since ?? null,
+      });
     }
-    const qs = since ? `?since=${encodeURIComponent(since)}` : '';
+    const params = new URLSearchParams();
+    if (repoId) params.set('repo_id', repoId);
+    if (since) params.set('since', since);
+    const qs = params.toString() ? `?${params.toString()}` : '';
     return httpRequest<GitSummary>(
       `/api/v1/projects/${encodeURIComponent(id)}/git-summary${qs}`,
     );
   },
 
-  async listRepoTree(id: string, dir?: string): Promise<RepoTreeEntry[]> {
+  async listRepoTree(id: string, dir?: string, repoId?: string): Promise<RepoTreeEntry[]> {
     if (isTauriRuntime()) {
-      return invokeCore<RepoTreeEntry[]>('project_list_repo_tree', { id, dir: dir ?? null });
+      return invokeCore<RepoTreeEntry[]>('project_list_repo_tree', {
+        id,
+        repoId: repoId ?? null,
+        dir: dir ?? null,
+      });
     }
-    const qs = dir ? `?dir=${encodeURIComponent(dir)}` : '';
+    const params = new URLSearchParams();
+    if (repoId) params.set('repo_id', repoId);
+    if (dir) params.set('dir', dir);
+    const qs = params.toString() ? `?${params.toString()}` : '';
     const res = await httpRequest<{ entries: RepoTreeEntry[] }>(
       `/api/v1/projects/${encodeURIComponent(id)}/repo-tree${qs}`,
     );
     return res.entries;
   },
 
-  async readRepoFile(id: string, path: string): Promise<RepoFileContent> {
+  async readRepoFile(id: string, path: string, repoId?: string): Promise<RepoFileContent> {
     if (isTauriRuntime()) {
-      return invokeCore<RepoFileContent>('project_read_repo_file', { id, path });
+      return invokeCore<RepoFileContent>('project_read_repo_file', {
+        id,
+        repoId: repoId ?? null,
+        path,
+      });
     }
+    const params = new URLSearchParams({ path });
+    if (repoId) params.set('repo_id', repoId);
     return httpRequest<RepoFileContent>(
-      `/api/v1/projects/${encodeURIComponent(id)}/repo-file?path=${encodeURIComponent(path)}`,
+      `/api/v1/projects/${encodeURIComponent(id)}/repo-file?${params.toString()}`,
     );
   },
 

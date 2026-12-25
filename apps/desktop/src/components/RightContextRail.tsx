@@ -7,6 +7,8 @@ import {
   FolderGit2,
   GitBranch,
   GitCommitHorizontal,
+  HardDrive,
+  Plus,
   Settings2,
   Shield,
   ShieldCheck,
@@ -17,6 +19,7 @@ import {
   type GitSummary,
   type ProjectManifest,
   type RelatedNoteHit,
+  type RepoManifest,
   type TreeEntry,
 } from '../lib/coreClient';
 import { BacklinksPanel } from './BacklinksPanel';
@@ -31,12 +34,16 @@ interface RightContextRailProps {
   activeSha256: string | null;
   refreshLinksTick: number;
   project: ProjectManifest | null;
-  gitSummary: GitSummary | null;
+  gitSummaries: Record<string, GitSummary>;
   loadingGit: boolean;
-  togglingEgress: boolean;
+  togglingRepoId: string | null;
   onOpenNote: (path: string, opts?: { split?: boolean }) => void;
   onOpenProjectSettings: (project: ProjectManifest | null) => void;
-  onToggleSourceEgress: (project: ProjectManifest, nextAllow: boolean) => void;
+  onToggleRepoEgress: (
+    project: ProjectManifest,
+    repo: RepoManifest,
+    nextAllow: boolean,
+  ) => void;
   onOpenProposal: (proposalId: string) => void;
   onOpenSettings: () => void;
   onProposalCreated: () => void;
@@ -59,12 +66,12 @@ export function RightContextRail({
   activeSha256,
   refreshLinksTick,
   project,
-  gitSummary,
+  gitSummaries,
   loadingGit,
-  togglingEgress,
+  togglingRepoId,
   onOpenNote,
   onOpenProjectSettings,
-  onToggleSourceEgress,
+  onToggleRepoEgress,
   onOpenProposal,
   onOpenSettings,
   onProposalCreated,
@@ -133,8 +140,8 @@ export function RightContextRail({
           <button
             type="button"
             className="knote-btn knote-btn-icon"
-            title={`配置 ${project.display_name} 项目绑定`}
-            aria-label="项目设置"
+            title={`配置 ${project.display_name} 沉淀空间与代码仓`}
+            aria-label="空间设置"
             data-testid="context-project-settings-btn"
             onClick={() => onOpenProjectSettings(project)}
           >
@@ -154,11 +161,11 @@ export function RightContextRail({
           />
         ) : (
           <>
-            {/* 1. Same-project siblings */}
+            {/* 1. Same-space siblings */}
             {project && (
-              <section className="knote-rail-section" aria-label="同项目原件">
+              <section className="knote-rail-section" aria-label="同空间原件">
                 <div className="knote-rail-section-header">
-                  <span>同项目原件</span>
+                  <span>同空间原件</span>
                   <span className="knote-rail-count">
                     {project.doc_count + project.audio_count}
                   </span>
@@ -171,7 +178,7 @@ export function RightContextRail({
                     <span className="knote-rail-count">{project.doc_count} 篇</span>
                   </div>
                   {siblingDocs.length === 0 && project.audio_files.length === 0 ? (
-                    <div className="knote-rail-empty">当前项目暂无其他关联原件</div>
+                    <div className="knote-rail-empty">当前空间暂无其他关联原件</div>
                   ) : (
                     <div className="knote-rail-list">
                       {siblingDocs.map((docPath) => (
@@ -182,7 +189,11 @@ export function RightContextRail({
                           onClick={(e) => onOpenNote(docPath, { split: e.metaKey || e.altKey })}
                           title={docPath}
                         >
-                          <FileText size={13} strokeWidth={1.75} style={{ flexShrink: 0, color: 'var(--text-secondary)' }} />
+                          <FileText
+                            size={13}
+                            strokeWidth={1.75}
+                            style={{ flexShrink: 0, color: 'var(--text-secondary)' }}
+                          />
                           <span className="knote-ellipsis">{fileTitle(docPath)}</span>
                         </button>
                       ))}
@@ -192,7 +203,11 @@ export function RightContextRail({
                           className="knote-rail-item is-static"
                           title={audioPath}
                         >
-                          <FileAudio size={13} strokeWidth={1.75} style={{ flexShrink: 0, color: 'var(--semantic-red)' }} />
+                          <FileAudio
+                            size={13}
+                            strokeWidth={1.75}
+                            style={{ flexShrink: 0, color: 'var(--semantic-red)' }}
+                          />
                           <span className="knote-ellipsis">{audioPath.split('/').pop()}</span>
                         </div>
                       ))}
@@ -202,22 +217,13 @@ export function RightContextRail({
               </section>
             )}
 
-            {/* 2. Bound Read-Only External Code Repo */}
-            <section className="knote-rail-section" aria-label="关联外部代码仓">
-              <div className="knote-rail-section-header">
-                <span>代码仓（只读）</span>
-                {project?.repo_status === 'connected' && (
-                  <span className="knote-rail-meta-pill">只读</span>
-                )}
+            {/* 2. Unified 0..N External & Embedded Code Repos */}
+            {!project ? (
+              <div className="knote-rail-plain-hint" data-testid="context-normal-hint">
+                当前在普通文件夹，右键文件夹可设为 ★沉淀空间
               </div>
-
-              {!project ? (
-                <div className="knote-rail-card">
-                  <div className="knote-rail-empty">
-                    当前在普通文件夹，右键文件夹可设为 ★沉淀空间
-                  </div>
-                </div>
-              ) : project.dir_status === 'missing' ? (
+            ) : project.dir_status === 'missing' ? (
+              <section className="knote-rail-section" aria-label="沉淀空间状态">
                 <div className="knote-rail-card knote-rail-card-warn" data-testid="context-space-missing">
                   <div className="knote-rail-warn-head">
                     <AlertTriangle size={14} style={{ color: 'var(--semantic-orange)', flexShrink: 0 }} />
@@ -227,122 +233,186 @@ export function RightContextRail({
                     {project.vault_dir}
                   </div>
                 </div>
-              ) : project.repo_status === 'connected' && project.repo_path ? (
-                <div className="knote-rail-card" data-testid="context-repo-card">
-                  <div className="knote-rail-repo-top">
-                    <div className="knote-rail-repo-name">
-                      <FolderGit2 size={14} strokeWidth={1.85} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-                      <span className="knote-ellipsis" title={project.repo_path}>
-                        {repoBaseName(project.repo_path)}
-                      </span>
-                    </div>
-                    {gitSummary?.branch && (
-                      <span className="knote-pill" data-testid="context-repo-branch">
-                        <GitBranch size={10} />
-                        {gitSummary.branch}
-                      </span>
-                    )}
-                  </div>
+              </section>
+            ) : (
+              <section className="knote-rail-section" aria-label="关联代码仓">
+                <div className="knote-rail-section-header">
+                  <span>
+                    代码仓{project.repos.length > 0 ? `（${project.repos.length}）` : ''}
+                  </span>
+                  <button
+                    type="button"
+                    className="knote-rail-inline-add"
+                    data-testid="context-add-repo-btn"
+                    onClick={() => onOpenProjectSettings(project)}
+                  >
+                    <Plus size={11} strokeWidth={2.2} />
+                    <span>关联代码仓</span>
+                  </button>
+                </div>
 
-                  {/* Explicit Apple Pill Toggle for Source Egress */}
-                  <div className="knote-rail-egress-row">
-                    <button
-                      type="button"
-                      className={`knote-egress-pill${project.allow_source_egress ? ' is-on' : ''}`}
-                      data-testid="egress-toggle-btn"
-                      role="switch"
-                      aria-checked={project.allow_source_egress}
-                      disabled={togglingEgress}
-                      onClick={() => onToggleSourceEgress(project, !project.allow_source_egress)}
-                    >
-                      {project.allow_source_egress ? (
-                        <ShieldCheck size={12} strokeWidth={2.1} />
-                      ) : (
-                        <Shield size={12} strokeWidth={2.1} />
-                      )}
-                      <span>
-                        源码出站: {project.allow_source_egress ? '开' : '关'}
-                      </span>
-                      <span className="knote-egress-dot" aria-hidden="true" />
-                    </button>
+                {project.repos.length === 0 ? (
+                  <div className="knote-rail-plain-hint" data-testid="context-repo-empty">
+                    尚未关联代码仓（纯文档空间）
                   </div>
-                  <div className="knote-rail-egress-hint">
-                    {project.allow_source_egress
-                      ? '已按项目授权向云端 Agent 提供源码与 Diff'
-                      : '默认 metadata_only：仅允许分支、提交摘要与目录结构'}
-                  </div>
+                ) : (
+                  <div className="knote-rail-repo-stack" data-testid="context-repo-list">
+                    {project.repos.map((repo) => {
+                      const summary = gitSummaries[repo.id];
+                      const isEmbedded = repo.kind === 'embedded';
+                      const isMissing = repo.repo_status === 'missing';
+                      const isDirOnly = repo.repo_status === 'directory_connected';
+                      const isToggling = togglingRepoId === repo.id;
+                      const displayLabel = repo.label || repoBaseName(repo.path);
+                      const typeBadge = isMissing ? '失效' : isDirOnly ? '目录' : 'Git';
 
-                  <div className="knote-rail-commits" data-testid="context-repo-commits">
-                    {loadingGit ? (
-                      <div className="knote-rail-empty">正在读取提交记录…</div>
-                    ) : !gitSummary || gitSummary.commits.length === 0 ? (
-                      <div className="knote-rail-empty">暂无 Git 提交记录</div>
-                    ) : (
-                      gitSummary.commits.slice(0, 6).map((c) => (
-                        <div key={c.hash} className="knote-rail-commit-row">
-                          <div className="knote-rail-commit-title">
-                            <GitCommitHorizontal
-                              size={12}
-                              strokeWidth={2}
-                              style={{ flexShrink: 0, color: 'var(--text-tertiary)', marginTop: 2 }}
-                            />
-                            <span className="knote-rail-commit-subject">{c.subject}</span>
+                      return (
+                        <div
+                          key={`${repo.kind}-${repo.id}`}
+                          className={`knote-rail-card${isMissing ? ' knote-rail-card-warn' : ''}`}
+                          data-testid={`context-repo-card-${repo.id}`}
+                        >
+                          <div className="knote-rail-repo-top">
+                            <div className="knote-rail-repo-name">
+                              {isMissing ? (
+                                <AlertTriangle
+                                  size={14}
+                                  style={{ color: 'var(--semantic-orange)', flexShrink: 0 }}
+                                />
+                              ) : isEmbedded ? (
+                                <HardDrive
+                                  size={13.5}
+                                  strokeWidth={1.85}
+                                  style={{ color: 'var(--accent)', flexShrink: 0 }}
+                                />
+                              ) : (
+                                <FolderGit2
+                                  size={14}
+                                  strokeWidth={1.85}
+                                  style={{ color: 'var(--accent)', flexShrink: 0 }}
+                                />
+                              )}
+                              <span className="knote-ellipsis" title={repo.path}>
+                                {displayLabel}
+                              </span>
+                            </div>
+                            {!isMissing && summary?.branch && (
+                              <span className="knote-pill" data-testid={`context-repo-branch-${repo.id}`}>
+                                <GitBranch size={10} />
+                                {summary.branch}
+                              </span>
+                            )}
                           </div>
-                          <div className="knote-rail-commit-meta">
-                            <code>{c.short_hash}</code>
-                            <span>{c.date}</span>
+
+                          <div className="knote-rail-tag-row">
+                            <span className={`knote-repo-tag ${isEmbedded ? 'is-embedded' : 'is-external'}`}>
+                              {isEmbedded ? '本地内置' : '外部只读'}
+                            </span>
+                            <span className={`knote-repo-tag ${isMissing ? 'is-warn' : 'is-muted'}`}>
+                              {typeBadge}
+                            </span>
+                            {repo.auto_detected && (
+                              <span className="knote-repo-tag is-subtle">自动识别</span>
+                            )}
                           </div>
+
+                          {isMissing ? (
+                            <div style={{ marginTop: 6 }}>
+                              <div className="knote-rail-path-muted knote-ellipsis" title={repo.path}>
+                                {repo.path}
+                              </div>
+                              <p className="knote-rail-muted" style={{ margin: '4px 0 8px' }}>
+                                代码仓路径已失效，Vault 文档读写不受影响。
+                              </p>
+                              <button
+                                type="button"
+                                className="knote-btn knote-btn-surface"
+                                onClick={() => onOpenProjectSettings(project)}
+                              >
+                                管理关联
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <div className="knote-rail-egress-row">
+                                <button
+                                  type="button"
+                                  className={`knote-egress-pill${repo.allow_source_egress ? ' is-on' : ''}`}
+                                  data-testid={`egress-toggle-btn-${repo.id}`}
+                                  role="switch"
+                                  aria-checked={repo.allow_source_egress}
+                                  aria-label={`${displayLabel} 源码出站`}
+                                  disabled={isToggling}
+                                  onClick={() =>
+                                    onToggleRepoEgress(project, repo, !repo.allow_source_egress)
+                                  }
+                                >
+                                  {repo.allow_source_egress ? (
+                                    <ShieldCheck size={12} strokeWidth={2.1} />
+                                  ) : (
+                                    <Shield size={12} strokeWidth={2.1} />
+                                  )}
+                                  <span>源码出站: {repo.allow_source_egress ? '开' : '关'}</span>
+                                  <span className="knote-egress-dot" aria-hidden="true" />
+                                </button>
+                              </div>
+
+                              {repo.focus_paths && repo.focus_paths.length > 0 && (
+                                <div className="knote-rail-focus-row">
+                                  {repo.focus_paths.slice(0, 3).map((fp) => (
+                                    <code key={fp} className="knote-rail-focus-chip" title={fp}>
+                                      {fp}
+                                    </code>
+                                  ))}
+                                </div>
+                              )}
+
+                              {isDirOnly ? (
+                                <div className="knote-rail-egress-hint">
+                                  非 Git 代码目录（按 .gitignore 与构建产物规则过滤）
+                                </div>
+                              ) : (
+                                <div
+                                  className="knote-rail-commits"
+                                  data-testid={`context-repo-commits-${repo.id}`}
+                                >
+                                  {loadingGit && !summary ? (
+                                    <div className="knote-rail-empty">正在读取提交记录…</div>
+                                  ) : !summary || summary.commits.length === 0 ? (
+                                    <div className="knote-rail-empty">暂无 Git 提交记录</div>
+                                  ) : (
+                                    summary.commits.slice(0, 4).map((c) => (
+                                      <div key={c.hash} className="knote-rail-commit-row">
+                                        <div className="knote-rail-commit-title">
+                                          <GitCommitHorizontal
+                                            size={12}
+                                            strokeWidth={2}
+                                            style={{
+                                              flexShrink: 0,
+                                              color: 'var(--text-tertiary)',
+                                              marginTop: 2,
+                                            }}
+                                          />
+                                          <span className="knote-rail-commit-subject">{c.subject}</span>
+                                        </div>
+                                        <div className="knote-rail-commit-meta">
+                                          <code>{c.short_hash}</code>
+                                          <span>{c.date}</span>
+                                        </div>
+                                      </div>
+                                    ))
+                                  )}
+                                </div>
+                              )}
+                            </>
+                          )}
                         </div>
-                      ))
-                    )}
+                      );
+                    })}
                   </div>
-                </div>
-              ) : project.repo_status === 'missing' ? (
-                <div className="knote-rail-card knote-rail-card-warn" data-testid="context-repo-missing">
-                  <div className="knote-rail-warn-head">
-                    <AlertTriangle size={14} style={{ color: 'var(--semantic-orange)', flexShrink: 0 }} />
-                    <span>代码仓路径已失效</span>
-                  </div>
-                  <div className="knote-rail-path-muted knote-ellipsis" title={project.repo_path ?? ''}>
-                    {project.repo_path}
-                  </div>
-                  <p className="knote-rail-muted" style={{ margin: '4px 0 8px' }}>
-                    Vault 文档与录音读写完全正常，可随时重新绑定新目录。
-                  </p>
-                  <button
-                    type="button"
-                    className="knote-btn knote-btn-surface"
-                    onClick={() => onOpenProjectSettings(project)}
-                  >
-                    重新绑定
-                  </button>
-                </div>
-              ) : project.repo_status === 'not_git_repo' ? (
-                <div className="knote-rail-card" data-testid="context-repo-not-git">
-                  <div className="knote-rail-empty">已绑定目录不是有效的 Git 仓库</div>
-                  <button
-                    type="button"
-                    className="knote-btn knote-btn-surface"
-                    style={{ marginTop: 6 }}
-                    onClick={() => onOpenProjectSettings(project)}
-                  >
-                    重新选择
-                  </button>
-                </div>
-              ) : (
-                <div className="knote-rail-card" data-testid="context-repo-unbound">
-                  <div className="knote-rail-empty">尚未绑定外部代码仓（不把源码迁入 Vault）</div>
-                  <button
-                    type="button"
-                    className="knote-btn knote-btn-surface"
-                    style={{ marginTop: 8 }}
-                    onClick={() => onOpenProjectSettings(project)}
-                  >
-                    + 绑定只读代码仓
-                  </button>
-                </div>
-              )}
-            </section>
+                )}
+              </section>
+            )}
 
             {/* 3. Wiki Link Status */}
             {project && (
@@ -365,11 +435,15 @@ export function RightContextRail({
                       disabled={!project.wiki_exists}
                       onClick={() => project.wiki_page && onOpenNote(project.wiki_page)}
                     >
-                      <BookOpen size={13} strokeWidth={1.8} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                      <BookOpen
+                        size={13}
+                        strokeWidth={1.8}
+                        style={{ color: 'var(--accent)', flexShrink: 0 }}
+                      />
                       <span className="knote-ellipsis">{project.wiki_page}</span>
                     </button>
                   ) : (
-                    <div className="knote-rail-empty">未指定项目 Wiki 汇总页</div>
+                    <div className="knote-rail-empty">未指定空间 Wiki 汇总页</div>
                   )}
                 </div>
               </section>
@@ -377,7 +451,11 @@ export function RightContextRail({
 
             {/* 4. Semantic / Related Notes */}
             {activePath && relatedHits.length > 0 && (
-              <section className="knote-rail-section" aria-label="语义相关笔记" data-testid="context-related-section">
+              <section
+                className="knote-rail-section"
+                aria-label="语义相关笔记"
+                data-testid="context-related-section"
+              >
                 <div className="knote-rail-section-header">
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                     <Sparkles size={11} style={{ color: 'var(--accent)' }} />

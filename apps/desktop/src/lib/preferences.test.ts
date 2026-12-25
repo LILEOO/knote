@@ -4,16 +4,18 @@ import {
   DEFAULT_EDITOR_PREFERENCES,
   applyPreferencesToDom,
   collapseBreadcrumbSegments,
+  collectAllowedCaptureDirs,
   findEmbeddedRepoForPath,
   loadPreferences,
   parseMarkdownHeadings,
+  resolveCaptureCurrentDir,
   resolveEffectiveTheme,
   savePreferences,
   shouldAutoAttachAgentContext,
   shouldSuppressAutoSave,
   type StorageLike,
 } from './preferences.ts';
-import type { ProjectManifest } from './coreClient.ts';
+import type { ProjectManifest, TreeEntry } from './coreClient.ts';
 
 function makeStorage(initial: Record<string, string> = {}): StorageLike & { data: Record<string, string> } {
   const data: Record<string, string> = { ...initial };
@@ -358,4 +360,115 @@ test('collapseBreadcrumbSegments keeps up to 3 segments and collapses middle whe
     assert.equal(deep[3].fullPath, '根目录/二级/三级/四级/方案.md');
     assert.equal(deep[3].isLast, true);
   }
+});
+
+test('collectAllowedCaptureDirs and resolveCaptureCurrentDir filter protected, archive, wiki, .agent-kb, and embedded repos', () => {
+  const entries: TreeEntry[] = [
+    {
+      name: '星辰平台',
+      path: '星辰平台',
+      kind: 'dir',
+      children: [
+        { name: '会议记录', path: '星辰平台/会议记录', kind: 'dir', children: [] },
+        {
+          name: 'app-repo',
+          path: '星辰平台/app-repo',
+          kind: 'dir',
+          children: [{ name: 'src', path: '星辰平台/app-repo/src', kind: 'dir', children: [] }],
+        },
+      ],
+    },
+    {
+      name: '机密草稿',
+      path: '机密草稿',
+      kind: 'dir',
+      readonly_protected: true,
+      children: [{ name: 'sub', path: '机密草稿/sub', kind: 'dir', children: [] }],
+    },
+    {
+      name: '归档',
+      path: '归档',
+      kind: 'dir',
+      children: [{ name: '2025', path: '归档/2025', kind: 'dir', children: [] }],
+    },
+    { name: 'wiki', path: 'wiki', kind: 'dir', children: [] },
+    { name: '.agent-kb', path: '.agent-kb', kind: 'dir', children: [] },
+    { name: 'notes', path: 'notes', kind: 'dir', children: [] },
+    { name: 'private', path: 'private', kind: 'dir', children: [] },
+  ];
+  const projects = [
+    makeSpace({
+      repos: [
+        {
+          id: 'app-repo',
+          kind: 'embedded',
+          path: '星辰平台/app-repo',
+          label: 'App Repo',
+          allow_source_egress: false,
+          auto_detected: true,
+          repo_status: 'connected',
+        },
+      ],
+    }),
+  ];
+
+  const allowed = collectAllowedCaptureDirs(entries, projects);
+  assert.deepEqual(allowed, ['星辰平台', '星辰平台/会议记录']);
+
+  assert.equal(
+    resolveCaptureCurrentDir(
+      { path: '星辰平台/会议记录/day1.md', readonly_protected: false, in_embedded_repo: false },
+      allowed,
+    ),
+    '星辰平台/会议记录',
+  );
+  assert.equal(
+    resolveCaptureCurrentDir(
+      { path: '机密草稿/sub/secret.md', readonly_protected: false, in_embedded_repo: false },
+      allowed,
+    ),
+    null,
+  );
+  assert.equal(
+    resolveCaptureCurrentDir(
+      { path: '归档/2025/old.md', readonly_protected: false, in_embedded_repo: false },
+      allowed,
+    ),
+    null,
+  );
+  assert.equal(
+    resolveCaptureCurrentDir(
+      { path: '星辰平台/app-repo/src/index.ts', readonly_protected: false, in_embedded_repo: false },
+      allowed,
+    ),
+    null,
+  );
+  assert.equal(
+    resolveCaptureCurrentDir(
+      { path: 'wiki/index.md', readonly_protected: false, in_embedded_repo: false },
+      allowed,
+    ),
+    null,
+  );
+  assert.equal(
+    resolveCaptureCurrentDir(
+      { path: '.agent-kb/glossary.yaml', readonly_protected: false, in_embedded_repo: false },
+      allowed,
+    ),
+    null,
+  );
+  assert.equal(
+    resolveCaptureCurrentDir(
+      { path: '星辰平台/doc.md', readonly_protected: true, in_embedded_repo: false },
+      allowed,
+    ),
+    null,
+  );
+  assert.equal(
+    resolveCaptureCurrentDir(
+      { path: '星辰平台/doc.md', readonly_protected: false, in_embedded_repo: true },
+      allowed,
+    ),
+    null,
+  );
 });

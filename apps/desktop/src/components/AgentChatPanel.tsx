@@ -285,6 +285,15 @@ export function AgentChatPanel({
   }, [activeNotePath]);
 
   useEffect(() => {
+    return () => {
+      turnSeqRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (prevVaultRef.current !== vaultKey) return;
     saveSessionId(vaultKey, sessionId);
     let cancelled = false;
     void coreClient

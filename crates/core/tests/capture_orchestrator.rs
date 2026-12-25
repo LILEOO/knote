@@ -952,3 +952,85 @@ async fn retry_job_with_unconfigured_provider_preserves_existing_chunk_checkpoin
     assert_eq!(reloaded.chunks, vec![saved_chunk]);
     assert!(reloaded.updated_at_ms > 1);
 }
+
+#[tokio::test]
+async fn capture_orchestrator_blocks_embedded_code_repo_without_orphan_cache() {
+    let tmp = TempDir::new().unwrap();
+    let vault = tmp.path().join("vault");
+    let runtime = tmp.path().join("runtime");
+    let embedded_repo = vault.join("项目甲/app-repo");
+    fs::create_dir_all(embedded_repo.join(".git")).unwrap();
+    fs::create_dir_all(embedded_repo.join("src")).unwrap();
+    fs::write(embedded_repo.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+    let shadow_db = runtime.join("shadow.sqlite");
+    let core = CoreApp::with_runtime(
+        vault.clone(),
+        vec![],
+        vec![],
+        &shadow_db,
+        runtime.clone(),
+        Arc::new(MemorySecretStore::new()),
+    )
+    .unwrap();
+
+    // Register space so EmbeddedRepoIndex discovers 项目甲/app-repo
+    core.projects()
+        .upsert_space(
+            CallerRole::HumanUI,
+            knote_core::UpsertSpaceReq {
+                space_id: Some("space-a".into()),
+                vault_dir: "项目甲".into(),
+                display_name: Some("项目甲".into()),
+                sleep_enabled: Some(true),
+                wiki_page: None,
+            },
+        )
+        .unwrap();
+    assert!(core.embedded_index().is_embedded_repo_path("项目甲/app-repo"));
+
+    let req = ImportTranscriptReq {
+        project_id: "项目甲/app-repo".into(),
+        raw_text: "说话人 1 00:00:01\n这是代码仓里的测试文本。".into(),
+        title: Some("不应写入".into()),
+        apply_glossary: Some(false),
+    };
+
+    // 1. preview_transcript must reject embedded repo path
+    let preview_err = core.capture().preview_transcript(&req);
+    assert!(
+        matches!(preview_err, Err(CoreError::AccessDenied(_))),
+        "expected AccessDenied for preview_transcript inside embedded repo, got {preview_err:?}"
+    );
+
+    // 2. import_transcript must reject BEFORE writing import-cache/
+    let import_err = core.capture().import_transcript(ImportTranscriptReq {
+        project_id: "项目甲/app-repo/src".into(),
+        ..req.clone()
+    });
+    assert!(
+        matches!(import_err, Err(CoreError::AccessDenied(_))),
+        "expected AccessDenied for import_transcript inside embedded repo subdir, got {import_err:?}"
+    );
+    let cache_dir = core.capture().import_cache_dir();
+    if cache_dir.is_dir() {
+        let cached_files: Vec<_> = fs::read_dir(&cache_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            cached_files.is_empty(),
+            "import_transcript left orphan files in import-cache/: {cached_files:?}"
+        );
+    }
+
+    // 3. start_recording must reject embedded repo path before creating audio files
+    let rec_err = core
+        .capture()
+        .start_recording("项目甲/app-repo", CaptureMode::Both)
+        .await;
+    assert!(
+        matches!(rec_err, Err(CoreError::AccessDenied(_))),
+        "expected AccessDenied for start_recording inside embedded repo, got {rec_err:?}"
+    );
+}

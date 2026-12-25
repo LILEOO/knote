@@ -591,3 +591,123 @@ async fn memsearch_global_binary_path_updates_and_clears_propagate_across_vaults
 
     host.shutdown().await;
 }
+
+#[test]
+fn save_pasted_attachment_uses_configured_attachments_dir_and_blocks_agent_kb() {
+    let tmp = TempDir::new().unwrap();
+    let vault = tmp.path().join("vault");
+    fs::create_dir_all(vault.join("项目甲")).unwrap();
+    fs::write(vault.join("项目甲/note.md"), "# Note\n").unwrap();
+
+    let app = CoreApp::new(vault.clone(), vec![], vec![]).unwrap();
+
+    // Custom configured directory with surrounding slashes & backslashes
+    app.settings()
+        .update(
+            CallerRole::HumanUI,
+            VaultSettings {
+                attachments_dir: "/assets\\pasted/".into(),
+                ..VaultSettings::default()
+            },
+        )
+        .unwrap();
+
+    let rel1 = app
+        .vault()
+        .save_pasted_attachment("项目甲/note.md", "shot.png", b"png-bytes-1")
+        .unwrap();
+    assert_eq!(rel1, "assets/pasted/shot.png");
+    assert!(vault.join("assets/pasted/shot.png").exists());
+    assert!(!vault.join("Attachments/shot.png").exists());
+
+    // Collision with different bytes must also persist under configured attachments_dir
+    let rel2 = app
+        .vault()
+        .save_pasted_attachment("项目甲/note.md", "shot.png", b"png-bytes-2")
+        .unwrap();
+    assert!(
+        rel2.starts_with("assets/pasted/shot-"),
+        "expected unique attachment under assets/pasted/, got {rel2}"
+    );
+    assert!(vault.join(&rel2).exists());
+
+    // Hand-edited empty attachments_dir falls back to Attachments/
+    fs::create_dir_all(vault.join(".agent-kb")).unwrap();
+    fs::write(
+        vault.join(".agent-kb/settings.yaml"),
+        "attachments_dir: \"   \"\n",
+    )
+    .unwrap();
+    app.settings().load().unwrap();
+    let fallback_rel = app
+        .vault()
+        .save_pasted_attachment("项目甲/note.md", "fallback.png", b"png-bytes-3")
+        .unwrap();
+    assert_eq!(fallback_rel, "Attachments/fallback.png");
+
+    // Hand-edited .agent-kb attachments_dir MUST be rejected
+    fs::write(
+        vault.join(".agent-kb/settings.yaml"),
+        "attachments_dir: \".agent-kb/injected\"\n",
+    )
+    .unwrap();
+    app.settings().load().unwrap();
+    let denied = app
+        .vault()
+        .save_pasted_attachment("项目甲/note.md", "evil.png", b"evil");
+    assert!(
+        matches!(denied, Err(CoreError::AccessDenied(_))),
+        "expected AccessDenied for .agent-kb attachments_dir, got {denied:?}"
+    );
+    assert!(!vault.join(".agent-kb/injected/evil.png").exists());
+}
+
+#[tokio::test]
+async fn core_host_init_with_options_record_active_false_preserves_prior_active_vault() {
+    let tmp = TempDir::new().unwrap();
+    let base_rt = tmp.path().join("runtime");
+    let vault_a = tmp.path().join("vault-a");
+    let vault_b = tmp.path().join("vault-b");
+    fs::create_dir_all(&vault_a).unwrap();
+    fs::create_dir_all(&vault_b).unwrap();
+
+    let canon_a = fs::canonicalize(&vault_a).unwrap();
+
+    let host_a = CoreHost::init(
+        vault_a.clone(),
+        base_rt.clone(),
+        vec![],
+        vec![],
+        Arc::new(MemorySecretStore::new()),
+    )
+    .await
+    .unwrap();
+    host_a.shutdown().await;
+
+    let store = AppConfigStore::new(base_rt.clone());
+    assert_eq!(
+        store.load().unwrap().active_vault_root.as_deref(),
+        Some(canon_a.to_string_lossy().as_ref())
+    );
+
+    // Launching against vault_b with record_as_active = false MUST preserve vault_a as active
+    let host_b = CoreHost::init_with_options(
+        vault_b.clone(),
+        base_rt.clone(),
+        vec![],
+        vec![],
+        Arc::new(MemorySecretStore::new()),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    host_b.shutdown().await;
+
+    let after = store.load().unwrap();
+    assert_eq!(
+        after.active_vault_root.as_deref(),
+        Some(canon_a.to_string_lossy().as_ref()),
+        "record_as_active=false must preserve prior active_vault_root"
+    );
+}

@@ -256,7 +256,8 @@ impl CoreApp {
             events.clone(),
             runtime_dir.clone(),
             Arc::clone(&secrets),
-        );
+        )
+        .with_embedded_index(Arc::clone(&embedded_index));
         if let Some(bin) = helper_binary {
             capture_svc = capture_svc.with_helper_binary(bin);
         }

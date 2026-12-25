@@ -421,16 +421,19 @@ pub fn vault_runtime_dir(
 fn migrate_legacy_root_entries(base_runtime_dir: &Path, target_dir: &Path) -> CoreResult<()> {
     for name in LEGACY_PER_VAULT_ENTRIES {
         let src = base_runtime_dir.join(name);
-        if !src.exists() {
+        let Ok(meta) = fs::symlink_metadata(&src) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
             continue;
         }
         let dst = target_dir.join(name);
-        if dst.exists() {
+        if fs::symlink_metadata(&dst).is_ok() {
             continue;
         }
         if fs::rename(&src, &dst).is_err() {
             copy_recursive(&src, &dst)?;
-            if src.is_dir() {
+            if meta.file_type().is_dir() {
                 let _ = fs::remove_dir_all(&src);
             } else {
                 let _ = fs::remove_file(&src);
@@ -441,15 +444,22 @@ fn migrate_legacy_root_entries(base_runtime_dir: &Path, target_dir: &Path) -> Co
 }
 
 fn copy_recursive(src: &Path, dst: &Path) -> CoreResult<()> {
-    if src.is_dir() {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.file_type().is_dir() {
         fs::create_dir_all(dst)?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
             let child_src = entry.path();
+            if fs::symlink_metadata(&child_src)?.file_type().is_symlink() {
+                continue;
+            }
             let child_dst = dst.join(entry.file_name());
             copy_recursive(&child_src, &child_dst)?;
         }
-    } else {
+    } else if meta.file_type().is_file() {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -584,5 +594,62 @@ impl AppConfigStore {
         cfg.ui_preferences = ui_preferences;
         self.save_unlocked(&cfg)?;
         Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
+
+    #[test]
+    fn copy_recursive_and_migration_skip_symlinks_safely() {
+        let tmp = TempDir::new().unwrap();
+        let outside_dir = tmp.path().join("outside-secret-dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_secret = outside_dir.join("secret.txt");
+        fs::write(&outside_secret, "DO_NOT_COPY").unwrap();
+
+        let src = tmp.path().join("src-dir");
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::write(src.join("ok.txt"), "safe").unwrap();
+        fs::write(src.join("nested/inner.txt"), "safe-inner").unwrap();
+        symlink(&outside_secret, src.join("link-file.txt")).unwrap();
+        symlink(&outside_dir, src.join("link-dir")).unwrap();
+
+        let dst = tmp.path().join("dst-dir");
+        copy_recursive(&src, &dst).unwrap();
+
+        assert_eq!(fs::read_to_string(dst.join("ok.txt")).unwrap(), "safe");
+        assert_eq!(
+            fs::read_to_string(dst.join("nested/inner.txt")).unwrap(),
+            "safe-inner"
+        );
+        assert!(
+            fs::symlink_metadata(dst.join("link-file.txt")).is_err(),
+            "symlinked file inside src must be skipped"
+        );
+        assert!(
+            fs::symlink_metadata(dst.join("link-dir")).is_err(),
+            "symlinked dir inside src must be skipped"
+        );
+
+        // Root symlink must be skipped cleanly without creating dst
+        let root_link = tmp.path().join("root-link");
+        let root_dst = tmp.path().join("root-dst");
+        symlink(&outside_dir, &root_link).unwrap();
+        copy_recursive(&root_link, &root_dst).unwrap();
+        assert!(fs::symlink_metadata(&root_dst).is_err());
+
+        // migrate_legacy_root_entries must skip a symlinked legacy directory without removing target
+        let base_rt = tmp.path().join("base-rt");
+        let target_rt = tmp.path().join("target-rt");
+        fs::create_dir_all(&base_rt).unwrap();
+        fs::create_dir_all(&target_rt).unwrap();
+        symlink(&outside_dir, base_rt.join("proposals")).unwrap();
+        migrate_legacy_root_entries(&base_rt, &target_rt).unwrap();
+        assert!(fs::symlink_metadata(target_rt.join("proposals")).is_err());
+        assert!(outside_secret.exists());
     }
 }

@@ -390,12 +390,14 @@ async fn run_mcp_stdio(runtime_dir: PathBuf, no_autolaunch: bool) -> Result<(), 
 async fn run_serve(vault: PathBuf, runtime_dir: PathBuf, http_port: u16) -> Result<(), String> {
     let extra_deny = knote_core::parse_env_path_list("KNOTE_EXTRA_DENY_PATHS");
     let extra_protected = knote_core::parse_env_path_list("KNOTE_PROTECTED_PATHS");
-    let host = CoreHost::init(
+    let host = CoreHost::init_with_options(
         vault,
         runtime_dir,
         extra_deny,
         extra_protected,
         Arc::new(MemorySecretStore::new()),
+        None,
+        false,
     )
     .await
     .map_err(|e| e.to_string())?;

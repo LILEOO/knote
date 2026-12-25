@@ -168,6 +168,7 @@ export function RightContextRail({
       <div className="knote-context-scroll" data-tab={tab}>
         {tab === 'agent' ? (
           <AgentChatPanel
+            key={vaultId || vaultName}
             vaultName={vaultName}
             vaultId={vaultId}
             entries={entries}

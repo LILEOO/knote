@@ -24,6 +24,7 @@ use crate::capture::doubao::{
 use crate::capture::slicer::MAX_CHUNK_SEC;
 use crate::error::{CoreError, CoreResult};
 use crate::policy::path_guard::{AccessMode, PathGuard};
+use crate::project::embedded_index::EmbeddedRepoIndex;
 use crate::project::glossary::GlossaryService;
 use crate::secrets::keychain::SecretStore;
 use crate::server::uds::CoreEvent;
@@ -275,6 +276,7 @@ pub struct CaptureOrchestrator {
     runtime_dir: PathBuf,
     secrets: Arc<dyn SecretStore>,
     helper_binary: Option<PathBuf>,
+    embedded_index: Option<Arc<EmbeddedRepoIndex>>,
     asr_factory: Arc<dyn AsrProviderFactory>,
     snapshot: Arc<StdMutex<RecordingSnapshot>>,
     active: Arc<AsyncMutex<Option<ActiveRecording>>>,
@@ -301,6 +303,7 @@ impl CaptureOrchestrator {
             runtime_dir,
             secrets,
             helper_binary: None,
+            embedded_index: None,
             asr_factory,
             snapshot: Arc::new(StdMutex::new(RecordingSnapshot {
                 state: RecordingState::Idle,
@@ -312,6 +315,11 @@ impl CaptureOrchestrator {
 
     pub fn with_helper_binary(mut self, path: PathBuf) -> Self {
         self.helper_binary = Some(path);
+        self
+    }
+
+    pub fn with_embedded_index(mut self, embedded_index: Arc<EmbeddedRepoIndex>) -> Self {
+        self.embedded_index = Some(embedded_index);
         self
     }
 
@@ -378,6 +386,15 @@ impl CaptureOrchestrator {
                 "capture target '{canonical_project}' is restricted"
             )));
         }
+        if self
+            .embedded_index
+            .as_ref()
+            .is_some_and(|idx| idx.is_embedded_repo_path(&canonical_project))
+        {
+            return Err(CoreError::AccessDenied(format!(
+                "capture target '{canonical_project}' is inside an embedded code repository"
+            )));
+        }
 
         let mut file_count = 0usize;
         if abs_dir.is_dir() {
@@ -403,6 +420,15 @@ impl CaptureOrchestrator {
             let sub = format!("{canonical_project}/{AUDIO_SUBFOLDER_NAME}");
             let sub_abs = self.guard.resolve_vault_path(&sub, AccessMode::WriteAgent)?;
             let canonical_sub = self.guard.relative_path(&sub_abs)?;
+            if self
+                .embedded_index
+                .as_ref()
+                .is_some_and(|idx| idx.is_embedded_repo_path(&canonical_sub))
+            {
+                return Err(CoreError::AccessDenied(format!(
+                    "capture target '{canonical_sub}' is inside an embedded code repository"
+                )));
+            }
             Ok(CaptureDirPlacement {
                 dir_rel: canonical_sub,
                 flat: false,

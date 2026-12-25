@@ -912,6 +912,7 @@ test.describe('V0.2 Obsidian Workbench Tracer Bullet', () => {
     fs.writeFileSync(path.join(vaultA, '机密草稿/draft.md'), '# Secret Draft\n');
     fs.writeFileSync(path.join(vaultA, '待整理/raw.md'), '# Raw Item\n');
     fs.writeFileSync(path.join(vaultA, '旧空间/note-a.md'), '# Space A Note\n');
+    fs.writeFileSync(path.join(vaultA, 'sample.bin'), Buffer.from('# Converted UTF-8\n'));
 
     fs.mkdirSync(path.join(vaultB, 'Beta空间'), { recursive: true });
     fs.writeFileSync(path.join(vaultB, 'Beta空间/note-b.md'), '# Vault B Only\n');
@@ -1041,6 +1042,19 @@ test.describe('V0.2 Obsidian Workbench Tracer Bullet', () => {
       await expect(page.getByTestId('inbox-badge-待整理')).toBeVisible();
       await expect(page.getByTestId('proposals-badge')).toHaveText('1');
 
+      // Capture Vault A agent session id before switching to Vault B
+      await page.getByTestId('context-tab-agent').click();
+      const vaultAIdPre = ((await (
+        await fetch(`${apiBase}/api/v1/health`, {
+          headers: { Authorization: `Bearer ${humanToken}` },
+        })
+      ).json()) as { vault_id: string }).vault_id;
+      const sessionA = await page.evaluate(
+        (vid) => window.localStorage.getItem(`knote.agent_session.${vid}`),
+        vaultAIdPre,
+      );
+      expect(sessionA).toBeTruthy();
+
       // 5. Switch to Vault B directly inside SettingsModal WITHOUT closing it ->
       // per-vault tabs (security, sleep, index) MUST immediately reflect Vault B with zero stale state.
       await page.keyboard.press('ControlOrMeta+,');
@@ -1092,6 +1106,14 @@ test.describe('V0.2 Obsidian Workbench Tracer Bullet', () => {
       await expect(page.getByTestId('proposals-badge')).toHaveText('0');
       await expect(page.getByTestId('sidebar-filter-spaces')).toContainText('0');
 
+      // AgentChatPanel must NEVER leak Vault A's session ID into Vault B's localStorage key
+      const sessionB = await page.evaluate(
+        (vid) => window.localStorage.getItem(`knote.agent_session.${vid}`),
+        vaultBHealth.vault_id,
+      );
+      expect(sessionB).toBeTruthy();
+      expect(sessionB).not.toBe(sessionA);
+
       // 6. Switch back to Vault A via Sidebar dropdown recent vaults list -> tab, space, and proposal restored
       await page.getByTestId('vault-switcher-trigger').click();
       const recentItems = page.getByTestId('vault-switcher-menu').locator('[role="menuitem"][data-active="false"]');
@@ -1102,6 +1124,26 @@ test.describe('V0.2 Obsidian Workbench Tracer Bullet', () => {
       await expect(page.getByTestId('breadcrumb')).toContainText('note-a');
       await expect(page.getByTestId('proposals-badge')).toHaveText('1');
       await expect(page.getByTestId('sidebar-filter-spaces')).toContainText('1');
+
+      // Cmd+W while 术语纠偏表 is open must close glossary view WITHOUT closing background tab
+      await page.getByTestId('open-glossary-btn').click();
+      await expect(page.getByTestId('glossary-view')).toBeVisible();
+      await page.keyboard.press('ControlOrMeta+w');
+      await expect(page.getByTestId('glossary-view')).toHaveCount(0);
+      await expect(page.getByTestId('breadcrumb')).toContainText('note-a');
+
+      // Renaming active binary file to .md must unmount BinaryFileView and open the editor
+      await page.getByTestId('tree-item-sample.bin').click();
+      await expect(page.getByTestId('binary-file-view')).toBeVisible();
+      await page.getByTestId('tree-item-sample.bin').click({ button: 'right' });
+      await page.getByTestId('ctx-rename').click();
+      const binRenameInput = page.getByTestId('tree-rename-input');
+      await expect(binRenameInput).toBeVisible();
+      await binRenameInput.fill('converted.md');
+      await binRenameInput.press('Enter');
+      await expect(page.getByTestId('binary-file-view')).toHaveCount(0);
+      await expect(page.locator('.cm-editor')).toBeVisible();
+      await expect(page.getByTestId('breadcrumb')).toContainText('converted');
 
       // Verify Sidebar dropdown handles failed Vault switch gracefully (error banner, zero unhandled rejections)
       const missingVaultPath = path.join(tempRoot, 'does-not-exist-vault');

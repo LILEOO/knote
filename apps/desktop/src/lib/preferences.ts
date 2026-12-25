@@ -1,4 +1,4 @@
-import type { ProjectManifest, RepoManifest } from './coreClient';
+import type { ProjectManifest, RepoManifest, TreeEntry } from './coreClient';
 
 export type ThemePreference = 'light' | 'dark' | 'system';
 export type SaveBadgeState = 'idle' | 'saved' | 'conflict' | 'error';
@@ -355,4 +355,74 @@ export function collapseBreadcrumbSegments(parts: string[]): BreadcrumbItem[] {
     makeSeg(parts.length - 2),
     makeSeg(parts.length - 1),
   ];
+}
+
+function normalizeCaptureDirKey(path: string): string {
+  return path
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '')
+    .normalize('NFC')
+    .toLowerCase();
+}
+
+const RESTRICTED_CAPTURE_TOP_DIRS = new Set([
+  '.agent-kb',
+  'wiki',
+  'notes',
+  'private',
+  '归档',
+]);
+
+export function collectAllowedCaptureDirs(
+  entries: TreeEntry[],
+  projects: ProjectManifest[],
+): string[] {
+  const embeddedKeys: string[] = [];
+  for (const p of projects) {
+    for (const r of p.repos) {
+      if (r.kind === 'embedded' && r.repo_status !== 'missing') {
+        const key = normalizeCaptureDirKey(r.path);
+        if (key) embeddedKeys.push(key);
+      }
+    }
+  }
+  const isEmbedded = (norm: string) =>
+    embeddedKeys.some((k) => norm === k || norm.startsWith(`${k}/`));
+
+  const out: string[] = [];
+  const walk = (list: TreeEntry[]) => {
+    for (const e of list) {
+      if (e.kind !== 'dir') continue;
+      const norm = normalizeCaptureDirKey(e.path);
+      const top = norm.split('/')[0] ?? '';
+      if (
+        !norm ||
+        e.readonly_protected ||
+        isEmbedded(norm) ||
+        RESTRICTED_CAPTURE_TOP_DIRS.has(top)
+      ) {
+        continue;
+      }
+      out.push(e.path);
+      if (e.children) walk(e.children);
+    }
+  };
+  walk(entries);
+  return out;
+}
+
+export function resolveCaptureCurrentDir(
+  activeDoc: { path: string; readonly_protected?: boolean; in_embedded_repo?: boolean } | null,
+  allowedDirs: string[],
+): string | null {
+  if (!activeDoc || activeDoc.readonly_protected || activeDoc.in_embedded_repo) {
+    return null;
+  }
+  const slashIdx = activeDoc.path.lastIndexOf('/');
+  if (slashIdx <= 0) return null;
+  const dir = activeDoc.path.slice(0, slashIdx);
+  const key = normalizeCaptureDirKey(dir);
+  if (!key) return null;
+  const match = allowedDirs.find((d) => normalizeCaptureDirKey(d) === key);
+  return match ?? null;
 }

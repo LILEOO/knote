@@ -481,6 +481,30 @@ impl VaultService {
         })
     }
 
+    fn resolved_attachments_dir(&self) -> CoreResult<String> {
+        let raw = self
+            .settings
+            .as_ref()
+            .map(|s| s.current().attachments_dir)
+            .unwrap_or_default();
+        let normalized = raw.trim().replace('\\', "/");
+        let trimmed = normalized.trim_matches('/');
+        if trimmed.is_empty() || trimmed == "." {
+            return Ok("Attachments".to_string());
+        }
+        let first_key = trimmed
+            .split('/')
+            .find(|s| !s.is_empty())
+            .map(crate::policy::path_guard::normalize_segment_key)
+            .unwrap_or_default();
+        if first_key == ".agent-kb" {
+            return Err(CoreError::AccessDenied(
+                "attachments_dir cannot point inside .agent-kb/".into(),
+            ));
+        }
+        Ok(trimmed.to_string())
+    }
+
     pub fn save_pasted_attachment(
         &self,
         note_rel_path: &str,
@@ -508,8 +532,9 @@ impl VaultService {
             .lock()
             .map_err(|_| CoreError::Internal("vault write lock poisoned".into()))?;
 
+        let attach_dir = self.resolved_attachments_dir()?;
         let incoming_sha = sha256_hex(bytes);
-        let candidate_rel = format!("Attachments/{clean_name}");
+        let candidate_rel = format!("{attach_dir}/{clean_name}");
         let mut target_abs = self
             .guard
             .resolve_vault_path(&candidate_rel, AccessMode::WriteHuman)?;
@@ -527,7 +552,7 @@ impl VaultService {
             } else {
                 format!("{stem}-{short}.{ext}")
             };
-            let unique_rel = format!("Attachments/{unique_name}");
+            let unique_rel = format!("{attach_dir}/{unique_name}");
             target_abs = self
                 .guard
                 .resolve_vault_path(&unique_rel, AccessMode::WriteHuman)?;

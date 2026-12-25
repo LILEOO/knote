@@ -62,8 +62,10 @@ import { SettingsModal } from './SettingsModal';
 import {
   applyPreferencesToDom,
   collapseBreadcrumbSegments,
+  collectAllowedCaptureDirs,
   findEmbeddedRepoForPath,
   loadPreferences,
+  resolveCaptureCurrentDir,
   resolveEffectiveTheme,
   savePreferences,
   shouldSuppressAutoSave,
@@ -342,6 +344,7 @@ export function AppShell() {
   const draftRef = useRef('');
   const eolRef = useRef<'\r\n' | '\n'>('\n');
   const docEpochRef = useRef(0);
+  const vaultSwitchEpochRef = useRef(0);
   const openSeqRef = useRef(0);
   const gitSummarySeqRef = useRef(0);
   const pendingNavRef = useRef(false);
@@ -974,8 +977,10 @@ export function AppShell() {
   );
 
   const refreshProjects = useCallback(async () => {
+    const epoch = vaultSwitchEpochRef.current;
     try {
       const list = await coreClient.listProjects();
+      if (vaultSwitchEpochRef.current !== epoch) return;
       setProjects(list);
     } catch {
       // Non-fatal during initial disconnect state.
@@ -983,8 +988,10 @@ export function AppShell() {
   }, []);
 
   const refreshGlossary = useCallback(async () => {
+    const epoch = vaultSwitchEpochRef.current;
     try {
       const res = await coreClient.listGlossary();
+      if (vaultSwitchEpochRef.current !== epoch) return;
       setGlossaryEntries(res.entries);
       setGlossarySha(res.sha256 ?? null);
     } catch {
@@ -998,6 +1005,7 @@ export function AppShell() {
   );
 
   const refreshGitSummaries = useCallback(async (project: ProjectManifest | null) => {
+    const epoch = vaultSwitchEpochRef.current;
     const seq = ++gitSummarySeqRef.current;
     if (!project || project.repos.length === 0) {
       setGitSummaries({});
@@ -1022,38 +1030,44 @@ export function AppShell() {
           }
         }),
       );
-      if (gitSummarySeqRef.current !== seq) return;
+      if (vaultSwitchEpochRef.current !== epoch || gitSummarySeqRef.current !== seq) return;
       const next: Record<string, GitSummary> = {};
       for (const pair of results) {
         if (pair) next[pair[0]] = pair[1];
       }
       setGitSummaries(next);
     } finally {
-      if (gitSummarySeqRef.current === seq) {
+      if (vaultSwitchEpochRef.current === epoch && gitSummarySeqRef.current === seq) {
         setLoadingGit(false);
       }
     }
   }, []);
 
   const refreshProposals = useCallback(async () => {
+    const epoch = vaultSwitchEpochRef.current;
     setLoadingProposals(true);
     try {
       const res = await coreClient.listProposals();
+      if (vaultSwitchEpochRef.current !== epoch) return;
       setProposals(res.proposals);
       setPendingProposalsCount(res.pending_count);
     } catch {
       // Non-fatal during initial disconnect state.
     } finally {
-      setLoadingProposals(false);
+      if (vaultSwitchEpochRef.current === epoch) {
+        setLoadingProposals(false);
+      }
     }
   }, []);
 
   const refreshCaptureState = useCallback(async () => {
+    const epoch = vaultSwitchEpochRef.current;
     try {
       const [status, jobs] = await Promise.all([
         coreClient.getRecordingStatus(),
         coreClient.listCaptureJobs(),
       ]);
+      if (vaultSwitchEpochRef.current !== epoch) return;
       setRecordingStatus(status);
       setRecordingState(status.state);
       setRecordingSession(status.session ?? null);
@@ -1064,8 +1078,10 @@ export function AppShell() {
   }, []);
 
   const refreshVaultSettings = useCallback(async () => {
+    const epoch = vaultSwitchEpochRef.current;
     try {
       const vs = await coreClient.getVaultSettings();
+      if (vaultSwitchEpochRef.current !== epoch) return;
       setVaultSettings(vs);
     } catch {
       // Non-fatal during initial disconnect or agent-token dev contexts.
@@ -1073,8 +1089,10 @@ export function AppShell() {
   }, []);
 
   const refreshAppSettings = useCallback(async (hydratePrefs = false) => {
+    const epoch = vaultSwitchEpochRef.current;
     try {
       const cfg = await coreClient.getAppSettings();
+      if (vaultSwitchEpochRef.current !== epoch) return;
       setRecentVaults(cfg.recent_vaults ?? []);
       if (hydratePrefs && cfg.ui_preferences && Object.keys(cfg.ui_preferences).length > 0) {
         skipNextAppPrefsSyncRef.current = true;
@@ -1087,7 +1105,7 @@ export function AppShell() {
         appPrefsHydratedRef.current = true;
       }
     } catch {
-      if (hydratePrefs) {
+      if (vaultSwitchEpochRef.current === epoch && hydratePrefs) {
         appPrefsHydratedRef.current = true;
       }
     }
@@ -1095,12 +1113,14 @@ export function AppShell() {
 
   const refreshTree = useCallback(
     async (autoSelect = false) => {
+      const epoch = vaultSwitchEpochRef.current;
       setLoadingTree(true);
       try {
         const [health, tree] = await Promise.all([
           coreClient.health(),
           coreClient.listTree(),
         ]);
+        if (vaultSwitchEpochRef.current !== epoch) return;
         const nextVaultKey = health.vault_id || health.vault_name;
         setConnected(health.ok);
         setVaultName(health.vault_name);
@@ -1134,6 +1154,7 @@ export function AppShell() {
 
           if (preferred) {
             const opened = await openNote(preferred, { suppressNotFoundBanner: true });
+            if (vaultSwitchEpochRef.current !== epoch) return;
             if (!opened) {
               setTabs((prev) => prev.filter((p) => p !== preferred));
             }
@@ -1142,11 +1163,14 @@ export function AppShell() {
           tabsHydratedRef.current = true;
         }
       } catch (err) {
+        if (vaultSwitchEpochRef.current !== epoch) return;
         setConnected(false);
         const message = err instanceof Error ? err.message : '无法连接 Knote Core';
         setErrorBanner(message);
       } finally {
-        setLoadingTree(false);
+        if (vaultSwitchEpochRef.current === epoch) {
+          setLoadingTree(false);
+        }
       }
     },
     [
@@ -1175,6 +1199,8 @@ export function AppShell() {
       clearAutoSaveTimer();
       clearAssetBlobCache();
       tabsHydratedRef.current = false;
+      vaultSwitchEpochRef.current += 1;
+      const switchEpoch = vaultSwitchEpochRef.current;
       docEpochRef.current += 1;
       openSeqRef.current += 1;
       inFlightSaveRef.current = null;
@@ -1192,6 +1218,7 @@ export function AppShell() {
       setSplitDoc(null);
       setSelectedProjectId(null);
       setGitSummaries({});
+      setCaptureJobs([]);
       setGlossaryEntries([]);
       setGlossarySha(null);
       setGlossaryViewOpen(false);
@@ -1218,6 +1245,7 @@ export function AppShell() {
       setLoadingTree(true);
       try {
         const tree = await coreClient.listTree();
+        if (vaultSwitchEpochRef.current !== switchEpoch) return;
         setEntries(tree);
         setConnected(true);
         void refreshProposals();
@@ -1240,16 +1268,20 @@ export function AppShell() {
             suppressNotFoundBanner: true,
             skipDirtyCheck: true,
           });
+          if (vaultSwitchEpochRef.current !== switchEpoch) return;
           if (!opened) {
             setTabs((prev) => prev.filter((p) => p !== preferred));
           }
         }
         tabsHydratedRef.current = true;
       } catch (err) {
+        if (vaultSwitchEpochRef.current !== switchEpoch) return;
         tabsHydratedRef.current = true;
         setErrorBanner(err instanceof Error ? err.message : '加载切换后的 Vault 失败');
       } finally {
-        setLoadingTree(false);
+        if (vaultSwitchEpochRef.current === switchEpoch) {
+          setLoadingTree(false);
+        }
       }
     },
     [
@@ -1542,6 +1574,11 @@ export function AppShell() {
         setFileDialogError(null);
         setFileDialog({ kind: e.shiftKey ? 'new_folder' : 'new_note', parentDir: dir });
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'w') {
+        if (glossaryViewOpen) {
+          e.preventDefault();
+          setGlossaryViewOpen(false);
+          return;
+        }
         if (currentDisplayPath) {
           e.preventDefault();
           void closeTab(currentDisplayPath);
@@ -1862,11 +1899,19 @@ export function AppShell() {
         if (splitPath && isSameOrChildPath(splitPath, res.from)) {
           setSplitPath(remapMovedPath(splitPath, res.from, res.to));
         }
-        if (activePdfPath && isSameOrChildPath(activePdfPath, res.from)) {
-          setActivePdfPath(remapMovedPath(activePdfPath, res.from, res.to));
+        const remappedPdfPath =
+          activePdfPath && isSameOrChildPath(activePdfPath, res.from)
+            ? remapMovedPath(activePdfPath, res.from, res.to)
+            : null;
+        if (remappedPdfPath) {
+          setActivePdfPath(isPdfPath(remappedPdfPath) ? remappedPdfPath : null);
         }
-        if (activeBinaryPath && isSameOrChildPath(activeBinaryPath, res.from)) {
-          setActiveBinaryPath(remapMovedPath(activeBinaryPath, res.from, res.to));
+        const remappedBinaryPath =
+          activeBinaryPath && isSameOrChildPath(activeBinaryPath, res.from)
+            ? remapMovedPath(activeBinaryPath, res.from, res.to)
+            : null;
+        if (remappedBinaryPath) {
+          setActiveBinaryPath(isBinaryPath(remappedBinaryPath) ? remappedBinaryPath : null);
         }
         if (activePath && isSameOrChildPath(activePath, res.from)) {
           setActivePath(remapMovedPath(activePath, res.from, res.to));
@@ -1891,6 +1936,10 @@ export function AppShell() {
         if (current && isSameOrChildPath(current.path, res.from)) {
           const nextPath = remapMovedPath(current.path, res.from, res.to);
           await openNote(nextPath, { forceReload: true });
+        } else if (remappedBinaryPath && !isBinaryPath(remappedBinaryPath)) {
+          await openNote(remappedBinaryPath, { forceReload: true, skipDirtyCheck: true });
+        } else if (remappedPdfPath && !isPdfPath(remappedPdfPath)) {
+          await openNote(remappedPdfPath, { forceReload: true, skipDirtyCheck: true });
         } else if (current && res.relinked_files.includes(current.path) && !isBufferDirty()) {
           await openNote(current.path, { forceReload: true });
         }
@@ -2066,38 +2115,14 @@ export function AppShell() {
     }
   }, []);
 
-  const vaultDirOptions = useMemo(() => {
-    const embeddedKeys = new Set<string>();
-    for (const p of projects) {
-      for (const r of p.repos) {
-        if (r.kind === 'embedded' && r.repo_status !== 'missing') {
-          embeddedKeys.add(r.path.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').normalize('NFC').toLowerCase());
-        }
-      }
-    }
-    const out: string[] = [];
-    const walk = (list: TreeEntry[]) => {
-      for (const e of list) {
-        if (e.kind !== 'dir') continue;
-        const norm = e.path.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').normalize('NFC').toLowerCase();
-        const top = norm.split('/')[0] ?? '';
-        if (
-          e.readonly_protected ||
-          embeddedKeys.has(norm) ||
-          top === '.agent-kb' ||
-          top === 'wiki' ||
-          top === 'notes' ||
-          top === 'private'
-        ) {
-          continue;
-        }
-        out.push(e.path);
-        if (e.children) walk(e.children);
-      }
-    };
-    walk(entries);
-    return out;
-  }, [entries, projects]);
+  const vaultDirOptions = useMemo(
+    () => collectAllowedCaptureDirs(entries, projects),
+    [entries, projects],
+  );
+  const captureCurrentDir = useMemo(
+    () => resolveCaptureCurrentDir(activeDoc, vaultDirOptions),
+    [activeDoc, vaultDirOptions],
+  );
 
   const revealFolderInSidebar = useCallback(
     (dirPath: string) => {
@@ -2912,7 +2937,7 @@ export function AppShell() {
             ? activeProject.vault_dir
             : null
         }
-        currentDir={activeDoc ? parentDirOf(activeDoc.path) : null}
+        currentDir={captureCurrentDir}
         inboxDir={vaultSettings.inbox_dir}
         vaultDirs={vaultDirOptions}
         recordingState={recordingState}

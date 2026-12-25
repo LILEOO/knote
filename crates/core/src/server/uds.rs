@@ -876,13 +876,17 @@ struct ReadAssetQuery {
 
 async fn vault_read_asset_handler(
     State(state): State<ServerState>,
+    Extension(scope): Extension<AuthScope>,
     headers: HeaderMap,
     Query(query): Query<ReadAssetQuery>,
 ) -> Result<Response, ApiError> {
+    let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
     if let Some(range_raw) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
         let vault_meta = Arc::clone(&state.vault);
         let path_meta = query.path.clone();
-        let meta = run_blocking(move || vault_meta.inspect_asset_meta(&path_meta)).await?;
+        let meta =
+            run_blocking(move || vault_meta.inspect_asset_meta_for_caller(caller, &path_meta))
+                .await?;
         let total = meta.total_size;
         let Some((start, end)) = parse_single_byte_range(range_raw, total) else {
             let mut res = (StatusCode::RANGE_NOT_SATISFIABLE, Vec::<u8>::new()).into_response();
@@ -894,8 +898,10 @@ async fn vault_read_asset_handler(
 
         let vault_range = Arc::clone(&state.vault);
         let path_range = query.path;
-        let ranged =
-            run_blocking(move || vault_range.read_asset_range(&path_range, start, end)).await?;
+        let ranged = run_blocking(move || {
+            vault_range.read_asset_range_for_caller(caller, &path_range, start, end)
+        })
+        .await?;
         let content_type = HeaderValue::from_str(&ranged.mime_type)
             .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
         let mut res = (StatusCode::PARTIAL_CONTENT, ranged.bytes).into_response();
@@ -923,7 +929,7 @@ async fn vault_read_asset_handler(
 
     let vault = Arc::clone(&state.vault);
     let path = query.path;
-    let asset = run_blocking(move || vault.read_asset(&path)).await?;
+    let asset = run_blocking(move || vault.read_asset_for_caller(caller, &path)).await?;
     let total = asset.bytes.len();
     let content_type = HeaderValue::from_str(&asset.mime_type)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));

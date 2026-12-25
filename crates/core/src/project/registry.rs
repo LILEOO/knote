@@ -226,14 +226,24 @@ impl ProjectRegistry {
 
     /// Returns only explicitly registered Special Folders ("沉淀空间") from `.agent-kb/projects.yaml`.
     /// Never auto-promotes unbound top-level directories.
+    /// Resolves embedded + external repos once per space and reuses them for both index refresh
+    /// and manifest construction (avoiding redundant depth-3 walks and `git rev-parse` calls).
     pub fn list(&self) -> CoreResult<Vec<ProjectManifest>> {
         let projects_file = self.load_projects_file()?;
-        self.refresh_embedded_index_from_file(&projects_file);
-        let mut manifests = BTreeMap::<String, ProjectManifest>::new();
+        let mut resolved_spaces: Vec<(String, &SpaceEntry, Vec<RepoManifest>)> =
+            Vec::with_capacity(projects_file.spaces.len());
 
         for (id, entry) in &projects_file.spaces {
-            let manifest = self.build_manifest(id, entry, &projects_file.spaces);
-            manifests.insert(id.clone(), manifest);
+            let repos = self.resolve_space_repos(id, entry, &projects_file.spaces);
+            resolved_spaces.push((id.clone(), entry, repos));
+        }
+
+        self.replace_embedded_index_from_resolved(&resolved_spaces);
+
+        let mut manifests = BTreeMap::<String, ProjectManifest>::new();
+        for (id, entry, repos) in resolved_spaces {
+            let manifest = self.build_manifest_with_repos(&id, entry, repos);
+            manifests.insert(id, manifest);
         }
 
         Ok(manifests.into_values().collect())
@@ -565,6 +575,15 @@ impl ProjectRegistry {
                     .into_owned()
             };
 
+            let existing_ids: BTreeSet<String> = self
+                .resolve_space_repos(
+                    &found_space_id,
+                    &doc.spaces[&found_space_id],
+                    &doc.spaces,
+                )
+                .into_iter()
+                .map(|r| norm_dir_key(&r.id))
+                .collect();
             let space_entry = doc.spaces.get_mut(&found_space_id).expect("space exists");
             if kind == RepoKind::Embedded {
                 space_entry
@@ -627,8 +646,6 @@ impl ProjectRegistry {
                     slot.focus_paths = focus;
                 }
             } else {
-                let existing_ids: BTreeSet<String> =
-                    space_entry.repos.iter().map(|r| norm_dir_key(&r.id)).collect();
                 let repo_id = explicit_repo_id.unwrap_or_else(|| {
                     let base_name = normalized_path
                         .file_name()
@@ -820,6 +837,15 @@ impl ProjectRegistry {
                 .ok_or_else(|| CoreError::NotFound(format!("space not found: {clean_space}")))?;
 
             let space_vault_dir = doc.spaces[&found_space_id].vault_dir.clone();
+            let existing_ids: BTreeSet<String> = self
+                .resolve_space_repos(
+                    &found_space_id,
+                    &doc.spaces[&found_space_id],
+                    &doc.spaces,
+                )
+                .into_iter()
+                .map(|r| norm_dir_key(&r.id))
+                .collect();
             let space_entry = doc.spaces.get_mut(&found_space_id).expect("space exists");
 
             if enabled {
@@ -835,8 +861,6 @@ impl ProjectRegistry {
                         && norm_rel_dir_key(&path_to_forward_slashes(&r.path)) == rel_key
                 });
                 if !already_present {
-                    let existing_ids: BTreeSet<String> =
-                        space_entry.repos.iter().map(|r| norm_dir_key(&r.id)).collect();
                     let base = Path::new(&canonical_rel)
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -1355,6 +1379,27 @@ impl ProjectRegistry {
     }
 
     fn refresh_embedded_index_from_file(&self, file: &ProjectsFile) {
+        if self.embedded_index.is_none() {
+            return;
+        }
+        let resolved: Vec<(String, &SpaceEntry, Vec<RepoManifest>)> = file
+            .spaces
+            .iter()
+            .map(|(space_id, entry)| {
+                (
+                    space_id.clone(),
+                    entry,
+                    self.resolve_space_repos(space_id, entry, &file.spaces),
+                )
+            })
+            .collect();
+        self.replace_embedded_index_from_resolved(&resolved);
+    }
+
+    fn replace_embedded_index_from_resolved(
+        &self,
+        resolved: &[(String, &SpaceEntry, Vec<RepoManifest>)],
+    ) {
         let Some(ref idx) = self.embedded_index else {
             return;
         };
@@ -1365,8 +1410,8 @@ impl ProjectRegistry {
             .collect();
 
         let mut refs = Vec::new();
-        for (space_id, entry) in &file.spaces {
-            for repo in self.resolve_space_repos(space_id, entry, &file.spaces) {
+        for (space_id, _entry, repos) in resolved {
+            for repo in repos {
                 if repo.kind == RepoKind::Embedded && repo.repo_status != RepoStatus::Missing {
                     let root_rel = path_to_forward_slashes(&repo.path);
                     let root_key = norm_rel_dir_key(&root_rel);
@@ -1375,7 +1420,7 @@ impl ProjectRegistry {
                     }
                     refs.push(EmbeddedRepoRef {
                         space_id: space_id.clone(),
-                        repo_id: repo.id,
+                        repo_id: repo.id.clone(),
                         root_rel,
                         allow_source_egress: repo.allow_source_egress,
                     });
@@ -1554,6 +1599,16 @@ impl ProjectRegistry {
         entry: &SpaceEntry,
         all_spaces: &BTreeMap<String, SpaceEntry>,
     ) -> ProjectManifest {
+        let repos = self.resolve_space_repos(id, entry, all_spaces);
+        self.build_manifest_with_repos(id, entry, repos)
+    }
+
+    fn build_manifest_with_repos(
+        &self,
+        id: &str,
+        entry: &SpaceEntry,
+        repos: Vec<RepoManifest>,
+    ) -> ProjectManifest {
         let display_name = entry
             .display_name
             .as_deref()
@@ -1587,8 +1642,6 @@ impl ProjectRegistry {
             .and_then(|wp| self.guard.resolve_vault_path(wp, AccessMode::Read).ok())
             .map(|p| p.is_file())
             .unwrap_or(false);
-
-        let repos = self.resolve_space_repos(id, entry, all_spaces);
 
         let (docs, audio_files) = if dir_status == SpaceDirStatus::Ok {
             let local_embedded_keys: BTreeSet<String> = repos

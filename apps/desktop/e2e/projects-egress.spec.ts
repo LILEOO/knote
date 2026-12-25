@@ -178,6 +178,7 @@ test.describe('Task 3: Unified 0..N External & Embedded Code Repos with Non-Huma
     // Multi-repo space containing an auto-detected embedded .git repo + node_modules
     const spaceRoot = path.join(vaultDir, '星辰平台');
     fs.mkdirSync(spaceRoot, { recursive: true });
+    fs.mkdirSync(path.join(vaultDir, 'notes'), { recursive: true });
     fs.mkdirSync(path.join(vaultDir, 'wiki/projects'), { recursive: true });
     fs.mkdirSync(path.join(vaultDir, '秘钥存储'), { recursive: true });
     fs.mkdirSync(path.join(vaultDir, '.agent-kb'), { recursive: true });
@@ -190,6 +191,7 @@ test.describe('Task 3: Unified 0..N External & Embedded Code Repos with Non-Huma
       path.join(spaceRoot, '全业务手册.md'),
       '# 全业务手册\n\n参见 [[交接纪要]] 获取最新进度。\n',
     );
+    fs.writeFileSync(path.join(vaultDir, 'notes/个人思考.md'), '# 个人思考\n只读保护区。\n');
     fs.writeFileSync(path.join(vaultDir, 'wiki/projects/星辰平台.md'), '# 星辰平台沉淀总览\n');
     fs.writeFileSync(path.join(vaultDir, '秘钥存储/secret.md'), 'MUST_NOT_APPEAR');
 
@@ -216,6 +218,10 @@ test.describe('Task 3: Unified 0..N External & Embedded Code Repos with Non-Huma
         '      - 星尘',
         '    project_id: 星辰平台',
         '    kind: term',
+        '  - canonical: Jira',
+        '    aliases:',
+        '      - java',
+        '    description: 任务追踪系统',
         '',
       ].join('\n'),
     );
@@ -290,6 +296,10 @@ test.describe('Task 3: Unified 0..N External & Embedded Code Repos with Non-Huma
     await expect(page.getByTestId('space-settings-sheet')).toBeVisible();
     await expect(page.getByTestId('sheet-bound-dir')).toContainText('星辰平台');
 
+    // Fill wiki_page in SpaceSettingsSheet and save metadata before adding repos
+    await page.getByTestId('space-wiki-page-input').fill('wiki/projects/星辰平台.md');
+    await page.getByTestId('space-meta-save-btn').click();
+
     // Bind external Git repo #1 (default egress OFF)
     await page.getByTestId('sheet-new-repo-path-input').fill(extGitRepo);
     await page.getByTestId('sheet-new-repo-label-input').fill('前端主仓');
@@ -330,6 +340,24 @@ test.describe('Task 3: Unified 0..N External & Embedded Code Repos with Non-Huma
     await expect(page.getByTestId('egress-toggle-btn-acme-web')).toHaveAttribute('aria-checked', 'false');
     await expect(page.getByTestId('egress-toggle-btn-ops-scripts')).toHaveAttribute('aria-checked', 'false');
     await expect(page.getByTestId('egress-toggle-btn-mini-app')).toHaveAttribute('aria-checked', 'false');
+
+    // Verify backlink & Agent tab switch & dark mode & right rail collapse toggle
+    const rail = page.getByTestId('right-context-rail');
+    await expect(page.getByTestId('backlink-item-星辰平台/全业务手册.md')).toBeVisible();
+    await page.getByTestId('context-tab-agent').click();
+    await expect(page.getByTestId('agent-chat-panel')).toBeVisible();
+    await page.getByTestId('context-tab-relations').click();
+    await expect(page.getByTestId('context-repo-card-acme-web')).toBeVisible();
+
+    await page.getByTestId('theme-toggle').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    await page.getByTestId('theme-toggle').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+
+    await page.getByTestId('context-rail-toggle').click();
+    await expect(rail).toHaveAttribute('data-open', 'false');
+    await page.getByTestId('context-rail-toggle').click();
+    await expect(rail).toHaveAttribute('data-open', 'true');
 
     // Verify node_modules & dist are hidden from sidebar tree inside embedded repo
     const sidebarText = await page.getByTestId('vault-tree').innerText();
@@ -408,6 +436,26 @@ test.describe('Task 3: Unified 0..N External & Embedded Code Repos with Non-Huma
     expect(humanVaultOk.status).toBe(200);
     expect(((await humanVaultOk.json()) as { in_embedded_repo: boolean }).in_embedded_repo).toBe(true);
 
+    // Non-human agent token reading embedded repo via vault/asset (full & Range) MUST return 403 access_denied
+    const agentAssetDenied = await fetch(
+      `${apiBase}/api/v1/vault/asset?path=${encodeURIComponent('星辰平台/mini-app/README.md')}`,
+      { headers: { Authorization: `Bearer ${coreReady.bearer_token}` } },
+    );
+    expect(agentAssetDenied.status).toBe(403);
+    expect(((await agentAssetDenied.json()) as { code: string }).code).toBe('access_denied');
+
+    const agentAssetRangeDenied = await fetch(
+      `${apiBase}/api/v1/vault/asset?path=${encodeURIComponent('星辰平台/mini-app/README.md')}`,
+      {
+        headers: {
+          Authorization: `Bearer ${coreReady.bearer_token}`,
+          Range: 'bytes=0-10',
+        },
+      },
+    );
+    expect(agentAssetRangeDenied.status).toBe(403);
+    expect(((await agentAssetRangeDenied.json()) as { code: string }).code).toBe('access_denied');
+
     // Non-human token checking embedded repo tree returns node_modules/dist omitted and valid deploy.sh
     const opsTreeRes = await fetch(
       `${apiBase}/api/v1/projects/${encodeURIComponent(starSpaceId)}/repo-tree?repo_id=ops-scripts`,
@@ -417,6 +465,42 @@ test.describe('Task 3: Unified 0..N External & Embedded Code Repos with Non-Huma
     const opsTree = (await opsTreeRes.json()) as { entries: Array<{ name: string }> };
     expect(opsTree.entries.map((e) => e.name)).toContain('deploy.sh');
     expect(opsTree.entries.map((e) => e.name)).not.toContain('node_modules');
+
+    // Switching to an unrelated non-space note MUST hide repo egress controls
+    await page.getByTestId('tree-item-notes/个人思考.md').click();
+    await expect(page.getByTestId('note-title')).toContainText('个人思考');
+    await expect(page.getByTestId('egress-toggle-btn-acme-web')).toBeHidden();
+    await expect(page.getByTestId('context-repo-list')).toHaveCount(0);
+    await expect(page.getByTestId('context-normal-hint')).toBeVisible();
+
+    // Open GlossaryView and verify entries + live lookup
+    await page.getByTestId('open-glossary-btn').click();
+    await expect(page.getByTestId('glossary-view')).toBeVisible();
+    await expect(page.getByTestId('glossary-item-星辰')).toBeVisible();
+    await expect(page.getByTestId('glossary-item-Jira')).toBeVisible();
+    await page.getByTestId('glossary-lookup-input').fill('java');
+    await expect(page.getByTestId('glossary-item-Jira')).toBeVisible();
+    await expect(page.getByTestId('glossary-item-星辰')).toBeHidden();
+
+    // Clear wiki_page in SpaceSettingsSheet and verify removed from projects.yaml
+    const projectsYamlPath = path.join(vaultDir, '.agent-kb/projects.yaml');
+    expect(fs.readFileSync(projectsYamlPath, 'utf8')).toContain('wiki_page:');
+    await page.getByTestId('tree-item-星辰平台').click({ button: 'right' });
+    await page.getByTestId('ctx-bind-repo').click();
+    await expect(page.getByTestId('space-settings-sheet')).toBeVisible();
+    await page.getByTestId('space-wiki-page-input').fill('');
+    await page.getByTestId('space-meta-save-btn').click();
+    await page.getByRole('button', { name: '完成' }).click();
+    await expect(page.getByTestId('space-settings-sheet')).toBeHidden();
+    expect(fs.readFileSync(projectsYamlPath, 'utf8')).not.toContain('wiki_page:');
+
+    // Move external Git repo away -> reload -> graceful missing-repo card without breaking Vault notes
+    const movedRepo = path.join(tempRoot, 'acme-web-moved');
+    fs.renameSync(extGitRepo, movedRepo);
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.getByTestId('tree-item-星辰平台/交接纪要.md').click();
+    await expect(page.getByTestId('note-title')).toContainText('交接纪要');
+    await expect(page.getByTestId('context-repo-missing')).toBeVisible();
 
     // Strict hard-gate assertions
     const brokenImages = await page.evaluate(() =>

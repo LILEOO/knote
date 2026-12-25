@@ -317,7 +317,7 @@ export function RightContextRail({
                           </div>
 
                           {isMissing ? (
-                            <div style={{ marginTop: 6 }}>
+                            <div data-testid="context-repo-missing" style={{ marginTop: 6 }}>
                               <div className="knote-rail-path-muted knote-ellipsis" title={repo.path}>
                                 {repo.path}
                               </div>

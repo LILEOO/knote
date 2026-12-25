@@ -699,3 +699,245 @@ fn proposal_project_bind_v2_allowed_for_interactive_agent_and_denied_for_sleep_a
     assert_eq!(space.repos[0].repo_status, RepoStatus::Connected);
     assert!(!space.repos[0].allow_source_egress);
 }
+
+#[tokio::test]
+async fn agent_token_cannot_read_embedded_repo_via_vault_asset_full_or_range() {
+    let (tmp, app) = setup_app();
+    let vault_root = app.guard().vault_root();
+    fs::create_dir_all(vault_root.join("资源空间/app")).unwrap();
+    fs::write(vault_root.join("资源空间/public.txt"), "PUBLIC_OK_BYTES").unwrap();
+    init_temp_git_repo(&vault_root.join("资源空间/app"), "ASSETSECRET");
+
+    app.projects()
+        .upsert_space(
+            CallerRole::HumanUI,
+            UpsertSpaceReq {
+                space_id: Some("res".into()),
+                vault_dir: "资源空间".into(),
+                display_name: None,
+                sleep_enabled: Some(true),
+                wiki_page: None,
+            },
+        )
+        .unwrap();
+
+    let rt_dir = tmp.path().join("rt-asset");
+    let handle = app.start_uds_server(&rt_dir).await.expect("start server");
+    let human_raw = fs::read_to_string(rt_dir.join("human-runtime.json")).unwrap();
+    let human_json: serde_json::Value = serde_json::from_str(&human_raw).unwrap();
+    let human_token = human_json["human_token"].as_str().unwrap().to_string();
+    let agent_token = handle.info.bearer_token.clone();
+    let base = format!("http://127.0.0.1:{}", handle.info.http_port);
+    let client = reqwest::Client::new();
+
+    // Agent token MUST get 403 access_denied on full GET /api/v1/vault/asset for embedded repo file.
+    let agent_full = client
+        .get(format!("{base}/api/v1/vault/asset"))
+        .query(&[("path", "资源空间/app/src/lib.rs")])
+        .bearer_auth(&agent_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(agent_full.status(), 403, "expected 403 on full embedded asset read");
+    let full_json: serde_json::Value = agent_full.json().await.unwrap();
+    assert_eq!(full_json["code"], "access_denied");
+
+    // Agent token MUST get 403 access_denied on Range GET /api/v1/vault/asset for embedded repo file.
+    let agent_range = client
+        .get(format!("{base}/api/v1/vault/asset"))
+        .query(&[("path", "资源空间/app/README.md")])
+        .header("Range", "bytes=0-10")
+        .bearer_auth(&agent_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(agent_range.status(), 403, "expected 403 on ranged embedded asset read");
+    let range_json: serde_json::Value = agent_range.json().await.unwrap();
+    assert_eq!(range_json["code"], "access_denied");
+
+    // Agent token spoofing X-Knote-Caller: human MUST still be rejected.
+    let agent_spoof = client
+        .get(format!("{base}/api/v1/vault/asset"))
+        .query(&[("path", "资源空间/app/README.md")])
+        .bearer_auth(&agent_token)
+        .header("X-Knote-Caller", "human")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(agent_spoof.status(), 403);
+
+    // Human token succeeds for both full (200) and Range (206) requests.
+    let human_full = client
+        .get(format!("{base}/api/v1/vault/asset"))
+        .query(&[("path", "资源空间/app/README.md")])
+        .bearer_auth(&human_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(human_full.status(), 200);
+    assert!(human_full.text().await.unwrap().contains("ASSETSECRET"));
+
+    let human_range = client
+        .get(format!("{base}/api/v1/vault/asset"))
+        .query(&[("path", "资源空间/app/README.md")])
+        .header("Range", "bytes=0-4")
+        .bearer_auth(&human_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(human_range.status(), 206);
+
+    // Agent token reading a non-embedded asset still succeeds.
+    let public_ok = client
+        .get(format!("{base}/api/v1/vault/asset"))
+        .query(&[("path", "资源空间/public.txt")])
+        .bearer_auth(&agent_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(public_ok.status(), 200);
+    assert_eq!(public_ok.text().await.unwrap(), "PUBLIC_OK_BYTES");
+
+    handle.shutdown().await;
+}
+
+#[test]
+fn sleep_agent_proposal_rejects_source_refs_inside_embedded_repo() {
+    let (_tmp, app) = setup_app();
+    let vault_root = app.guard().vault_root();
+    fs::create_dir_all(vault_root.join("睡眠空间/app")).unwrap();
+    fs::create_dir_all(vault_root.join("wiki")).unwrap();
+    fs::write(vault_root.join("睡眠空间/note.md"), "# 正常笔记\n").unwrap();
+    init_temp_git_repo(&vault_root.join("睡眠空间/app"), "SLEEPEGRESS");
+
+    let space = app
+        .projects()
+        .upsert_space(
+            CallerRole::HumanUI,
+            UpsertSpaceReq {
+                space_id: Some("slp".into()),
+                vault_dir: "睡眠空间".into(),
+                display_name: None,
+                sleep_enabled: Some(true),
+                wiki_page: None,
+            },
+        )
+        .unwrap();
+    let emb_id = space.repos[0].id.clone();
+
+    // Even if allow_source_egress is ON for interactive reads, SleepScheduled MUST skip embedded repos.
+    app.projects()
+        .bind_repo(
+            CallerRole::HumanUI,
+            BindRepoReq {
+                space_id: "slp".into(),
+                repo_id: Some(emb_id),
+                kind: Some(RepoKind::Embedded),
+                path: "睡眠空间/app".into(),
+                label: None,
+                allow_source_egress: true,
+                focus_paths: None,
+            },
+        )
+        .unwrap();
+
+    let denied = app.proposals().create(
+        CallerRole::SleepAgent,
+        CreateProposalReq {
+            title: "wiki from embedded".into(),
+            rationale: "should be denied".into(),
+            ops: vec![ProposalOp::CreateFile {
+                path: "wiki/from-embedded.md".into(),
+                content: "# bad\n".into(),
+            }],
+            source_refs: vec![knote_core::proposal::types::SourceRef {
+                path: "睡眠空间/app/README.md".into(),
+                line: Some(1),
+                excerpt: None,
+            }],
+        },
+    );
+    assert!(
+        matches!(denied, Err(CoreError::AccessDenied(_))),
+        "expected SleepAgent AccessDenied for embedded repo source_ref, got {denied:?}"
+    );
+
+    // Normal space doc source_ref remains allowed.
+    let ok = app.proposals().create(
+        CallerRole::SleepAgent,
+        CreateProposalReq {
+            title: "wiki from normal note".into(),
+            rationale: "valid source".into(),
+            ops: vec![ProposalOp::CreateFile {
+                path: "wiki/from-note.md".into(),
+                content: "# good\n".into(),
+            }],
+            source_refs: vec![knote_core::proposal::types::SourceRef {
+                path: "睡眠空间/note.md".into(),
+                line: Some(1),
+                excerpt: None,
+            }],
+        },
+    );
+    assert!(ok.is_ok(), "expected SleepAgent proposal with normal note to pass, got {ok:?}");
+}
+
+#[test]
+fn bind_repo_auto_id_avoids_colliding_with_auto_detected_embedded_repo() {
+    let (tmp, app) = setup_app();
+    let vault_root = app.guard().vault_root();
+    fs::create_dir_all(vault_root.join("同名空间/web")).unwrap();
+    init_temp_git_repo(&vault_root.join("同名空间/web"), "embedded-web");
+
+    let ext_web = tmp.path().join("web");
+    init_temp_git_repo(&ext_web, "external-web");
+
+    let created = app
+        .projects()
+        .upsert_space(
+            CallerRole::HumanUI,
+            UpsertSpaceReq {
+                space_id: Some("dup-id".into()),
+                vault_dir: "同名空间".into(),
+                display_name: None,
+                sleep_enabled: Some(true),
+                wiki_page: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(created.repos.len(), 1);
+    assert_eq!(created.repos[0].id, "web");
+    assert_eq!(created.repos[0].kind, RepoKind::Embedded);
+    assert!(created.repos[0].auto_detected);
+
+    // Bind external /.../web WITHOUT explicit repo_id -> must NOT steal "web" from auto-detected embedded repo!
+    let updated = app
+        .projects()
+        .bind_repo(
+            CallerRole::HumanUI,
+            BindRepoReq {
+                space_id: "dup-id".into(),
+                repo_id: None,
+                kind: Some(RepoKind::External),
+                path: ext_web.clone(),
+                label: Some("外部 Web".into()),
+                allow_source_egress: false,
+                focus_paths: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(updated.repos.len(), 2);
+
+    let emb = updated
+        .repos
+        .iter()
+        .find(|r| r.kind == RepoKind::Embedded)
+        .expect("embedded repo");
+    let ext = updated
+        .repos
+        .iter()
+        .find(|r| r.kind == RepoKind::External)
+        .expect("external repo");
+    assert_eq!(emb.id, "web", "auto-detected embedded repo id must stay stable");
+    assert_eq!(ext.id, "web-2", "external repo must receive disambiguated id 'web-2'");
+}

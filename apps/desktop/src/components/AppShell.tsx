@@ -832,6 +832,9 @@ export function AppShell() {
     [openNote, refreshProposals, refreshProjects, refreshGlossary, refreshCaptureState],
   );
 
+  const activeProjectIdRef = useRef<string | null>(null);
+  activeProjectIdRef.current = activeProject?.id ?? null;
+
   const activeRepoSignature = activeProject
     ? `${activeProject.id}:${activeProject.repos
         .map((r) => `${r.id}:${r.repo_status}:${r.allow_source_egress}:${r.path}`)
@@ -1060,7 +1063,9 @@ export function AppShell() {
       setEditingSpaceId(saved.id);
       setEditingTargetFolder(null);
       await refreshProjects();
-      await refreshGitSummaries(saved);
+      if (saved.id === activeProjectIdRef.current) {
+        await refreshGitSummaries(saved);
+      }
       void refreshTree(false);
       return saved;
     },
@@ -1073,7 +1078,9 @@ export function AppShell() {
       setSelectedProjectId(saved.id);
       setEditingSpaceId(saved.id);
       await refreshProjects();
-      await refreshGitSummaries(saved);
+      if (saved.id === activeProjectIdRef.current) {
+        await refreshGitSummaries(saved);
+      }
       void refreshTree(false);
       return saved;
     },
@@ -1084,7 +1091,9 @@ export function AppShell() {
     async (spaceId: string, repoId: string): Promise<ProjectManifest> => {
       const saved = await coreClient.unbindRepo(spaceId, repoId);
       await refreshProjects();
-      await refreshGitSummaries(saved);
+      if (saved.id === activeProjectIdRef.current) {
+        await refreshGitSummaries(saved);
+      }
       void refreshTree(false);
       return saved;
     },
@@ -1099,7 +1108,9 @@ export function AppShell() {
     ): Promise<ProjectManifest> => {
       const saved = await coreClient.setEmbeddedCodeDir(spaceId, relDir, enabled);
       await refreshProjects();
-      await refreshGitSummaries(saved);
+      if (saved.id === activeProjectIdRef.current) {
+        await refreshGitSummaries(saved);
+      }
       void refreshTree(false);
       return saved;
     },
@@ -1120,7 +1131,9 @@ export function AppShell() {
           focus_paths: repo.focus_paths ?? [],
         });
         await refreshProjects();
-        await refreshGitSummaries(updated);
+        if (updated.id === activeProjectIdRef.current) {
+          await refreshGitSummaries(updated);
+        }
       } catch (err) {
         setErrorBanner(err instanceof Error ? err.message : '更新出站策略失败');
       } finally {

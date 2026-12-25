@@ -617,7 +617,21 @@ impl VaultService {
     }
 
     pub fn inspect_asset_meta(&self, rel_path: &str) -> CoreResult<AssetMeta> {
+        self.inspect_asset_meta_for_caller(CallerRole::HumanUI, rel_path)
+    }
+
+    pub fn inspect_asset_meta_for_caller(
+        &self,
+        caller: CallerRole,
+        rel_path: &str,
+    ) -> CoreResult<AssetMeta> {
         let abs_path = self.guard.resolve_vault_path(rel_path, AccessMode::Read)?;
+        let canonical_rel = self.guard.relative_path(&abs_path)?;
+        if caller != CallerRole::HumanUI && self.is_embedded_repo_path(&canonical_rel) {
+            return Err(CoreError::AccessDenied(format!(
+                "path '{canonical_rel}' is inside an embedded code repo; non-human callers must use project.read_repo_file (gated by allow_source_egress)"
+            )));
+        }
         if !abs_path.exists() {
             return Err(CoreError::NotFound(format!("asset not found: {rel_path}")));
         }
@@ -627,7 +641,6 @@ impl VaultService {
             )));
         }
         let meta = fs::metadata(&abs_path)?;
-        let canonical_rel = self.guard.relative_path(&abs_path)?;
         let mime_type = detect_mime_type(&abs_path).to_string();
         Ok(AssetMeta {
             path: canonical_rel,
@@ -644,7 +657,23 @@ impl VaultService {
         start: u64,
         end_inclusive: u64,
     ) -> CoreResult<AssetRangeData> {
+        self.read_asset_range_for_caller(CallerRole::HumanUI, rel_path, start, end_inclusive)
+    }
+
+    pub fn read_asset_range_for_caller(
+        &self,
+        caller: CallerRole,
+        rel_path: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> CoreResult<AssetRangeData> {
         let abs_path = self.guard.resolve_vault_path(rel_path, AccessMode::Read)?;
+        let canonical_rel = self.guard.relative_path(&abs_path)?;
+        if caller != CallerRole::HumanUI && self.is_embedded_repo_path(&canonical_rel) {
+            return Err(CoreError::AccessDenied(format!(
+                "path '{canonical_rel}' is inside an embedded code repo; non-human callers must use project.read_repo_file (gated by allow_source_egress)"
+            )));
+        }
         if !abs_path.exists() {
             return Err(CoreError::NotFound(format!("asset not found: {rel_path}")));
         }
@@ -670,7 +699,6 @@ impl VaultService {
         file.seek(SeekFrom::Start(start))?;
         let mut bytes = Vec::with_capacity(len as usize);
         file.take(len).read_to_end(&mut bytes)?;
-        let canonical_rel = self.guard.relative_path(&abs_path)?;
         let mime_type = detect_mime_type(&abs_path).to_string();
         Ok(AssetRangeData {
             path: canonical_rel,
@@ -683,7 +711,21 @@ impl VaultService {
     }
 
     pub fn read_asset(&self, rel_path: &str) -> CoreResult<AssetData> {
+        self.read_asset_for_caller(CallerRole::HumanUI, rel_path)
+    }
+
+    pub fn read_asset_for_caller(
+        &self,
+        caller: CallerRole,
+        rel_path: &str,
+    ) -> CoreResult<AssetData> {
         let abs_path = self.guard.resolve_vault_path(rel_path, AccessMode::Read)?;
+        let canonical_rel = self.guard.relative_path(&abs_path)?;
+        if caller != CallerRole::HumanUI && self.is_embedded_repo_path(&canonical_rel) {
+            return Err(CoreError::AccessDenied(format!(
+                "path '{canonical_rel}' is inside an embedded code repo; non-human callers must use project.read_repo_file (gated by allow_source_egress)"
+            )));
+        }
         if !abs_path.exists() {
             return Err(CoreError::NotFound(format!("asset not found: {rel_path}")));
         }
@@ -700,7 +742,6 @@ impl VaultService {
             )));
         }
         let bytes = fs::read(&abs_path)?;
-        let canonical_rel = self.guard.relative_path(&abs_path)?;
         let mime_type = detect_mime_type(&abs_path).to_string();
         Ok(AssetData {
             path: canonical_rel,

@@ -79,6 +79,14 @@ impl ProposalService {
         Ok(())
     }
 
+    fn sleep_egress_policy(&self) -> EgressPolicy {
+        let policy = EgressPolicy::new(Arc::clone(&self.guard));
+        match self.embedded_index {
+            Some(ref idx) => policy.with_embedded_index(Arc::clone(idx)),
+            None => policy,
+        }
+    }
+
     pub fn storage_dir(&self) -> Option<&Path> {
         self.storage_dir.as_deref()
     }
@@ -128,8 +136,7 @@ impl ProposalService {
         let mut warnings = Vec::new();
         let mut move_locks = BTreeMap::new();
 
-        let sleep_egress = (caller == CallerRole::SleepAgent)
-            .then(|| EgressPolicy::new(Arc::clone(&self.guard)));
+        let sleep_egress = (caller == CallerRole::SleepAgent).then(|| self.sleep_egress_policy());
 
         for op in req.ops {
             if let Some(ref egress) = sleep_egress {
@@ -449,8 +456,7 @@ impl ProposalService {
         companion_audio_moves: Vec<(String, String)>,
         supplied_relink_edits: Vec<EditFileOp>,
     ) -> CoreResult<(ProposalOp, Vec<ProposalWarning>, BTreeMap<String, String>)> {
-        let sleep_egress = (caller == CallerRole::SleepAgent)
-            .then(|| EgressPolicy::new(Arc::clone(&self.guard)));
+        let sleep_egress = (caller == CallerRole::SleepAgent).then(|| self.sleep_egress_policy());
         let from_abs = self
             .guard
             .resolve_vault_path(&from, AccessMode::WriteAgent)?;

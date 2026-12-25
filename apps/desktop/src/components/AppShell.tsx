@@ -1,0 +1,1397 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Check,
+  Columns2,
+  FileText,
+  FileType,
+  Mic,
+  Moon,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
+  Paperclip,
+  Save,
+  Search,
+  Settings,
+  Sun,
+  X,
+} from 'lucide-react';
+import {
+  CoreApiError,
+  coreClient,
+  isTauriRuntime,
+  type CaptureJob,
+  type GitSummary,
+  type GlossaryEntry,
+  type ImportResult,
+  type NoteDocument,
+  type ProjectManifest,
+  type Proposal,
+  type RecordingSession,
+  type RecordingState,
+  type RecordingStatus,
+  type TreeEntry,
+  type UpsertProjectBindingReq,
+} from '../lib/coreClient';
+import { Sidebar } from './Sidebar';
+import { EditorPane } from './EditorPane';
+import { CommandPalette } from './CommandPalette';
+import { ImageViewer } from './ImageViewer';
+import { PdfViewer } from './PdfViewer';
+import { ProposalWorkbench } from './ProposalWorkbench';
+import { RightContextRail } from './RightContextRail';
+import { GlossaryView } from './GlossaryView';
+import { ProjectSettingsSheet } from './ProjectSettingsSheet';
+import { CaptureModal } from './CaptureModal';
+import { RecordingPill } from './RecordingPill';
+import { SettingsModal } from './SettingsModal';
+import type { NoteIndexEntry } from './cm6/wikilinks';
+
+type ThemeMode = 'light' | 'dark';
+
+function detectInitialTheme(): ThemeMode {
+  if (typeof window === 'undefined') return 'light';
+  const stored = window.localStorage.getItem('knote.theme');
+  if (stored === 'light' || stored === 'dark') return stored;
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+function isPdfPath(path: string): boolean {
+  return /\.pdf$/i.test(path);
+}
+
+function isImagePath(path: string): boolean {
+  return /\.(png|jpe?g|gif|webp|svg|bmp|ico)$/i.test(path);
+}
+
+function findFirstFileMatching(
+  entries: TreeEntry[],
+  predicate: (path: string) => boolean,
+): string | null {
+  for (const entry of entries) {
+    if (entry.name === '.agent-kb') continue;
+    if (entry.kind === 'file' && predicate(entry.path)) return entry.path;
+    if (entry.kind === 'dir' && entry.children) {
+      const nested = findFirstFileMatching(entry.children, predicate);
+      if (nested) return nested;
+    }
+  }
+  return null;
+}
+
+function findFirstFile(entries: TreeEntry[]): string | null {
+  return (
+    findFirstFileMatching(entries, (p) => /\.md$/i.test(p)) ??
+    findFirstFileMatching(entries, () => true)
+  );
+}
+
+function treeContainsPath(entries: TreeEntry[], target: string): boolean {
+  for (const entry of entries) {
+    if (entry.kind === 'file' && entry.path === target) return true;
+    if (entry.kind === 'dir' && entry.children && treeContainsPath(entry.children, target)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function flattenIndexEntries(entries: TreeEntry[], out: NoteIndexEntry[] = []): NoteIndexEntry[] {
+  for (const entry of entries) {
+    if (entry.kind === 'file') {
+      if (/\.(md|markdown|pdf)$/i.test(entry.path)) {
+        const stem = entry.name.replace(/\.(md|markdown)$/i, '');
+        out.push({ path: entry.path, title: stem, stem });
+      }
+    } else if (entry.children) {
+      flattenIndexEntries(entry.children, out);
+    }
+  }
+  return out;
+}
+
+function tabLabel(path: string): string {
+  const base = path.split('/').pop() ?? path;
+  return base.replace(/\.(md|markdown)$/i, '');
+}
+
+function normalizeText(content: string): string {
+  return content.replace(/\r\n/g, '\n');
+}
+
+function normalizeEol(content: string): { text: string; eol: '\r\n' | '\n' } {
+  const eol: '\r\n' | '\n' = content.includes('\r\n') ? '\r\n' : '\n';
+  return { text: normalizeText(content), eol };
+}
+
+function restoreEol(text: string, eol: '\r\n' | '\n'): string {
+  return eol === '\r\n' ? text.replace(/\r?\n/g, '\r\n') : text;
+}
+
+export function AppShell() {
+  const [theme, setTheme] = useState<ThemeMode>(detectInitialTheme);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [vaultName, setVaultName] = useState('Vault');
+  const [connected, setConnected] = useState(false);
+  const [loadingTree, setLoadingTree] = useState(true);
+  const [entries, setEntries] = useState<TreeEntry[]>([]);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+
+  const [tabs, setTabs] = useState<string[]>([]);
+  const [activePath, setActivePath] = useState<string | null>(null);
+  const [activePdfPath, setActivePdfPath] = useState<string | null>(null);
+  const [splitPath, setSplitPath] = useState<string | null>(null);
+  const [splitDoc, setSplitDoc] = useState<NoteDocument | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [proposalsOpen, setProposalsOpen] = useState(false);
+  const [focusedProposalId, setFocusedProposalId] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [proposals, setProposals] = useState<Proposal[]>([]);
+  const [pendingProposalsCount, setPendingProposalsCount] = useState(0);
+  const [loadingProposals, setLoadingProposals] = useState(false);
+  const [refreshLinksTick, setRefreshLinksTick] = useState(0);
+
+  const [projects, setProjects] = useState<ProjectManifest[]>([]);
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [rightRailOpen, setRightRailOpen] = useState(true);
+  const [gitSummary, setGitSummary] = useState<GitSummary | null>(null);
+  const [loadingGit, setLoadingGit] = useState(false);
+  const [togglingEgress, setTogglingEgress] = useState(false);
+  const [glossaryViewOpen, setGlossaryViewOpen] = useState(false);
+  const [glossaryEntries, setGlossaryEntries] = useState<GlossaryEntry[]>([]);
+  const [glossarySha, setGlossarySha] = useState<string | null>(null);
+  const [projectSheetOpen, setProjectSheetOpen] = useState(false);
+  const [editingProject, setEditingProject] = useState<ProjectManifest | null>(null);
+
+  const [captureOpen, setCaptureOpen] = useState(false);
+  const [captureInitialTab, setCaptureInitialTab] = useState<'doubao' | 'record'>('doubao');
+  const [recordingState, setRecordingState] = useState<RecordingState>('idle');
+  const [recordingSession, setRecordingSession] = useState<RecordingSession | null>(null);
+  const [recordingStatus, setRecordingStatus] = useState<RecordingStatus | null>(null);
+  const [captureJobs, setCaptureJobs] = useState<CaptureJob[]>([]);
+  const [recElapsedSec, setRecElapsedSec] = useState(0);
+  const [recMicDb, setRecMicDb] = useState(-60);
+  const [recSysDb, setRecSysDb] = useState(-60);
+  const [stoppingRec, setStoppingRec] = useState(false);
+
+  const [activeDoc, setActiveDoc] = useState<NoteDocument | null>(null);
+  const [draft, setDraft] = useState('');
+  const [eol, setEol] = useState<'\r\n' | '\n'>('\n');
+  const [saving, setSaving] = useState(false);
+  const [saveBadge, setSaveBadge] = useState<'idle' | 'saved' | 'conflict' | 'error'>('idle');
+  const [conflictMessage, setConflictMessage] = useState<string | null>(null);
+
+  const initialAutoSelectedRef = useRef(false);
+  const activeDocRef = useRef<NoteDocument | null>(null);
+  const draftRef = useRef('');
+  const eolRef = useRef<'\r\n' | '\n'>('\n');
+  const docEpochRef = useRef(0);
+  const openSeqRef = useRef(0);
+  const gitSummarySeqRef = useRef(0);
+  const pendingNavRef = useRef(false);
+  const saveIdRef = useRef(0);
+  const inFlightSaveRef = useRef<{
+    id: number;
+    epoch: number;
+    promise: Promise<boolean>;
+  } | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const attachmentTriggerRef = useRef<((file: File) => void) | null>(null);
+
+  const noteEntries = useMemo(() => flattenIndexEntries(entries), [entries]);
+  const topScopes = useMemo(
+    () => entries.filter((e) => e.kind === 'dir').map((e) => e.name),
+    [entries],
+  );
+
+  const currentDisplayPath = activePdfPath ?? activeDoc?.path ?? null;
+
+  const activeProject = useMemo(() => {
+    if (projects.length === 0 || glossaryViewOpen) return null;
+    if (currentDisplayPath) {
+      return (
+        projects.find(
+          (p) =>
+            currentDisplayPath === p.vault_dir ||
+            currentDisplayPath.startsWith(`${p.vault_dir}/`) ||
+            (p.wiki_page && currentDisplayPath === p.wiki_page),
+        ) ?? null
+      );
+    }
+    if (selectedProjectId) {
+      return projects.find((p) => p.id === selectedProjectId) ?? null;
+    }
+    return null;
+  }, [projects, currentDisplayPath, selectedProjectId, glossaryViewOpen]);
+
+  const isBufferDirty = useCallback(() => {
+    const doc = activeDocRef.current;
+    return doc !== null && draftRef.current !== normalizeText(doc.content);
+  }, []);
+
+  const baselineText = useMemo(
+    () => (activeDoc ? normalizeText(activeDoc.content) : ''),
+    [activeDoc],
+  );
+  const isDirty = activeDoc !== null && draft !== baselineText;
+
+  const dirtyPaths = useMemo(() => {
+    const set = new Set<string>();
+    if (isDirty && activeDoc) set.add(activeDoc.path);
+    return set;
+  }, [isDirty, activeDoc]);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      window.localStorage.setItem('knote.theme', theme);
+    } catch {
+      // Ignore storage error.
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    if (isTauriRuntime()) {
+      document.documentElement.classList.add('is-tauri');
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!splitPath || isPdfPath(splitPath) || isImagePath(splitPath)) {
+      setSplitDoc(null);
+      return;
+    }
+    let cancelled = false;
+    void coreClient
+      .readNote(splitPath)
+      .then((doc) => {
+        if (!cancelled) setSplitDoc(doc);
+      })
+      .catch(() => {
+        if (!cancelled) setSplitDoc(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [splitPath, refreshLinksTick]);
+
+  const handleSave = useCallback(async (): Promise<boolean> => {
+    const targetDoc = activeDocRef.current;
+    if (!targetDoc) return true;
+
+    const currentEpoch = docEpochRef.current;
+    if (inFlightSaveRef.current?.epoch === currentEpoch) {
+      return inFlightSaveRef.current.promise;
+    }
+
+    const saveId = ++saveIdRef.current;
+    const sentDraft = draftRef.current;
+    const sentEol = eolRef.current;
+    const payload = restoreEol(sentDraft, sentEol);
+
+    const runSave = async (): Promise<boolean> => {
+      setSaving(true);
+      setConflictMessage(null);
+      try {
+        const saved = await coreClient.writeNoteHuman(
+          targetDoc.path,
+          payload,
+          targetDoc.sha256,
+        );
+        // Ignore stale save responses from before a note switch or reload.
+        if (docEpochRef.current !== currentEpoch) {
+          return true;
+        }
+        activeDocRef.current = saved;
+        setActiveDoc(saved);
+        if (draftRef.current === sentDraft) {
+          const normalizedSaved = normalizeText(saved.content);
+          draftRef.current = normalizedSaved;
+          setDraft(normalizedSaved);
+          setSaveBadge('saved');
+        } else {
+          // Concurrent edits arrived while PUT was in flight; preserve them and stay dirty.
+          setSaveBadge('idle');
+        }
+        setRefreshLinksTick((t) => t + 1);
+        return true;
+      } catch (err) {
+        if (docEpochRef.current === currentEpoch) {
+          if (err instanceof CoreApiError && err.status === 409) {
+            setSaveBadge('conflict');
+            setConflictMessage('该文件已在外部被修改（SHA-256 冲突），为防止覆写已中止保存。');
+          } else {
+            setSaveBadge('error');
+            setErrorBanner(err instanceof Error ? err.message : '保存失败');
+          }
+        }
+        return false;
+      } finally {
+        if (inFlightSaveRef.current?.id === saveId) {
+          inFlightSaveRef.current = null;
+          setSaving(false);
+        }
+      }
+    };
+
+    const promise = runSave();
+    inFlightSaveRef.current = { id: saveId, epoch: currentEpoch, promise };
+    return promise;
+  }, []);
+
+  const addTab = useCallback((path: string) => {
+    setTabs((prev) => (prev.includes(path) ? prev : [...prev, path]));
+  }, []);
+
+  const openNote = useCallback(
+    async (
+      path: string,
+      options?: { forceReload?: boolean; split?: boolean; suppressNotFoundBanner?: boolean },
+    ): Promise<boolean> => {
+      const forceReload = options?.forceReload ?? false;
+      if (options?.split) {
+        setSplitPath(path);
+        return true;
+      }
+
+      if (isPdfPath(path)) {
+        const seq = ++openSeqRef.current;
+        pendingNavRef.current = true;
+        try {
+          while (inFlightSaveRef.current?.epoch === docEpochRef.current || isBufferDirty()) {
+            const ok = await handleSave();
+            if (openSeqRef.current !== seq) return false;
+            if (!ok) {
+              pendingNavRef.current = false;
+              return false;
+            }
+          }
+          docEpochRef.current += 1;
+          inFlightSaveRef.current = null;
+          setSaving(false);
+          activeDocRef.current = null;
+          draftRef.current = '';
+          setActiveDoc(null);
+          setDraft('');
+          setActivePdfPath(path);
+          setActivePath(path);
+          setGlossaryViewOpen(false);
+          setErrorBanner(null);
+          setConflictMessage(null);
+          setSaveBadge('idle');
+          addTab(path);
+          pendingNavRef.current = false;
+          try {
+            window.sessionStorage.setItem('knote.last_note', path);
+          } catch {
+            // Ignore storage error.
+          }
+          return true;
+        } catch (err) {
+          if (openSeqRef.current !== seq) return false;
+          pendingNavRef.current = false;
+          setErrorBanner(err instanceof Error ? err.message : '打开 PDF 失败');
+          return false;
+        }
+      }
+
+      if (isImagePath(path)) {
+        setSplitPath(path);
+        return true;
+      }
+
+      const current = activeDocRef.current;
+      if (!forceReload && current?.path === path && !activePdfPath) {
+        openSeqRef.current += 1;
+        pendingNavRef.current = false;
+        addTab(path);
+        return true;
+      }
+
+      const seq = ++openSeqRef.current;
+      pendingNavRef.current = !forceReload;
+
+      try {
+        if (!forceReload) {
+          // Drain in-flight saves and keep flushing until live buffer is completely clean.
+          while (inFlightSaveRef.current?.epoch === docEpochRef.current || isBufferDirty()) {
+            const ok = await handleSave();
+            if (openSeqRef.current !== seq) return false;
+            if (!ok) {
+              pendingNavRef.current = false;
+              return false;
+            }
+          }
+        }
+
+        setErrorBanner(null);
+        setConflictMessage(null);
+        setSaveBadge('idle');
+
+        const doc = await coreClient.readNote(path);
+        if (openSeqRef.current !== seq) return false;
+        if (!forceReload && isBufferDirty()) {
+          pendingNavRef.current = false;
+          return false;
+        }
+
+        const normalized = normalizeEol(doc.content);
+        docEpochRef.current += 1;
+        inFlightSaveRef.current = null;
+        setSaving(false);
+        activeDocRef.current = doc;
+        draftRef.current = normalized.text;
+        eolRef.current = normalized.eol;
+        setActivePdfPath(null);
+        setActivePath(doc.path);
+        setActiveDoc(doc);
+        setDraft(normalized.text);
+        setEol(normalized.eol);
+        setGlossaryViewOpen(false);
+        addTab(doc.path);
+        pendingNavRef.current = false;
+        try {
+          window.sessionStorage.setItem('knote.last_note', doc.path);
+        } catch {
+          // Ignore storage error.
+        }
+        return true;
+      } catch (err) {
+        if (openSeqRef.current !== seq) return false;
+        pendingNavRef.current = false;
+        if (
+          options?.suppressNotFoundBanner &&
+          err instanceof CoreApiError &&
+          err.status === 404
+        ) {
+          return false;
+        }
+        const message = err instanceof Error ? err.message : '读取笔记失败';
+        setErrorBanner(message);
+        return false;
+      }
+    },
+    [handleSave, isBufferDirty, addTab, activePdfPath],
+  );
+
+  const closeTab = useCallback(
+    async (path: string) => {
+      const idx = tabs.indexOf(path);
+      if (idx === -1) return;
+      const next = tabs.filter((p) => p !== path);
+
+      if (activePath === path) {
+        const fallback = next[Math.min(idx, next.length - 1)] ?? null;
+        if (fallback) {
+          const ok = await openNote(fallback);
+          if (!ok) return;
+        } else {
+          // Flush any dirty edits before closing the last open tab.
+          while (inFlightSaveRef.current?.epoch === docEpochRef.current || isBufferDirty()) {
+            const ok = await handleSave();
+            if (!ok) return;
+          }
+          docEpochRef.current += 1;
+          inFlightSaveRef.current = null;
+          setSaving(false);
+          activeDocRef.current = null;
+          draftRef.current = '';
+          setActiveDoc(null);
+          setActivePdfPath(null);
+          setActivePath(null);
+          setDraft('');
+          setSaveBadge('idle');
+          setConflictMessage(null);
+        }
+      }
+
+      setTabs((prev) => prev.filter((p) => p !== path));
+    },
+    [tabs, activePath, openNote, handleSave, isBufferDirty],
+  );
+
+  const openTarget = useCallback(
+    async (rawTarget: string, opts: { split: boolean }) => {
+      try {
+        const resolved = await coreClient.resolveLink(rawTarget, activeDocRef.current?.path ?? activePdfPath);
+        if (resolved) {
+          await openNote(resolved, { split: opts.split });
+        } else {
+          setErrorBanner(`未找到双链目标：[[${rawTarget}]]`);
+        }
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : `解析双链失败：${rawTarget}`);
+      }
+    },
+    [openNote, activePdfPath],
+  );
+
+  const refreshProjects = useCallback(async () => {
+    try {
+      const list = await coreClient.listProjects();
+      setProjects(list);
+    } catch {
+      // Non-fatal during initial disconnect state.
+    }
+  }, []);
+
+  const refreshGlossary = useCallback(async () => {
+    try {
+      const res = await coreClient.listGlossary();
+      setGlossaryEntries(res.entries);
+      setGlossarySha(res.sha256 ?? null);
+    } catch {
+      // Non-fatal during initial disconnect state.
+    }
+  }, []);
+
+  const refreshGitSummary = useCallback(async (project: ProjectManifest | null) => {
+    const seq = ++gitSummarySeqRef.current;
+    if (!project || !project.repo_path) {
+      setGitSummary(null);
+      setLoadingGit(false);
+      return;
+    }
+    setGitSummary((prev) => (prev?.project_id === project.id ? prev : null));
+    setLoadingGit(true);
+    try {
+      const summary = await coreClient.getProjectGitSummary(project.id);
+      if (gitSummarySeqRef.current !== seq) return;
+      setGitSummary(summary);
+    } catch {
+      if (gitSummarySeqRef.current !== seq) return;
+      setGitSummary(null);
+    } finally {
+      if (gitSummarySeqRef.current === seq) {
+        setLoadingGit(false);
+      }
+    }
+  }, []);
+
+  const refreshProposals = useCallback(async () => {
+    setLoadingProposals(true);
+    try {
+      const res = await coreClient.listProposals();
+      setProposals(res.proposals);
+      setPendingProposalsCount(res.pending_count);
+    } catch {
+      // Non-fatal during initial disconnect state.
+    } finally {
+      setLoadingProposals(false);
+    }
+  }, []);
+
+  const refreshCaptureState = useCallback(async () => {
+    try {
+      const [status, jobs] = await Promise.all([
+        coreClient.getRecordingStatus(),
+        coreClient.listCaptureJobs(),
+      ]);
+      setRecordingStatus(status);
+      setRecordingState(status.state);
+      setRecordingSession(status.session ?? null);
+      setCaptureJobs(jobs);
+    } catch {
+      // Non-fatal during initial disconnect state.
+    }
+  }, []);
+
+  const refreshTree = useCallback(
+    async (autoSelect = false) => {
+      setLoadingTree(true);
+      try {
+        const [health, tree] = await Promise.all([
+          coreClient.health(),
+          coreClient.listTree(),
+        ]);
+        setConnected(health.ok);
+        setVaultName(health.vault_name);
+        setEntries(tree);
+        setErrorBanner(null);
+        void refreshProposals();
+        void refreshProjects();
+        void refreshGlossary();
+        void refreshCaptureState();
+
+        if (autoSelect && !initialAutoSelectedRef.current) {
+          initialAutoSelectedRef.current = true;
+          let preferred: string | null = null;
+          try {
+            preferred = window.sessionStorage.getItem('knote.last_note');
+          } catch {
+            preferred = null;
+          }
+          const firstFile = findFirstFile(tree);
+          if (preferred && treeContainsPath(tree, preferred)) {
+            const opened = await openNote(preferred, { suppressNotFoundBanner: true });
+            if (!opened) {
+              try {
+                window.sessionStorage.removeItem('knote.last_note');
+              } catch {
+                // Ignore storage error.
+              }
+              if (firstFile && firstFile !== preferred) {
+                await openNote(firstFile);
+              }
+            }
+          } else {
+            if (preferred) {
+              try {
+                window.sessionStorage.removeItem('knote.last_note');
+              } catch {
+                // Ignore storage error.
+              }
+            }
+            if (firstFile) {
+              await openNote(firstFile);
+            }
+          }
+        }
+      } catch (err) {
+        setConnected(false);
+        const message = err instanceof Error ? err.message : '无法连接 Knote Core';
+        setErrorBanner(message);
+      } finally {
+        setLoadingTree(false);
+      }
+    },
+    [openNote, refreshProposals, refreshProjects, refreshGlossary, refreshCaptureState],
+  );
+
+  useEffect(() => {
+    void refreshGitSummary(activeProject);
+  }, [activeProject?.id, activeProject?.repo_path, activeProject?.repo_status, activeProject?.allow_source_egress, refreshGitSummary]);
+
+  useEffect(() => {
+    void refreshTree(true);
+  }, [refreshTree]);
+
+  useEffect(() => {
+    return coreClient.subscribeEvents((event) => {
+      if (event.type === 'vault_changed') {
+        void refreshTree(false);
+        setRefreshLinksTick((t) => t + 1);
+      } else if (event.type === 'proposal_updated') {
+        setPendingProposalsCount(event.pending_count);
+        void refreshProposals();
+      } else if (event.type === 'recording_level') {
+        setRecMicDb(event.mic_db);
+        setRecSysDb(event.sys_db);
+        setRecElapsedSec(event.elapsed_sec);
+      } else if (event.type === 'recording_state_changed') {
+        setRecordingState(event.state);
+        setRecordingSession(event.session ?? null);
+        if (event.state === 'idle') {
+          setRecElapsedSec(0);
+          setRecMicDb(-60);
+          setRecSysDb(-60);
+          setStoppingRec(false);
+        }
+        void refreshCaptureState();
+      } else if (event.type === 'capture_job_updated') {
+        void refreshCaptureState();
+        if (event.status === 'completed' && event.transcript_path) {
+          void refreshTree(false);
+        }
+      }
+    });
+  }, [refreshTree, refreshProposals, refreshCaptureState]);
+
+  useEffect(() => {
+    if (recordingState !== 'recording' || !recordingSession) return;
+    const timer = window.setInterval(() => {
+      const elapsed = Math.max(0, (Date.now() - recordingSession.started_at_ms) / 1000);
+      setRecElapsedSec((prev) => (elapsed > prev ? elapsed : prev));
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [recordingState, recordingSession]);
+
+  const handleStopRecording = useCallback(
+    async (provider?: string) => {
+      if (!recordingSession) return;
+      setStoppingRec(true);
+      try {
+        const job = await coreClient.stopRecording(recordingSession.session_id, provider);
+        await refreshCaptureState();
+        await refreshTree(false);
+        if (job.status === 'completed' && job.transcript_path) {
+          await openNote(job.transcript_path, { forceReload: true });
+          if (job.gitignore_status?.status === 'needs_confirmation') {
+            setCaptureInitialTab('record');
+            setCaptureOpen(true);
+          }
+        } else if (job.status === 'failed') {
+          setErrorBanner(
+            `录音已安全保存，但转写失败：${job.last_error ?? '请配置 BYOK ASR API Key 后重试'}`,
+          );
+          setCaptureInitialTab('record');
+          setCaptureOpen(true);
+        }
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : '停止录音失败');
+      } finally {
+        setStoppingRec(false);
+      }
+    },
+    [recordingSession, refreshCaptureState, refreshTree, openNote],
+  );
+
+  const handleTranscriptImported = useCallback(
+    (result: ImportResult) => {
+      void refreshTree(false);
+      void openNote(result.path, { forceReload: true });
+    },
+    [refreshTree, openNote],
+  );
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && proposalsOpen && !paletteOpen) {
+        e.preventDefault();
+        setProposalsOpen(false);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((prev) => !prev);
+        return;
+      }
+      if (e.defaultPrevented) return;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        setSidebarCollapsed((prev) => !prev);
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void handleSave();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleSave, proposalsOpen, paletteOpen]);
+
+  const handleApproveProposal = useCallback(
+    async (id: string) => {
+      const res = await coreClient.approveProposal(id);
+      const movedMap = new Map<string, string>();
+      const editedPaths = new Set<string>();
+      for (const entry of res.applied_paths) {
+        const arrowIdx = entry.indexOf(' -> ');
+        if (arrowIdx !== -1) {
+          const from = entry.slice(0, arrowIdx);
+          const to = entry.slice(arrowIdx + 4);
+          movedMap.set(from, to);
+        } else {
+          editedPaths.add(entry);
+        }
+      }
+
+      if (movedMap.size > 0) {
+        setTabs((prev) => prev.map((p) => movedMap.get(p) ?? p));
+        if (splitPath && movedMap.has(splitPath)) {
+          setSplitPath(movedMap.get(splitPath) ?? null);
+        }
+        try {
+          const lastNote = window.sessionStorage.getItem('knote.last_note');
+          if (lastNote && movedMap.has(lastNote)) {
+            window.sessionStorage.setItem('knote.last_note', movedMap.get(lastNote)!);
+          }
+        } catch {
+          // Ignore storage error.
+        }
+      }
+
+      await refreshProposals();
+      await refreshTree(false);
+      setRefreshLinksTick((t) => t + 1);
+
+      const current = activeDocRef.current;
+      if (current && !isBufferDirty()) {
+        const movedDest = movedMap.get(current.path);
+        if (movedDest) {
+          await openNote(movedDest, { forceReload: true });
+        } else if (editedPaths.has(current.path)) {
+          await openNote(current.path, { forceReload: true });
+        }
+      }
+    },
+    [refreshProposals, refreshTree, isBufferDirty, openNote, splitPath],
+  );
+
+  const handleRejectProposal = useCallback(
+    async (id: string, reason?: string) => {
+      await coreClient.rejectProposal(id, reason);
+      await refreshProposals();
+    },
+    [refreshProposals],
+  );
+
+  const handleSaveProjectBinding = useCallback(
+    async (req: UpsertProjectBindingReq) => {
+      const saved = await coreClient.upsertProjectBinding(req);
+      setSelectedProjectId(saved.id);
+      await refreshProjects();
+      await refreshGitSummary(saved);
+      void refreshTree(false);
+    },
+    [refreshProjects, refreshGitSummary, refreshTree],
+  );
+
+  const handleToggleSourceEgress = useCallback(
+    async (project: ProjectManifest, nextAllow: boolean) => {
+      if (!project.repo_path) return;
+      setTogglingEgress(true);
+      try {
+        const updated = await coreClient.upsertProjectBinding({
+          project_id: project.id,
+          repo_path: project.repo_path,
+          allow_source_egress: nextAllow,
+          display_name: project.display_name,
+          vault_dir: project.vault_dir,
+          wiki_page: null,
+        });
+        await refreshProjects();
+        await refreshGitSummary(updated);
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : '更新出站策略失败');
+      } finally {
+        setTogglingEgress(false);
+      }
+    },
+    [refreshProjects, refreshGitSummary],
+  );
+
+  const breadcrumbParts = glossaryViewOpen
+    ? ['术语纠偏表']
+    : currentDisplayPath
+      ? currentDisplayPath.split('/')
+      : [];
+
+  return (
+    <div className="knote-shell">
+      <Sidebar
+        vaultName={vaultName}
+        entries={entries}
+        projects={projects}
+        activePath={glossaryViewOpen ? null : currentDisplayPath}
+        activeProjectId={activeProject?.id ?? null}
+        glossaryOpen={glossaryViewOpen}
+        dirtyPaths={dirtyPaths}
+        connected={connected}
+        loading={loadingTree}
+        collapsed={sidebarCollapsed}
+        onSelectNote={(path) => {
+          setGlossaryViewOpen(false);
+          void openNote(path);
+        }}
+        onSelectProject={(projectId) => setSelectedProjectId(projectId)}
+        onOpenProjectSettings={(project) => {
+          setEditingProject(project);
+          setProjectSheetOpen(true);
+        }}
+        onOpenGlossary={() => setGlossaryViewOpen(true)}
+        onRefresh={() => void refreshTree(false)}
+        onCollapse={() => setSidebarCollapsed(true)}
+      />
+
+      <main className="knote-main">
+        <header className="knote-toolbar" data-tauri-drag-region>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              minWidth: 0,
+              overflow: 'hidden',
+              paddingLeft: sidebarCollapsed && isTauriRuntime() ? 68 : 0,
+            }}
+          >
+            {sidebarCollapsed && (
+              <button
+                type="button"
+                className="knote-btn knote-btn-icon"
+                title="展开侧栏 (⌘B)"
+                aria-label="展开侧栏"
+                onClick={() => setSidebarCollapsed(false)}
+              >
+                <PanelLeftOpen size={15} strokeWidth={1.75} />
+              </button>
+            )}
+
+            <div
+              data-testid="breadcrumb"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                minWidth: 0,
+                fontSize: 13,
+                color: 'var(--text-secondary)',
+                overflow: 'hidden',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {breadcrumbParts.length === 0 ? (
+                <span>工作台</span>
+              ) : (
+                breadcrumbParts.map((part, idx) => (
+                  <span
+                    key={`${part}-${idx}`}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      minWidth: 0,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      color:
+                        idx === breadcrumbParts.length - 1
+                          ? 'var(--text-primary)'
+                          : 'var(--text-secondary)',
+                      fontWeight: idx === breadcrumbParts.length - 1 ? 500 : 400,
+                    }}
+                  >
+                    {idx > 0 && <span style={{ color: 'var(--text-tertiary)' }}>/</span>}
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{part}</span>
+                  </span>
+                ))
+              )}
+              {isDirty && (
+                <span
+                  data-testid="dirty-indicator"
+                  title="有未保存更改"
+                  style={{
+                    width: 7,
+                    height: 7,
+                    borderRadius: '9999px',
+                    background: 'var(--accent)',
+                    flexShrink: 0,
+                  }}
+                />
+              )}
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="knote-btn knote-btn-surface"
+              data-testid="palette-trigger"
+              title="快速搜索与跳转 (⌘K)"
+              onClick={() => setPaletteOpen(true)}
+            >
+              <Search size={13} strokeWidth={1.85} />
+              <span>搜索</span>
+              <span style={{ opacity: 0.65, fontSize: 11, fontFamily: 'var(--font-mono)' }}>⌘K</span>
+            </button>
+
+            <button
+              type="button"
+              className={`knote-btn knote-capture-trigger${recordingState === 'recording' ? ' is-recording' : ''}`}
+              data-testid="capture-trigger"
+              title="一键双轨录音或导入豆包转写稿"
+              onClick={() => {
+                setCaptureInitialTab('doubao');
+                setCaptureOpen(true);
+              }}
+            >
+              <Mic size={13} strokeWidth={2} />
+              <span>{recordingState === 'recording' ? '录音中…' : '录音 / 导豆包'}</span>
+            </button>
+
+            <button
+              type="button"
+              className={`knote-btn knote-proposal-pill${pendingProposalsCount > 0 ? ' has-pending' : ''}`}
+              data-testid="proposals-trigger"
+              title="待审提案队列"
+              aria-label={`提案队列（${pendingProposalsCount} 条待审）`}
+              onClick={() => {
+                setProposalsOpen((prev) => !prev);
+                void refreshProposals();
+              }}
+            >
+              <span aria-hidden="true">🌙</span>
+              <span data-testid="proposals-badge" className="knote-proposal-badge-num">
+                {pendingProposalsCount}
+              </span>
+            </button>
+
+            {activeDoc && !activePdfPath && (
+              <>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*,application/pdf"
+                  data-testid="attachment-file-input"
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) attachmentTriggerRef.current?.(file);
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  className="knote-btn knote-btn-icon"
+                  title="插入本地图片或 PDF 附件"
+                  aria-label="插入附件"
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <Paperclip size={15} strokeWidth={1.75} />
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              className={`knote-btn knote-btn-icon${splitPath ? ' knote-btn-icon-active' : ''}`}
+              data-testid="split-toggle"
+              title={splitPath ? '关闭分屏' : '分屏对照当前笔记'}
+              aria-label={splitPath ? '关闭分屏' : '开启分屏'}
+              onClick={() => {
+                if (splitPath) {
+                  setSplitPath(null);
+                } else if (currentDisplayPath) {
+                  setSplitPath(currentDisplayPath);
+                }
+              }}
+            >
+              <Columns2 size={15} strokeWidth={1.75} />
+            </button>
+
+            {saveBadge === 'saved' && !isDirty && (
+              <span className="knote-pill knote-pill-ok" data-testid="save-status">
+                <Check size={11} strokeWidth={2.5} />
+                已保存
+              </span>
+            )}
+            {saveBadge === 'conflict' && (
+              <span className="knote-pill knote-pill-warn" data-testid="save-status">
+                冲突未保存
+              </span>
+            )}
+
+            <button
+              type="button"
+              className={`knote-btn${isDirty ? ' knote-btn-primary' : ' knote-btn-surface'}`}
+              data-testid="save-button"
+              disabled={!activeDoc || saving}
+              onClick={() => void handleSave()}
+            >
+              <Save size={13} strokeWidth={1.9} />
+              <span>{saving ? '保存中…' : '保存'}</span>
+              <span style={{ opacity: 0.72, fontSize: 11, fontFamily: 'var(--font-mono)' }}>
+                ⌘S
+              </span>
+            </button>
+
+            <button
+              type="button"
+              className="knote-btn knote-btn-icon"
+              data-testid="settings-trigger"
+              title="设置（LLM / ASR / 睡眠巩固 / memsearch / MCP）"
+              aria-label="打开设置"
+              onClick={() => setSettingsOpen(true)}
+            >
+              <Settings size={15} strokeWidth={1.75} />
+            </button>
+
+            <button
+              type="button"
+              className="knote-btn knote-btn-icon"
+              data-testid="theme-toggle"
+              title={theme === 'light' ? '切换深色外观' : '切换浅色外观'}
+              aria-label={theme === 'light' ? '切换深色外观' : '切换浅色外观'}
+              onClick={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
+            >
+              {theme === 'light' ? <Moon size={15} strokeWidth={1.75} /> : <Sun size={15} strokeWidth={1.75} />}
+            </button>
+
+            <button
+              type="button"
+              className={`knote-btn knote-btn-icon${rightRailOpen ? ' knote-btn-icon-active' : ''}`}
+              data-testid="context-rail-toggle"
+              title={rightRailOpen ? '收起右侧关联栏' : '展开右侧关联栏'}
+              aria-label={rightRailOpen ? '收起右侧关联栏' : '展开右侧关联栏'}
+              onClick={() => setRightRailOpen((prev) => !prev)}
+            >
+              {rightRailOpen ? (
+                <PanelRightClose size={15} strokeWidth={1.75} />
+              ) : (
+                <PanelRightOpen size={15} strokeWidth={1.75} />
+              )}
+            </button>
+          </div>
+        </header>
+
+        {tabs.length > 1 && (
+          <div className="knote-tabs" role="tablist" aria-label="已打开文档">
+            {tabs.map((path) => {
+              const active = path === currentDisplayPath;
+              const dirty = dirtyPaths.has(path);
+              return (
+                <div
+                  key={path}
+                  className="knote-tab"
+                  data-active={active}
+                  role="tab"
+                  aria-selected={active}
+                >
+                  <button
+                    type="button"
+                    className="knote-tab-label"
+                    onClick={() => void openNote(path)}
+                    title={path}
+                  >
+                    {isPdfPath(path) ? (
+                      <FileType size={12} style={{ color: 'var(--semantic-orange)', flexShrink: 0 }} />
+                    ) : (
+                      <FileText size={12} style={{ flexShrink: 0, opacity: active ? 1 : 0.7 }} />
+                    )}
+                    <span className="knote-ellipsis">{tabLabel(path)}</span>
+                    {dirty && <span className="knote-tab-dot" aria-label="未保存" />}
+                  </button>
+                  <button
+                    type="button"
+                    className="knote-tab-close"
+                    aria-label={`关闭 ${tabLabel(path)}`}
+                    onClick={() => void closeTab(path)}
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {errorBanner && (
+          <div
+            role="alert"
+            data-testid="error-banner"
+            style={{
+              margin: '12px 24px 0',
+              padding: '10px 14px',
+              borderRadius: 12,
+              background: 'rgba(255, 59, 48, 0.10)',
+              border: '1px solid rgba(255, 59, 48, 0.25)',
+              color: 'var(--text-primary)',
+              fontSize: 13,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+            }}
+          >
+            <span>{errorBanner}</span>
+            <button
+              type="button"
+              className="knote-btn knote-btn-icon"
+              aria-label="关闭提示"
+              onClick={() => setErrorBanner(null)}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
+
+        <div className={`knote-workspace-panes${splitPath && !glossaryViewOpen ? ' is-split' : ''}`}>
+          <div className="knote-pane-primary">
+            {glossaryViewOpen ? (
+              <GlossaryView
+                entries={glossaryEntries}
+                glossarySha={glossarySha}
+                projects={projects}
+                onRefresh={() => void refreshGlossary()}
+                onProposed={() => void refreshProposals()}
+                onClose={() => setGlossaryViewOpen(false)}
+              />
+            ) : activePdfPath ? (
+              <PdfViewer path={activePdfPath} />
+            ) : (
+              <EditorPane
+                doc={activeDoc}
+                draft={draft}
+                eol={eol}
+                theme={theme}
+                conflictMessage={conflictMessage}
+                notes={noteEntries}
+                onChangeDraft={(next) => {
+                  draftRef.current = next;
+                  setDraft(next);
+                  if (saveBadge === 'saved') setSaveBadge('idle');
+                  if (pendingNavRef.current) {
+                    openSeqRef.current += 1;
+                    pendingNavRef.current = false;
+                  }
+                }}
+                onSave={() => void handleSave()}
+                onReloadFromDisk={() => {
+                  if (activeDoc) void openNote(activeDoc.path, { forceReload: true });
+                }}
+                onOpenTarget={(raw, opts) => void openTarget(raw, opts)}
+                onAttachmentError={(msg) => setErrorBanner(msg)}
+                onRegisterAttachmentTrigger={(fn) => {
+                  attachmentTriggerRef.current = fn;
+                }}
+              />
+            )}
+          </div>
+
+          {splitPath && !glossaryViewOpen && (
+            <div className="knote-pane-secondary" data-testid="split-pane">
+              <div className="knote-split-header">
+                <span className="knote-ellipsis" style={{ fontSize: 12, fontWeight: 550 }}>
+                  {tabLabel(splitPath)}
+                </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                  {!isImagePath(splitPath) && (
+                    <button
+                      type="button"
+                      className="knote-btn knote-btn-surface"
+                      style={{ padding: '3px 8px', fontSize: 11.5 }}
+                      onClick={() => {
+                        const target = splitPath;
+                        setSplitPath(null);
+                        void openNote(target);
+                      }}
+                    >
+                      设为主编辑
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="knote-btn knote-btn-icon"
+                    aria-label="关闭分屏"
+                    onClick={() => setSplitPath(null)}
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              </div>
+              {isPdfPath(splitPath) ? (
+                <PdfViewer path={splitPath} />
+              ) : isImagePath(splitPath) ? (
+                <ImageViewer path={splitPath} />
+              ) : (
+                <EditorPane
+                  doc={splitDoc}
+                  draft={splitDoc ? normalizeText(splitDoc.content) : ''}
+                  eol={splitDoc && splitDoc.content.includes('\r\n') ? '\r\n' : '\n'}
+                  theme={theme}
+                  conflictMessage={null}
+                  notes={noteEntries}
+                  readOnly
+                  onChangeDraft={() => {}}
+                  onSave={() => {}}
+                  onReloadFromDisk={() => {}}
+                  onOpenTarget={(raw, opts) => void openTarget(raw, opts)}
+                  onAttachmentError={(msg) => setErrorBanner(msg)}
+                />
+              )}
+            </div>
+          )}
+        </div>
+      </main>
+
+      <RightContextRail
+        open={rightRailOpen}
+        entries={entries}
+        activePath={glossaryViewOpen ? null : activeDoc?.path ?? activePdfPath}
+        activeSha256={activeDoc?.sha256 ?? null}
+        refreshLinksTick={refreshLinksTick}
+        project={activeProject}
+        gitSummary={gitSummary}
+        loadingGit={loadingGit}
+        togglingEgress={togglingEgress}
+        onOpenNote={(path, opts) => {
+          setGlossaryViewOpen(false);
+          void openNote(path, opts);
+        }}
+        onOpenProjectSettings={(project) => {
+          setEditingProject(project);
+          setProjectSheetOpen(true);
+        }}
+        onToggleSourceEgress={(project, nextAllow) => void handleToggleSourceEgress(project, nextAllow)}
+        onOpenProposal={(proposalId) => {
+          setFocusedProposalId(proposalId);
+          setProposalsOpen(true);
+          void refreshProposals();
+        }}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onProposalCreated={() => void refreshProposals()}
+      />
+
+      <CommandPalette
+        open={paletteOpen}
+        notes={noteEntries}
+        scopes={topScopes}
+        onClose={() => setPaletteOpen(false)}
+        onSelectPath={(path, opts) => void openNote(path, opts)}
+      />
+
+      <ProposalWorkbench
+        open={proposalsOpen}
+        proposals={proposals}
+        pendingCount={pendingProposalsCount}
+        loading={loadingProposals}
+        initialSelectedId={focusedProposalId}
+        onClose={() => {
+          setProposalsOpen(false);
+          setFocusedProposalId(null);
+        }}
+        onApprove={handleApproveProposal}
+        onReject={handleRejectProposal}
+        onOpenNote={(path) => void openNote(path)}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        vaultName={vaultName}
+        recordingStatus={recordingStatus}
+        onClose={() => setSettingsOpen(false)}
+        onRefreshCaptureState={refreshCaptureState}
+        onSleepRan={() => void refreshProposals()}
+      />
+
+      <ProjectSettingsSheet
+        open={projectSheetOpen}
+        project={editingProject}
+        onClose={() => setProjectSheetOpen(false)}
+        onSave={handleSaveProjectBinding}
+      />
+
+      <CaptureModal
+        open={captureOpen}
+        initialTab={captureInitialTab}
+        projects={projects}
+        defaultProjectId={activeProject?.vault_dir ?? projects[0]?.vault_dir ?? null}
+        recordingState={recordingState}
+        recordingStatus={recordingStatus}
+        jobs={captureJobs}
+        onClose={() => setCaptureOpen(false)}
+        onImported={handleTranscriptImported}
+        onRecordingStarted={(session) => {
+          setRecordingSession(session);
+          setRecordingState('recording');
+          setRecElapsedSec(0);
+        }}
+        onStopRecording={handleStopRecording}
+        onRefreshCaptureState={refreshCaptureState}
+        onOpenNote={(path) => {
+          setGlossaryViewOpen(false);
+          void openNote(path);
+        }}
+      />
+
+      <RecordingPill
+        state={recordingState}
+        session={recordingSession}
+        elapsedSec={recElapsedSec}
+        micDb={recMicDb}
+        sysDb={recSysDb}
+        stopping={stoppingRec}
+        onStop={() => void handleStopRecording()}
+      />
+    </div>
+  );
+}

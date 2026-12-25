@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Knote 需要访问麦克风以录制左声道（我）的本地发言，并在本机完成双轨会议转写。</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Knote 需要捕获系统音频以录制右声道（对方）的会议声音，并在本机完成双轨物理分人转写。</string>
+</dict>
+</plist>

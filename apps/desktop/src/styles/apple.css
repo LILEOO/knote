@@ -328,13 +328,14 @@ html:not(.is-tauri) .knote-titlebar-drag {
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 28px 36px 80px;
+  padding: 0 36px 80px;
 }
 
 .knote-editor-column {
-  max-width: 76ch;
+  max-width: var(--editor-max-width, 76ch);
   margin: 0 auto;
   width: 100%;
+  padding-top: 28px;
 }
 
 .knote-note-meta {
@@ -405,8 +406,8 @@ html:not(.is-tauri) .knote-titlebar-drag {
   background: transparent;
   outline: none;
   font-family: var(--font-sans);
-  font-size: 15.5px;
-  line-height: 1.72;
+  font-size: var(--editor-font-size, 15.5px);
+  line-height: var(--editor-line-height, 1.72);
   color: var(--text-primary);
 }
 
@@ -4950,4 +4951,659 @@ html:not(.is-tauri) .knote-titlebar-drag {
 .knote-form-feedback.is-ok {
   color: var(--semantic-green);
   background: rgba(52, 199, 89, 0.12);
+}
+
+/* ============================================================================
+ * Task 5: Decluttered Toolbar, Breadcrumb, Sidebar Footer, CM6 Search,
+ *         Embedded Repo Banner, OutlinePanel, Agent Sessions & Context Capsule
+ * ============================================================================ */
+
+@keyframes knote-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.knote-spin {
+  animation: knote-spin 0.8s linear infinite;
+}
+
+/* Clickable & collapsing topbar breadcrumb */
+.knote-breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.knote-breadcrumb-node {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.knote-breadcrumb-sep {
+  color: var(--text-tertiary);
+  font-size: 12px;
+  user-select: none;
+}
+
+.knote-breadcrumb-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  padding: 2px 5px;
+  border-radius: 6px;
+  cursor: pointer;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .knote-breadcrumb-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+}
+
+.knote-breadcrumb-btn:active {
+  transform: scale(0.97);
+}
+
+.knote-breadcrumb-current {
+  color: var(--text-primary);
+  font-weight: 540;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.knote-breadcrumb-ellipsis-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.knote-breadcrumb-ellipsis {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.knote-breadcrumb-ellipsis:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.knote-breadcrumb-menu {
+  position: fixed;
+  top: 42px;
+  z-index: 1500;
+  min-width: 160px;
+  padding: 5px;
+  border-radius: 10px;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.16);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.knote-breadcrumb-menu-item {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.knote-breadcrumb-menu-item:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.knote-dirty-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 9999px;
+  background: var(--accent);
+  flex-shrink: 0;
+  margin-left: 2px;
+}
+
+/* Compact topbar save status indicator */
+.knote-save-indicator {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: transform 120ms var(--ease-out), background-color 120ms var(--ease-out);
+}
+
+.knote-save-indicator:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.knote-save-indicator:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .knote-save-indicator:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+}
+
+.knote-save-indicator.is-dirty {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.knote-save-indicator.is-saved {
+  color: var(--semantic-green);
+}
+
+.knote-save-indicator.is-conflict {
+  color: var(--semantic-orange);
+  background: rgba(255, 149, 0, 0.12);
+}
+
+.knote-save-indicator.is-error {
+  color: var(--semantic-red);
+  background: rgba(255, 59, 48, 0.10);
+}
+
+.knote-save-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+.knote-save-dot.is-error {
+  background: var(--semantic-red);
+}
+
+/* Sidebar footer (status + Theme toggle + Settings trigger) */
+.knote-sidebar-footer {
+  padding: 8px 12px;
+  border-top: 1px solid var(--hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.knote-sidebar-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.knote-sidebar-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+/* Temporary highlight when clicking a breadcrumb segment to locate a folder */
+.knote-tree-row[data-revealed="true"] {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1.5px rgba(0, 122, 255, 0.45);
+  color: var(--accent);
+}
+
+/* Embedded local code repo manual-save banner */
+.knote-embedded-banner {
+  margin: 10px 24px 0;
+  padding: 7px 12px;
+  border-radius: 10px;
+  background: rgba(52, 199, 89, 0.10);
+  border: 1px solid rgba(52, 199, 89, 0.24);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  line-height: 1.4;
+}
+
+/* Non-Markdown UTF-8 code mode */
+.knote-cm-host.is-code-mode .cm-content {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.62;
+  tab-size: 2;
+}
+
+/* @codemirror/search Apple HIG light/dark styling */
+.knote-cm-host .cm-panels {
+  background: transparent;
+  color: var(--text-primary);
+  border: none;
+  z-index: 25;
+}
+
+.knote-cm-host .cm-panels-top {
+  position: sticky;
+  top: 0;
+  border-bottom: none;
+  padding: 8px 0 10px;
+  background: var(--bg-canvas);
+}
+
+.knote-cm-host .cm-search {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 36px 9px 11px;
+  border-radius: 12px;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.08);
+  font-family: var(--font-sans);
+  font-size: 12px;
+}
+
+:root[data-theme="dark"] .knote-cm-host .cm-search {
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
+}
+
+.knote-cm-host .cm-search br {
+  flex-basis: 100%;
+  height: 0;
+}
+
+.knote-cm-host .cm-search .cm-textfield {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--hairline-strong);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  outline: none;
+  min-width: 140px;
+}
+
+.knote-cm-host .cm-search .cm-textfield:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.knote-cm-host .cm-search .cm-button {
+  appearance: none;
+  background-image: none;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--hairline-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.knote-cm-host .cm-search .cm-button:hover {
+  background: var(--bg-hover);
+}
+
+.knote-cm-host .cm-search .cm-button:active {
+  transform: scale(0.97);
+}
+
+.knote-cm-host .cm-search label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.knote-cm-host .cm-search label input[type="checkbox"] {
+  accent-color: var(--accent);
+  margin: 0;
+}
+
+.knote-cm-host .cm-search button[name="close"] {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: 16px;
+  line-height: 1;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.knote-cm-host .cm-search button[name="close"]:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.knote-cm-host .cm-searchMatch {
+  background-color: rgba(255, 204, 0, 0.34);
+  border-radius: 3px;
+}
+
+.knote-cm-host .cm-searchMatch.cm-searchMatch-selected {
+  background-color: rgba(255, 149, 0, 0.56);
+  box-shadow: 0 0 0 1px var(--semantic-orange);
+}
+
+:root[data-theme="dark"] .knote-cm-host .cm-searchMatch {
+  background-color: rgba(255, 214, 10, 0.28);
+}
+
+:root[data-theme="dark"] .knote-cm-host .cm-searchMatch.cm-searchMatch-selected {
+  background-color: rgba(255, 159, 10, 0.52);
+}
+
+/* OutlinePanel */
+.knote-outline-toggle {
+  appearance: none;
+  border: none;
+  background: transparent;
+  width: 100%;
+  cursor: pointer;
+  padding: 2px 2px 6px;
+  color: var(--text-secondary);
+}
+
+.knote-outline-toggle:hover {
+  color: var(--text-primary);
+}
+
+.knote-outline-card {
+  padding: 6px;
+}
+
+.knote-outline-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 230px;
+  overflow-y: auto;
+}
+
+.knote-outline-item {
+  width: 100%;
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1.35;
+  padding: 4px 8px;
+  border-radius: 7px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.knote-outline-item.is-h1 {
+  color: var(--text-primary);
+  font-weight: 560;
+}
+
+.knote-outline-item.is-h2 {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .knote-outline-item:hover {
+    background: var(--bg-hover);
+    color: var(--accent);
+  }
+}
+
+.knote-outline-item:active {
+  transform: scale(0.985);
+}
+
+.knote-outline-marker {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+  min-width: 16px;
+}
+
+/* AgentChatPanel session switcher & auto-context capsule */
+.knote-agent-session-wrap {
+  position: relative;
+  min-width: 0;
+  flex: 1;
+}
+
+.knote-agent-session-btn {
+  appearance: none;
+  border: 1px solid var(--hairline);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 520;
+  height: 26px;
+  max-width: 100%;
+  padding: 0 8px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.knote-agent-session-btn:hover {
+  background: var(--bg-hover);
+}
+
+.knote-agent-session-menu {
+  position: absolute;
+  top: calc(100% + 5px);
+  left: 0;
+  width: 248px;
+  max-width: calc(100vw - 24px);
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.18);
+  z-index: 60;
+}
+
+.knote-agent-session-menu-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px 7px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-tertiary);
+}
+
+.knote-agent-session-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.knote-agent-session-item {
+  width: 100%;
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  border-radius: 8px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.knote-agent-session-item:hover {
+  background: var(--bg-hover);
+}
+
+.knote-agent-session-item.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.knote-agent-session-title {
+  font-size: 12px;
+  font-weight: 540;
+}
+
+.knote-agent-session-meta {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-tertiary);
+}
+
+.knote-agent-context-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.knote-agent-context-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 3px 7px;
+  border-radius: 9999px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline-strong);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.knote-agent-context-pill button {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-tertiary);
+  padding: 0;
+  display: inline-flex;
+  cursor: pointer;
+}
+
+.knote-agent-context-pill button:hover {
+  color: var(--text-primary);
+}
+
+.knote-agent-context-space {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 96px;
+  padding: 0 5px;
+  border-radius: 9999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 560;
+}
+
+.knote-agent-context-suppressed {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px;
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+  max-width: 100%;
+}
+
+.knote-agent-egress-hint {
+  margin: 0 10px 6px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: rgba(255, 149, 0, 0.12);
+  border: 1px solid rgba(255, 149, 0, 0.28);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  line-height: 1.45;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.knote-agent-ref-option.is-blocked {
+  color: var(--text-secondary);
 }

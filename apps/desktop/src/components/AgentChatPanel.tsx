@@ -1,26 +1,36 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   AtSign,
   Bot,
   CheckCircle2,
+  ChevronDown,
   FilePlus2,
+  FileText,
+  History,
   Lock,
   Plus,
   Send,
   Settings,
   ShieldAlert,
+  Star,
   Wrench,
   X,
 } from 'lucide-react';
 import {
   coreClient,
   type AgentProposalBadge,
+  type AgentSessionSummary,
   type AgentStreamEvent,
   type AgentToolBadge,
   type LlmStatus,
+  type ProjectManifest,
   type TreeEntry,
 } from '../lib/coreClient';
+import {
+  findEmbeddedRepoForPath,
+  shouldAutoAttachAgentContext,
+} from '../lib/preferences';
 
 interface AgentMessage {
   id: string;
@@ -35,27 +45,43 @@ interface RefOption {
   path: string;
   name: string;
   protected: boolean;
+  egressBlocked: boolean;
+  blockedRepoLabel?: string;
 }
 
 interface AgentChatPanelProps {
+  vaultName: string;
   entries: TreeEntry[];
+  projects: ProjectManifest[];
+  activeNotePath: string | null;
+  activeNoteProtected: boolean;
+  activeNoteInEmbeddedRepo: boolean;
+  activeSpace: ProjectManifest | null;
   onOpenNote: (path: string) => void;
   onOpenProposal: (proposalId: string) => void;
   onOpenSettings: () => void;
   onProposalCreated: () => void;
 }
 
-function flattenMarkdownNotes(entries: TreeEntry[], out: RefOption[] = []): RefOption[] {
+function flattenMarkdownNotes(
+  entries: TreeEntry[],
+  projects: ProjectManifest[],
+  out: RefOption[] = [],
+): RefOption[] {
   for (const e of entries) {
     if (e.name === '.agent-kb') continue;
     if (e.kind === 'file' && /\.(md|markdown)$/i.test(e.path)) {
+      const embedded = findEmbeddedRepoForPath(e.path, projects);
+      const egressBlocked = Boolean(embedded && !embedded.allow_source_egress);
       out.push({
         path: e.path,
         name: e.name.replace(/\.(md|markdown)$/i, ''),
         protected: Boolean(e.readonly_protected),
+        egressBlocked,
+        blockedRepoLabel: embedded?.label?.trim() || embedded?.path.split('/').pop() || embedded?.id,
       });
     } else if (e.kind === 'dir' && e.children) {
-      flattenMarkdownNotes(e.children, out);
+      flattenMarkdownNotes(e.children, projects, out);
     }
   }
   return out;
@@ -123,25 +149,59 @@ function makeSessionId(): string {
   return `ui-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
+function sessionStorageKey(vaultName: string): string {
+  return `knote.agent_session.${vaultName || 'default'}`;
+}
+
+function readSavedSessionId(vaultName: string): string {
+  try {
+    const saved = window.localStorage.getItem(sessionStorageKey(vaultName));
+    if (saved && saved.trim()) return saved;
+  } catch {
+    // Ignore storage failures.
+  }
+  return makeSessionId();
+}
+
+function saveSessionId(vaultName: string, id: string): void {
+  try {
+    window.localStorage.setItem(sessionStorageKey(vaultName), id);
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+function formatSessionTime(ms: number): string {
+  if (!ms) return '';
+  return new Date(ms).toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
 export function AgentChatPanel({
+  vaultName,
   entries,
+  projects,
+  activeNotePath,
+  activeNoteProtected,
+  activeNoteInEmbeddedRepo,
+  activeSpace,
   onOpenNote,
   onOpenProposal,
   onOpenSettings,
   onProposalCreated,
 }: AgentChatPanelProps) {
-  const [sessionId, setSessionId] = useState<string>(() => {
-    try {
-      const saved = window.sessionStorage.getItem('knote.agent_session_id');
-      if (saved) return saved;
-    } catch {
-      // Ignore storage failures.
-    }
-    return makeSessionId();
-  });
+  const [sessionId, setSessionId] = useState<string>(() => readSavedSessionId(vaultName));
+  const [sessions, setSessions] = useState<AgentSessionSummary[]>([]);
+  const [sessionsOpen, setSessionsOpen] = useState(false);
   const [messages, setMessages] = useState<AgentMessage[]>([]);
   const [input, setInput] = useState('');
   const [explicitRefs, setExplicitRefs] = useState<string[]>([]);
+  const [dismissedContextPath, setDismissedContextPath] = useState<string | null>(null);
+  const [egressHint, setEgressHint] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerQuery, setPickerQuery] = useState('');
   const [sending, setSending] = useState(false);
@@ -149,9 +209,32 @@ export function AgentChatPanel({
   const [llmStatus, setLlmStatus] = useState<LlmStatus | null>(null);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const sessionsMenuRef = useRef<HTMLDivElement | null>(null);
+  const prevVaultRef = useRef(vaultName);
   const turnSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
-  const refOptions = useMemo(() => flattenMarkdownNotes(entries), [entries]);
+
+  const refOptions = useMemo(
+    () => flattenMarkdownNotes(entries, projects),
+    [entries, projects],
+  );
+
+  const autoContextDecision = useMemo(
+    () =>
+      shouldAutoAttachAgentContext({
+        activeNotePath,
+        activeNoteProtected,
+        activeNoteInEmbeddedRepo,
+        projects,
+      }),
+    [activeNotePath, activeNoteProtected, activeNoteInEmbeddedRepo, projects],
+  );
+
+  const autoContextActive =
+    autoContextDecision.attach &&
+    Boolean(activeNotePath) &&
+    dismissedContextPath !== activeNotePath &&
+    !explicitRefs.includes(activeNotePath!);
 
   const filteredRefs = useMemo(() => {
     const q = pickerQuery.trim().toLowerCase();
@@ -166,12 +249,38 @@ export function AgentChatPanel({
       .slice(0, 12);
   }, [refOptions, pickerQuery, explicitRefs]);
 
-  useEffect(() => {
+  const refreshSessions = useCallback(async () => {
     try {
-      window.sessionStorage.setItem('knote.agent_session_id', sessionId);
+      const list = await coreClient.listAgentSessions();
+      setSessions(list);
     } catch {
-      // Ignore storage failures.
+      // Non-fatal if session index is temporarily unavailable.
     }
+  }, []);
+
+  // Re-scope persisted session ID cleanly if vault changes.
+  useEffect(() => {
+    if (prevVaultRef.current === vaultName) return;
+    prevVaultRef.current = vaultName;
+    turnSeqRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setSending(false);
+    setMessages([]);
+    setExplicitRefs([]);
+    setEgressHint(null);
+    setSessionId(readSavedSessionId(vaultName));
+    void refreshSessions();
+  }, [vaultName, refreshSessions]);
+
+  // Reset dismissed context / stale hint when active note switches.
+  useEffect(() => {
+    setDismissedContextPath(null);
+    setEgressHint(null);
+  }, [activeNotePath]);
+
+  useEffect(() => {
+    saveSessionId(vaultName, sessionId);
     let cancelled = false;
     void coreClient
       .getAgentSession(sessionId)
@@ -189,12 +298,16 @@ export function AgentChatPanel({
         );
       })
       .catch(() => {
-        // Fresh session if not found yet.
+        if (!cancelled) setMessages([]);
       });
     return () => {
       cancelled = true;
     };
-  }, [sessionId]);
+  }, [sessionId, vaultName]);
+
+  useEffect(() => {
+    void refreshSessions();
+  }, [refreshSessions]);
 
   useEffect(() => {
     void coreClient
@@ -202,6 +315,20 @@ export function AgentChatPanel({
       .then(setLlmStatus)
       .catch(() => {});
   }, [messages.length]);
+
+  useEffect(() => {
+    if (!sessionsOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (
+        sessionsMenuRef.current &&
+        !sessionsMenuRef.current.contains(e.target as Node)
+      ) {
+        setSessionsOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onDocDown);
+    return () => window.removeEventListener('mousedown', onDocDown);
+  }, [sessionsOpen]);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -217,21 +344,46 @@ export function AgentChatPanel({
     };
   }, []);
 
-  const handleNewSession = () => {
-    // Cancel any in-flight stream and invalidate stale callbacks before resetting UI state.
+  const handleSelectSession = (nextId: string) => {
+    setSessionsOpen(false);
+    if (nextId === sessionId) return;
     turnSeqRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
     setSending(false);
+    setError(null);
+    setExplicitRefs([]);
+    setEgressHint(null);
+    setSessionId(nextId);
+  };
+
+  const handleNewSession = () => {
+    turnSeqRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setSending(false);
+    setSessionsOpen(false);
     const next = makeSessionId();
     setSessionId(next);
     setMessages([]);
     setExplicitRefs([]);
+    setDismissedContextPath(null);
+    setEgressHint(null);
     setError(null);
   };
 
-  const handleAddRef = (path: string) => {
-    setExplicitRefs((prev) => (prev.includes(path) ? prev : [...prev, path]));
+  const handleAddRef = (opt: RefOption) => {
+    if (opt.egressBlocked) {
+      const label = opt.blockedRepoLabel ? `「${opt.blockedRepoLabel}」` : '';
+      setEgressHint(
+        `「${opt.path}」位于未开启源码出站的本地代码仓${label}，已拦截引用；请先在右侧「代码仓」开启源码出站开关。`,
+      );
+      setPickerOpen(false);
+      setPickerQuery('');
+      return;
+    }
+    setEgressHint(null);
+    setExplicitRefs((prev) => (prev.includes(opt.path) ? prev : [...prev, opt.path]));
     setPickerOpen(false);
     setPickerQuery('');
   };
@@ -246,10 +398,26 @@ export function AgentChatPanel({
     abortRef.current = controller;
 
     const refsSnapshot = [...explicitRefs];
-    // Per-turn explicit opt-in: clear `@引用` immediately so protected notes never stick to future turns.
+    // Re-evaluate safety invariant immediately before sending so protected / non-egress embedded notes never slip in.
+    if (
+      autoContextActive &&
+      activeNotePath &&
+      shouldAutoAttachAgentContext({
+        activeNotePath,
+        activeNoteProtected,
+        activeNoteInEmbeddedRepo,
+        projects,
+      }).attach &&
+      !refsSnapshot.includes(activeNotePath)
+    ) {
+      refsSnapshot.push(activeNotePath);
+    }
+
+    // Per-turn explicit opt-in: clear manual `@引用` immediately so protected notes never stick to future turns.
     setExplicitRefs([]);
     setInput('');
     setError(null);
+    setEgressHint(null);
     setSending(true);
     setPickerOpen(false);
 
@@ -350,6 +518,7 @@ export function AgentChatPanel({
         applyEvent,
         controller.signal,
       );
+      void refreshSessions();
     } catch (err) {
       if (turnSeqRef.current !== seq) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -362,23 +531,77 @@ export function AgentChatPanel({
     }
   };
 
+  const activeSessionSummary = sessions.find((s) => s.id === sessionId);
+  const currentSessionLabel = activeSessionSummary?.title || (messages.length > 0 ? '当前对话' : '新对话');
+
   return (
     <div className="knote-agent-panel" data-testid="agent-chat-panel">
       <div className="knote-agent-topbar">
-        <div className="knote-agent-status-row">
+        <div className="knote-agent-session-wrap" ref={sessionsMenuRef}>
+          <button
+            type="button"
+            className="knote-agent-session-btn"
+            data-testid="agent-sessions-trigger"
+            aria-expanded={sessionsOpen}
+            aria-label="切换历史会话"
+            title="切换历史会话"
+            onClick={() => {
+              const next = !sessionsOpen;
+              setSessionsOpen(next);
+              if (next) void refreshSessions();
+            }}
+          >
+            <History size={12} strokeWidth={1.9} style={{ color: 'var(--text-tertiary)', flexShrink: 0 }} />
+            <span className="knote-ellipsis">{currentSessionLabel}</span>
+            <ChevronDown size={11} style={{ color: 'var(--text-tertiary)', flexShrink: 0 }} />
+          </button>
+
+          {sessionsOpen && (
+            <div className="knote-agent-session-menu" data-testid="agent-sessions-menu" role="menu">
+              <div className="knote-agent-session-menu-head">
+                <span>历史会话</span>
+                <span className="knote-rail-count">{sessions.length}</span>
+              </div>
+              {sessions.length === 0 ? (
+                <div className="knote-rail-empty" style={{ padding: '10px 8px' }}>
+                  暂无已保存的历史会话
+                </div>
+              ) : (
+                <div className="knote-agent-session-list">
+                  {sessions.map((s) => (
+                    <button
+                      key={s.id}
+                      type="button"
+                      role="menuitem"
+                      className={`knote-agent-session-item${s.id === sessionId ? ' is-active' : ''}`}
+                      data-testid={`agent-session-item-${s.id}`}
+                      onClick={() => handleSelectSession(s.id)}
+                    >
+                      <span className="knote-ellipsis knote-agent-session-title">
+                        {s.title || '未命名会话'}
+                      </span>
+                      <span className="knote-agent-session-meta">
+                        {s.message_count} 条 · {formatSessionTime(s.updated_at_ms)}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
           <span
             className={`knote-agent-dot${llmStatus?.ready ? ' is-ready' : ''}`}
-            aria-hidden="true"
+            title={
+              llmStatus?.ready
+                ? llmStatus.active_provider === 'gemini'
+                  ? `LLM 就绪: ${llmStatus.gemini_model}`
+                  : `LLM 就绪: ${llmStatus.openai_model}`
+                : '未配置 LLM'
+            }
           />
-          <span className="knote-ellipsis" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-            {llmStatus?.ready
-              ? llmStatus.active_provider === 'gemini'
-                ? llmStatus.gemini_model
-                : llmStatus.openai_model
-              : '未配置 LLM'}
-          </span>
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
           <button
             type="button"
             className="knote-btn knote-btn-icon"
@@ -412,7 +635,7 @@ export function AgentChatPanel({
               与外部 MCP 共享同一套原子原语。改写 <code>wiki/</code>、术语表或跨文件移动会生成红绿 Diff 提案。
             </p>
             <p className="knote-rail-muted">
-              只读保护区默认不自动出站，使用下方 <code>@引用</code> 显式授权。
+              只读保护区与未开启源码出站的本地代码仓不会自动带入上下文。
             </p>
             {!llmStatus?.ready && (
               <button
@@ -527,7 +750,66 @@ export function AgentChatPanel({
         </div>
       )}
 
+      {egressHint && (
+        <div className="knote-agent-egress-hint" role="alert" data-testid="agent-egress-blocked-hint">
+          <ShieldAlert size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+          <span style={{ minWidth: 0, overflowWrap: 'anywhere', flex: 1 }}>{egressHint}</span>
+          <button
+            type="button"
+            className="knote-btn knote-btn-icon"
+            aria-label="关闭提示"
+            onClick={() => setEgressHint(null)}
+          >
+            <X size={11} />
+          </button>
+        </div>
+      )}
+
       <div className="knote-agent-composer">
+        {autoContextActive && activeNotePath && (
+          <div className="knote-agent-context-row">
+            <span
+              className="knote-agent-context-pill"
+              data-testid="agent-auto-context-pill"
+              title={`将自动随本轮消息带入当前笔记：${activeNotePath}`}
+            >
+              <FileText size={10} style={{ flexShrink: 0 }} />
+              <span className="knote-ellipsis">{activeNotePath.split('/').pop()}</span>
+              {activeSpace && (
+                <span className="knote-agent-context-space">
+                  <Star size={9} fill="currentColor" />
+                  <span className="knote-ellipsis">{activeSpace.display_name}</span>
+                </span>
+              )}
+              <button
+                type="button"
+                aria-label="移除当前上下文"
+                data-testid="agent-auto-context-dismiss"
+                onClick={() => setDismissedContextPath(activeNotePath)}
+              >
+                <X size={10} />
+              </button>
+            </span>
+          </div>
+        )}
+
+        {!autoContextDecision.attach &&
+          activeNotePath &&
+          (autoContextDecision.reason === 'protected' ||
+            autoContextDecision.reason === 'embedded_no_egress') && (
+            <div
+              className="knote-agent-context-suppressed"
+              data-testid="agent-context-suppressed"
+            >
+              <Lock size={10} style={{ flexShrink: 0 }} />
+              <span className="knote-ellipsis">
+                {autoContextDecision.reason === 'protected'
+                  ? '保护区笔记不自动带入（需手动 @引用）'
+                  : '本地代码仓未开启源码出站，不自动带入'}
+              </span>
+            </div>
+          )}
+
         {explicitRefs.length > 0 && (
           <div className="knote-agent-ref-chips" data-testid="agent-explicit-refs">
             {explicitRefs.map((refPath) => (
@@ -566,15 +848,23 @@ export function AgentChatPanel({
                   <button
                     key={opt.path}
                     type="button"
-                    className="knote-agent-ref-option"
-                    onClick={() => handleAddRef(opt.path)}
+                    className={`knote-agent-ref-option${opt.egressBlocked ? ' is-blocked' : ''}`}
+                    data-egress-blocked={opt.egressBlocked ? 'true' : undefined}
+                    data-testid={`agent-ref-option-${opt.path}`}
+                    onClick={() => handleAddRef(opt)}
                     title={opt.path}
                   >
                     <span className="knote-ellipsis">{opt.path}</span>
-                    {opt.protected && (
-                      <span className="knote-pill knote-pill-warn" style={{ padding: '1px 5px', fontSize: 10 }}>
-                        <Lock size={9} /> 保护区
+                    {opt.egressBlocked ? (
+                      <span className="knote-pill knote-pill-warn" style={{ padding: '1px 5px', fontSize: 10, flexShrink: 0 }}>
+                        <ShieldAlert size={9} /> 出站已关
                       </span>
+                    ) : (
+                      opt.protected && (
+                        <span className="knote-pill knote-pill-warn" style={{ padding: '1px 5px', fontSize: 10, flexShrink: 0 }}>
+                          <Lock size={9} /> 保护区
+                        </span>
+                      )
                     )}
                   </button>
                 ))

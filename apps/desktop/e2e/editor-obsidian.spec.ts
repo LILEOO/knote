@@ -293,7 +293,19 @@ test.describe('Task 2 Obsidian Replacement Core: FTS5, Wikilinks, Live Preview, 
     await page.keyboard.press('Enter');
     await expect(palette).toBeHidden();
     await expect(page.getByTestId('note-title')).toContainText('4. 现场对接与陈工沟通录音');
+    await expect(page.getByTestId('note-sha')).toHaveCount(0);
+    await expect(page.getByTestId('note-eol')).toHaveCount(0);
     await expect(page.getByTestId('frontmatter-card')).toBeVisible();
+    await expect(page.getByTestId('outline-panel')).toBeVisible();
+
+    // Verify Cmd+F in-page search opens and highlights matches cleanly
+    await page.keyboard.press('Meta+f');
+    const searchInput = page.locator('.cm-search input[name="search"]');
+    await expect(searchInput).toBeVisible();
+    await searchInput.fill('陈工');
+    await expect(page.locator('.cm-searchMatch').first()).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(searchInput).toBeHidden();
 
     // Confirm Live Preview widgets render cleanly (table, checkboxes, KaTeX, Mermaid)
     await expect(page.locator('.knote-lp-table')).toBeVisible();

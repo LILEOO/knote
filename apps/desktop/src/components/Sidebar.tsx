@@ -13,10 +13,13 @@ import {
   FolderPlus,
   Image as ImageIcon,
   Lock,
+  Moon,
   PanelLeftClose,
   Plus,
   RefreshCw,
+  Settings,
   Star,
+  Sun,
   Tag,
 } from 'lucide-react';
 import type { ProjectManifest, TreeEntry } from '../lib/coreClient';
@@ -35,6 +38,10 @@ interface SidebarProps {
   connected: boolean;
   loading: boolean;
   collapsed: boolean;
+  theme: 'light' | 'dark';
+  revealedDir: { path: string; seq: number } | null;
+  onToggleTheme: () => void;
+  onOpenSettings: () => void;
   onSelectNote: (path: string, opts?: { split?: boolean }) => void;
   onSelectProject: (projectId: string) => void;
   onToggleSpace: (entry: TreeEntry, currentSpace: ProjectManifest | null) => void;
@@ -256,6 +263,7 @@ function TreeNode({
   activePath,
   dirtyPaths,
   expandedDirs,
+  revealedPath,
   projects,
   spaceByDirKey,
   embeddedDirKeys,
@@ -287,6 +295,7 @@ function TreeNode({
   activePath: string | null;
   dirtyPaths: Set<string>;
   expandedDirs: Set<string>;
+  revealedPath: string | null;
   projects: ProjectManifest[];
   spaceByDirKey: Map<string, ProjectManifest>;
   embeddedDirKeys: Set<string>;
@@ -362,6 +371,7 @@ function TreeNode({
           className="knote-tree-row"
           data-active={isActive}
           data-space={directSpace ? 'true' : undefined}
+          data-revealed={revealedPath === entry.path ? 'true' : undefined}
           data-drop-target={isDropTarget ? 'true' : undefined}
           data-testid={`tree-item-${entry.path}`}
           style={{ paddingLeft: `${8 + depth * 12}px` }}
@@ -537,6 +547,7 @@ function TreeNode({
               activePath={activePath}
               dirtyPaths={dirtyPaths}
               expandedDirs={expandedDirs}
+              revealedPath={revealedPath}
               projects={projects}
               spaceByDirKey={spaceByDirKey}
               embeddedDirKeys={embeddedDirKeys}
@@ -581,6 +592,10 @@ export function Sidebar({
   connected,
   loading,
   collapsed,
+  theme,
+  revealedDir,
+  onToggleTheme,
+  onOpenSettings,
   onSelectNote,
   onSelectProject,
   onToggleSpace,
@@ -608,7 +623,40 @@ export function Sidebar({
   const [collapsedSpaces, setCollapsedSpaces] = useState<Set<string>>(new Set());
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [dropTargetDir, setDropTargetDir] = useState<string | null>(null);
+  const [revealedPath, setRevealedPath] = useState<string | null>(null);
   const dragSourceRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!revealedDir?.path) return;
+    setFilter('all');
+    const parts = revealedDir.path.split('/').filter(Boolean);
+    const ancestors = new Set<string>();
+    for (let i = 0; i < parts.length; i += 1) {
+      ancestors.add(parts.slice(0, i + 1).join('/'));
+    }
+    setCollapsedDirs((prev) => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const a of ancestors) {
+        if (next.delete(a)) changed = true;
+      }
+      return changed ? next : prev;
+    });
+    setRevealedPath(revealedDir.path);
+    const raf = requestAnimationFrame(() => {
+      const target = document.querySelector<HTMLElement>(
+        `[data-testid="tree-item-${CSS.escape(revealedDir.path)}"]`,
+      );
+      target?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    });
+    const timer = window.setTimeout(() => {
+      setRevealedPath((curr) => (curr === revealedDir.path ? null : curr));
+    }, 1400);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
+  }, [revealedDir]);
 
   const visibleEntries = useMemo(
     () => entries.filter((e) => e.name !== '.agent-kb'),
@@ -885,6 +933,7 @@ export function Sidebar({
                     activePath={activePath}
                     dirtyPaths={dirtyPaths}
                     expandedDirs={expandedDirs}
+                    revealedPath={revealedPath}
                     projects={projects}
                     spaceByDirKey={spaceByDirKey}
                     embeddedDirKeys={embeddedDirKeys}
@@ -1063,6 +1112,7 @@ export function Sidebar({
                             activePath={activePath}
                             dirtyPaths={dirtyPaths}
                             expandedDirs={expandedDirs}
+                            revealedPath={revealedPath}
                             projects={projects}
                             spaceByDirKey={spaceByDirKey}
                             embeddedDirKeys={embeddedDirKeys}
@@ -1114,19 +1164,9 @@ export function Sidebar({
         </nav>
       </VaultBlankContextMenu>
 
-      {/* Bottom Status Footer */}
-      <div
-        style={{
-          padding: '10px 16px',
-          borderTop: '1px solid var(--hairline)',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          fontSize: 11.5,
-          color: 'var(--text-secondary)',
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+      {/* Bottom Status & Utility Footer (Theme + Settings moved here to declutter topbar) */}
+      <div className="knote-sidebar-footer">
+        <div className="knote-sidebar-status" title={connected ? 'Local-First · 已连接 Core' : '未连接 Core'}>
           <span
             aria-hidden="true"
             style={{
@@ -1134,9 +1174,39 @@ export function Sidebar({
               height: 7,
               borderRadius: '9999px',
               background: connected ? 'var(--semantic-green)' : 'var(--semantic-red)',
+              flexShrink: 0,
             }}
           />
-          <span>{connected ? 'Local-First · 已连接' : '未连接 Core'}</span>
+          <span className="knote-ellipsis">
+            {connected ? 'Local-First' : '未连接 Core'}
+          </span>
+        </div>
+
+        <div className="knote-sidebar-footer-actions">
+          <button
+            type="button"
+            className="knote-btn knote-btn-icon"
+            data-testid="theme-toggle"
+            title={theme === 'light' ? '切换深色外观' : '切换浅色外观'}
+            aria-label={theme === 'light' ? '切换深色外观' : '切换浅色外观'}
+            onClick={onToggleTheme}
+          >
+            {theme === 'light' ? (
+              <Moon size={14} strokeWidth={1.75} />
+            ) : (
+              <Sun size={14} strokeWidth={1.75} />
+            )}
+          </button>
+          <button
+            type="button"
+            className="knote-btn knote-btn-icon"
+            data-testid="settings-trigger"
+            title="设置 (⌘,)"
+            aria-label="打开设置"
+            onClick={onOpenSettings}
+          >
+            <Settings size={14} strokeWidth={1.75} />
+          </button>
         </div>
       </div>
     </aside>

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { EditorState, Compartment } from '@codemirror/state';
 import {
   EditorView,
@@ -9,9 +9,18 @@ import {
 } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
-import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
+import { languages } from '@codemirror/language-data';
+import { HighlightStyle, LanguageDescription, syntaxHighlighting } from '@codemirror/language';
+import {
+  SearchQuery,
+  getSearchQuery,
+  openSearchPanel,
+  search,
+  searchKeymap,
+  setSearchQuery,
+} from '@codemirror/search';
 import { tags } from '@lezer/highlight';
-import { AlertTriangle, Lock } from 'lucide-react';
+import { AlertTriangle, HardDrive, Lock } from 'lucide-react';
 import type { NoteDocument } from '../lib/coreClient';
 import { editorFocusField, editorFocusTracker } from './cm6/focus';
 import { livePreviewField } from './cm6/livePreview';
@@ -22,6 +31,11 @@ import { AudioTimelineBar } from './AudioTimelineBar';
 import { FrontmatterCard } from './FrontmatterCard';
 import { parseFrontmatterDraft } from '../lib/frontmatter';
 
+export interface EditorPaneHandle {
+  scrollToLine: (line: number) => void;
+  openSearch: (replace?: boolean) => void;
+}
+
 interface EditorPaneProps {
   doc: NoteDocument | null;
   draft: string;
@@ -30,6 +44,7 @@ interface EditorPaneProps {
   conflictMessage: string | null;
   notes: NoteIndexEntry[];
   readOnly?: boolean;
+  showTechMeta?: boolean;
   onChangeDraft: (next: string) => void;
   onSave: () => void;
   onReloadFromDisk: () => void;
@@ -39,7 +54,27 @@ interface EditorPaneProps {
   onRegisterAttachmentTrigger?: (fn: ((file: File) => void) | null) => void;
 }
 
-function buildEditorTheme(theme: 'light' | 'dark') {
+const SEARCH_PHRASES_ZH: Record<string, string> = {
+  Find: '查找…',
+  Replace: '替换为…',
+  next: '下一个',
+  previous: '上一个',
+  all: '全选',
+  'match case': '区分大小写',
+  regexp: '正则',
+  'by word': '全词',
+  replace: '替换',
+  'replace all': '全部替换',
+  close: '关闭',
+  'Go to line': '跳转至行',
+  go: '前往',
+};
+
+function isMarkdownPath(path: string): boolean {
+  return /\.(md|markdown)$/i.test(path);
+}
+
+function buildEditorTheme(theme: 'light' | 'dark', isCodeMode: boolean) {
   const isDark = theme === 'dark';
   return EditorView.theme(
     {
@@ -48,7 +83,7 @@ function buildEditorTheme(theme: 'light' | 'dark') {
         color: 'var(--text-primary)',
       },
       '.cm-content': {
-        fontFamily: 'var(--font-sans)',
+        fontFamily: isCodeMode ? 'var(--font-mono)' : 'var(--font-sans)',
         caretColor: 'var(--accent)',
       },
       '.cm-cursor, .cm-dropCursor': {
@@ -117,50 +152,101 @@ function buildMarkdownHighlighting(theme: 'light' | 'dark') {
       fontFamily: 'var(--font-mono)',
       fontSize: '0.9em',
     },
+    // Syntax colors shared by fenced codeblocks in Markdown and non-Markdown source files (Xcode light/dark inspired).
+    {
+      tag: [tags.keyword, tags.controlKeyword, tags.operatorKeyword, tags.moduleKeyword],
+      color: isDark ? '#fc5fa3' : '#9b2393',
+      fontWeight: '500',
+    },
+    {
+      tag: [tags.string, tags.special(tags.string), tags.regexp],
+      color: isDark ? '#fc6a5d' : '#c41a16',
+    },
+    {
+      tag: [tags.number, tags.integer, tags.float, tags.bool, tags.atom],
+      color: isDark ? '#d0bf69' : '#1c00cf',
+    },
+    {
+      tag: [tags.comment, tags.lineComment, tags.blockComment, tags.docComment],
+      color: isDark ? '#6c7986' : '#5d6c79',
+      fontStyle: 'italic',
+    },
+    {
+      tag: [tags.typeName, tags.className, tags.namespace],
+      color: isDark ? '#5dd8ff' : '#3900a0',
+    },
+    {
+      tag: [tags.function(tags.variableName), tags.function(tags.propertyName)],
+      color: isDark ? '#67b7a4' : '#326d74',
+    },
+    {
+      tag: [tags.propertyName, tags.attributeName],
+      color: isDark ? '#a167e6' : '#6f42c1',
+    },
+    {
+      tag: [tags.tagName, tags.definition(tags.variableName)],
+      color: isDark ? '#41a1c0' : '#0b4f79',
+    },
+    {
+      tag: [tags.operator, tags.punctuation],
+      color: isDark ? '#c6c6c8' : '#3a3a3c',
+    },
   ]);
 }
 
 function fileTitleFromPath(path: string): string {
   const base = path.split('/').pop() ?? path;
-  return base.replace(/\.md$/i, '');
+  return isMarkdownPath(base) ? base.replace(/\.(md|markdown)$/i, '') : base;
 }
 
-export function EditorPane({
-  doc,
-  draft,
-  eol,
-  theme,
-  conflictMessage,
-  notes,
-  readOnly = false,
-  onChangeDraft,
-  onSave,
-  onReloadFromDisk,
-  onRenameTitle,
-  onOpenTarget,
-  onAttachmentError,
-  onRegisterAttachmentTrigger,
-}: EditorPaneProps) {
+export const EditorPane = forwardRef<EditorPaneHandle, EditorPaneProps>(function EditorPane(
+  {
+    doc,
+    draft,
+    eol,
+    theme,
+    conflictMessage,
+    notes,
+    readOnly = false,
+    showTechMeta = false,
+    onChangeDraft,
+    onSave,
+    onReloadFromDisk,
+    onRenameTitle,
+    onOpenTarget,
+    onAttachmentError,
+    onRegisterAttachmentTrigger,
+  },
+  ref,
+) {
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
   const titleCommitDoneRef = useRef(false);
   const themeCompartmentRef = useRef(new Compartment());
+  const languageCompartmentRef = useRef(new Compartment());
   const richCompartmentRef = useRef(new Compartment());
   const audioSyncCompartmentRef = useRef(new Compartment());
   const seekSeqRef = useRef(0);
   const [seekRequest, setSeekRequest] = useState<{ sec: number; seq: number } | null>(null);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
+  const [detectedLangName, setDetectedLangName] = useState<string | null>(null);
 
-  const parsedFrontmatter = useMemo(() => parseFrontmatterDraft(draft), [draft]);
+  const isMarkdown = doc ? isMarkdownPath(doc.path) : true;
+  const inEmbeddedRepo = Boolean(doc?.in_embedded_repo);
+
+  const parsedFrontmatter = useMemo(
+    () => (isMarkdown ? parseFrontmatterDraft(draft) : { hasFrontmatter: false, valid: true, endOffset: 0, data: {} as Record<string, unknown> }),
+    [draft, isMarkdown],
+  );
   const audioRefPath = useMemo(() => {
-    // Enable audio playback & click-to-seek in readOnly/split views too (read-only never mutates doc).
-    if (!parsedFrontmatter.hasFrontmatter || !parsedFrontmatter.valid) return null;
+    if (!isMarkdown || !parsedFrontmatter.hasFrontmatter || !parsedFrontmatter.valid) return null;
     const raw = parsedFrontmatter.data.audio;
     if (typeof raw === 'string' && raw.trim().length > 0) return raw.trim();
     return null;
-  }, [parsedFrontmatter]);
+  }, [isMarkdown, parsedFrontmatter]);
 
   const onSaveRef = useRef(onSave);
   const onChangeRef = useRef(onChangeDraft);
@@ -168,6 +254,7 @@ export function EditorPane({
   const onAttachmentErrorRef = useRef(onAttachmentError);
   const notesRef = useRef(notes);
   const themeRef = useRef(theme);
+  const isMarkdownRef = useRef(isMarkdown);
   const activePathRef = useRef<string | null>(doc?.path ?? null);
   const currentDocPathRef = useRef<string | null>(null);
   const suppressUpdateRef = useRef(false);
@@ -178,7 +265,50 @@ export function EditorPane({
   onAttachmentErrorRef.current = onAttachmentError;
   notesRef.current = notes;
   themeRef.current = theme;
+  isMarkdownRef.current = isMarkdown;
   activePathRef.current = doc?.path ?? null;
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      scrollToLine(line: number) {
+        const view = viewRef.current;
+        if (!view || !view.dom.isConnected) return;
+        const clamped = Math.max(1, Math.min(line, view.state.doc.lines));
+        const lineInfo = view.state.doc.line(clamped);
+        view.dispatch({
+          selection: { anchor: lineInfo.from },
+          effects: EditorView.scrollIntoView(lineInfo.from, { y: 'start', yMargin: 48 }),
+        });
+        const scrollEl = scrollContainerRef.current;
+        if (scrollEl) {
+          const coords = view.coordsAtPos(lineInfo.from);
+          if (coords) {
+            const containerRect = scrollEl.getBoundingClientRect();
+            const targetTop = scrollEl.scrollTop + (coords.top - containerRect.top) - 36;
+            scrollEl.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+          }
+        }
+        view.focus();
+      },
+      openSearch(replace = false) {
+        const view = viewRef.current;
+        if (!view || !view.dom.isConnected) return;
+        openSearchPanel(view);
+        requestAnimationFrame(() => {
+          const targetSelector = replace
+            ? '.cm-search input[name="replace"]'
+            : '.cm-search input[name="search"]';
+          const input = view.dom.querySelector<HTMLInputElement>(targetSelector);
+          if (input) {
+            input.focus();
+            input.select();
+          }
+        });
+      },
+    }),
+    [],
+  );
 
   const handleTimestampSeek = (sec: number) => {
     seekSeqRef.current += 1;
@@ -209,17 +339,40 @@ export function EditorPane({
     onOpenAsset: (rawTarget: string) => onOpenTargetRef.current(rawTarget, { split: false }),
   });
 
-  // Create CodeMirror 6 instance once per mounted note container.
+  // Create CodeMirror 6 instance once per mounted document path.
   useEffect(() => {
     const host = hostRef.current;
     if (!host || !doc) return;
 
+    const mdMode = isMarkdownPath(doc.path);
     const initialNormalized = draft.replace(/\r\n/g, '\n');
-    const fmParsed = parseFrontmatterDraft(initialNormalized);
+    const fmParsed = mdMode ? parseFrontmatterDraft(initialNormalized) : null;
     const initialAnchor =
-      fmParsed.hasFrontmatter && fmParsed.valid
+      fmParsed && fmParsed.hasFrontmatter && fmParsed.valid
         ? Math.min(fmParsed.endOffset, initialNormalized.length)
         : 0;
+
+    setDetectedLangName(mdMode ? null : LanguageDescription.matchFilename(languages, doc.path)?.name ?? null);
+
+    const modeExtensions = mdMode
+      ? [
+          markdown({ base: markdownLanguage, codeLanguages: languages }),
+          audioTimeField,
+          livePreviewField,
+          richCompartmentRef.current.of(createRichWidgetExtensions(richOptions())),
+          audioSyncCompartmentRef.current.of(
+            createAudioSyncExtensions({
+              hasAudio: Boolean(audioRefPath),
+              onSeek: handleTimestampSeek,
+            }),
+          ),
+          ...createWikilinkExtensions({
+            getNotes: () => notesRef.current,
+            getActivePath: () => activePathRef.current,
+            onOpenTarget: (rawTarget, opts) => onOpenTargetRef.current(rawTarget, opts),
+          }),
+        ]
+      : [languageCompartmentRef.current.of([])];
 
     const state = EditorState.create({
       doc: initialNormalized,
@@ -230,28 +383,16 @@ export function EditorPane({
         history(),
         EditorView.lineWrapping,
         EditorState.readOnly.of(readOnly),
-        markdown({ base: markdownLanguage }),
+        EditorState.phrases.of(SEARCH_PHRASES_ZH),
+        search({ top: true }),
         editorFocusField,
         editorFocusTracker,
-        audioTimeField,
-        livePreviewField,
-        richCompartmentRef.current.of(createRichWidgetExtensions(richOptions())),
-        audioSyncCompartmentRef.current.of(
-          createAudioSyncExtensions({
-            hasAudio: Boolean(audioRefPath),
-            onSeek: handleTimestampSeek,
-          }),
-        ),
-        ...createWikilinkExtensions({
-          getNotes: () => notesRef.current,
-          getActivePath: () => activePathRef.current,
-          onOpenTarget: (rawTarget, opts) => onOpenTargetRef.current(rawTarget, opts),
-        }),
+        ...modeExtensions,
         themeCompartmentRef.current.of([
-          buildEditorTheme(theme),
+          buildEditorTheme(theme, !mdMode),
           syntaxHighlighting(buildMarkdownHighlighting(theme)),
         ]),
-        cmPlaceholder('开始书写 Markdown… 输入 [[ 插入双链'),
+        cmPlaceholder(mdMode ? '开始书写 Markdown… 输入 [[ 插入双链' : '开始编辑文本…'),
         keymap.of([
           {
             key: 'Mod-s',
@@ -261,6 +402,7 @@ export function EditorPane({
               return true;
             },
           },
+          ...searchKeymap,
           indentWithTab,
           ...defaultKeymap,
           ...historyKeymap,
@@ -277,13 +419,62 @@ export function EditorPane({
     viewRef.current = view;
     currentDocPathRef.current = doc.path;
 
-    if (onRegisterAttachmentTrigger && !readOnly) {
+    // CM6 SearchPanel binds onchange/onkeyup only; sync on input so paste, IME commit, and programmatic fills highlight immediately.
+    const onSearchInput = (e: Event) => {
+      const target = e.target as HTMLElement | null;
+      const panel = target?.closest('.cm-search');
+      if (!panel) return;
+      const searchEl = panel.querySelector<HTMLInputElement>('input[name="search"]');
+      if (!searchEl) return;
+      const replaceEl = panel.querySelector<HTMLInputElement>('input[name="replace"]');
+      const caseEl = panel.querySelector<HTMLInputElement>('input[name="case"]');
+      const reEl = panel.querySelector<HTMLInputElement>('input[name="re"]');
+      const wordEl = panel.querySelector<HTMLInputElement>('input[name="word"]');
+      const nextQuery = new SearchQuery({
+        search: searchEl.value,
+        replace: replaceEl?.value ?? '',
+        caseSensitive: Boolean(caseEl?.checked),
+        regexp: Boolean(reEl?.checked),
+        wholeWord: Boolean(wordEl?.checked),
+      });
+      if (!nextQuery.eq(getSearchQuery(view.state))) {
+        view.dispatch({ effects: setSearchQuery.of(nextQuery) });
+      }
+    };
+    view.dom.addEventListener('input', onSearchInput);
+
+    // Lazily load language grammar for non-Markdown UTF-8 files via @codemirror/language-data.
+    let cancelled = false;
+    if (!mdMode) {
+      const desc = LanguageDescription.matchFilename(languages, doc.path);
+      if (desc) {
+        void desc
+          .load()
+          .then((support) => {
+            if (cancelled || !view.dom.isConnected || currentDocPathRef.current !== doc.path) {
+              return;
+            }
+            view.dispatch({
+              effects: languageCompartmentRef.current.reconfigure(support),
+            });
+          })
+          .catch(() => {
+            // Keep plain UTF-8 editor if optional grammar chunk fails to load.
+          });
+      }
+    }
+
+    if (onRegisterAttachmentTrigger && !readOnly && mdMode) {
       onRegisterAttachmentTrigger((file: File) => {
         void insertAttachmentFromInput(view, file, richOptions());
       });
+    } else if (onRegisterAttachmentTrigger && !readOnly) {
+      onRegisterAttachmentTrigger(null);
     }
 
     return () => {
+      cancelled = true;
+      view.dom.removeEventListener('input', onSearchInput);
       if (onRegisterAttachmentTrigger && !readOnly) {
         onRegisterAttachmentTrigger(null);
       }
@@ -295,10 +486,10 @@ export function EditorPane({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [doc?.path, readOnly]);
 
-  // Reconfigure timestamp sync whenever audio binding appears or disappears.
+  // Reconfigure timestamp sync whenever audio binding appears or disappears on Markdown notes.
   useEffect(() => {
     const view = viewRef.current;
-    if (!view) return;
+    if (!view || !isMarkdown) return;
     view.dispatch({
       effects: [
         audioSyncCompartmentRef.current.reconfigure(
@@ -311,21 +502,22 @@ export function EditorPane({
       ],
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [Boolean(audioRefPath)]);
+  }, [Boolean(audioRefPath), isMarkdown]);
 
   // Keep theme + Mermaid diagrams in sync without losing cursor/undo history.
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
-    view.dispatch({
-      effects: [
-        themeCompartmentRef.current.reconfigure([
-          buildEditorTheme(theme),
-          syntaxHighlighting(buildMarkdownHighlighting(theme)),
-        ]),
-        richCompartmentRef.current.reconfigure(createRichWidgetExtensions(richOptions())),
-      ],
-    });
+    const effects = [
+      themeCompartmentRef.current.reconfigure([
+        buildEditorTheme(theme, !isMarkdownRef.current),
+        syntaxHighlighting(buildMarkdownHighlighting(theme)),
+      ]),
+    ];
+    if (isMarkdownRef.current) {
+      effects.push(richCompartmentRef.current.reconfigure(createRichWidgetExtensions(richOptions())));
+    }
+    view.dispatch({ effects });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [theme]);
 
@@ -428,10 +620,18 @@ export function EditorPane({
           <button
             type="button"
             className="knote-btn knote-btn-surface"
+            data-testid="conflict-reload-btn"
             onClick={onReloadFromDisk}
           >
             重新加载磁盘版本
           </button>
+        </div>
+      )}
+
+      {inEmbeddedRepo && !readOnly && (
+        <div className="knote-embedded-banner" role="status" data-testid="embedded-repo-banner">
+          <HardDrive size={14} strokeWidth={2} style={{ color: 'var(--semantic-green)', flexShrink: 0 }} />
+          <span>本地代码仓 · 仅手动保存 · Agent 只读</span>
         </div>
       )}
 
@@ -448,7 +648,7 @@ export function EditorPane({
         />
       )}
 
-      <div className="knote-editor-scroll">
+      <div className="knote-editor-scroll" ref={scrollContainerRef}>
         <div className="knote-editor-column">
           {!readOnly && editingTitle ? (
             <input
@@ -512,12 +712,23 @@ export function EditorPane({
             </h1>
           )}
 
-          <div className="knote-note-meta">
-            <span className="knote-pill" data-testid={readOnly ? undefined : 'note-sha'}>
-              #{doc.sha256.slice(0, 8)}
-            </span>
-            <span className="knote-pill">{eol === '\r\n' ? 'CRLF' : 'LF'}</span>
+          <div className="knote-note-meta" data-testid={readOnly ? undefined : 'note-meta'}>
+            {showTechMeta && (
+              <>
+                <span className="knote-pill" data-testid={readOnly ? undefined : 'note-sha'}>
+                  #{doc.sha256.slice(0, 8)}
+                </span>
+                <span className="knote-pill" data-testid={readOnly ? undefined : 'note-eol'}>
+                  {eol === '\r\n' ? 'CRLF' : 'LF'}
+                </span>
+              </>
+            )}
             <span className="knote-pill">{charCount} 字符</span>
+            {!isMarkdown && detectedLangName && (
+              <span className="knote-pill" data-testid={readOnly ? undefined : 'note-language'}>
+                {detectedLangName}
+              </span>
+            )}
             {readOnly && <span className="knote-pill">分屏参考</span>}
             {doc.readonly_protected && (
               <span className="knote-pill knote-pill-warn">
@@ -527,7 +738,7 @@ export function EditorPane({
             )}
           </div>
 
-          {!readOnly && (
+          {!readOnly && isMarkdown && (
             <FrontmatterCard
               draft={draft}
               eol={eol}
@@ -537,11 +748,12 @@ export function EditorPane({
 
           <div
             ref={hostRef}
-            className="knote-cm-host"
+            className={`knote-cm-host${isMarkdown ? '' : ' is-code-mode'}`}
+            data-language={detectedLangName ?? (isMarkdown ? 'Markdown' : 'Text')}
             data-testid={readOnly ? 'split-cm-editor' : 'cm-editor'}
           />
         </div>
       </div>
     </div>
   );
-}
+});

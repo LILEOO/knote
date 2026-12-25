@@ -24,20 +24,27 @@ import {
 } from '../lib/coreClient';
 import { BacklinksPanel } from './BacklinksPanel';
 import { AgentChatPanel } from './AgentChatPanel';
+import { OutlinePanel } from './OutlinePanel';
 
 type RailTab = 'context' | 'agent';
 
 interface RightContextRailProps {
   open: boolean;
+  vaultName: string;
   entries: TreeEntry[];
+  projects: ProjectManifest[];
   activePath: string | null;
   activeSha256: string | null;
+  activeContent: string;
+  activeNoteProtected: boolean;
+  activeNoteInEmbeddedRepo: boolean;
   refreshLinksTick: number;
   project: ProjectManifest | null;
   gitSummaries: Record<string, GitSummary>;
   loadingGit: boolean;
   togglingRepoId: string | null;
   onOpenNote: (path: string, opts?: { split?: boolean }) => void;
+  onJumpToLine: (line: number) => void;
   onOpenProjectSettings: (project: ProjectManifest | null) => void;
   onToggleRepoEgress: (
     project: ProjectManifest,
@@ -61,15 +68,21 @@ function repoBaseName(repoPath: string): string {
 
 export function RightContextRail({
   open,
+  vaultName,
   entries,
+  projects,
   activePath,
   activeSha256,
+  activeContent,
+  activeNoteProtected,
+  activeNoteInEmbeddedRepo,
   refreshLinksTick,
   project,
   gitSummaries,
   loadingGit,
   togglingRepoId,
   onOpenNote,
+  onJumpToLine,
   onOpenProjectSettings,
   onToggleRepoEgress,
   onOpenProposal,
@@ -153,7 +166,13 @@ export function RightContextRail({
       <div className="knote-context-scroll" data-tab={tab}>
         {tab === 'agent' ? (
           <AgentChatPanel
+            vaultName={vaultName}
             entries={entries}
+            projects={projects}
+            activeNotePath={activePath}
+            activeNoteProtected={activeNoteProtected}
+            activeNoteInEmbeddedRepo={activeNoteInEmbeddedRepo}
+            activeSpace={project}
             onOpenNote={(p) => onOpenNote(p)}
             onOpenProposal={onOpenProposal}
             onOpenSettings={onOpenSettings}
@@ -161,6 +180,11 @@ export function RightContextRail({
           />
         ) : (
           <>
+            {/* 0. Markdown Outline */}
+            {activePath && /\.(md|markdown)$/i.test(activePath) && (
+              <OutlinePanel content={activeContent} onJumpToLine={onJumpToLine} />
+            )}
+
             {/* 1. Same-space siblings */}
             {project && (
               <section className="knote-rail-section" aria-label="同空间原件">

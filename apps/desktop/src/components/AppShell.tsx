@@ -7,20 +7,19 @@ import {
   usePanelRef,
 } from 'react-resizable-panels';
 import {
+  AlertTriangle,
   Check,
   Columns2,
   FileText,
   FileType,
+  Loader2,
   Mic,
-  Moon,
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
   Paperclip,
   Save,
   Search,
-  Settings,
-  Sun,
   X,
 } from 'lucide-react';
 import {
@@ -43,7 +42,7 @@ import {
   type UpsertSpaceReq,
 } from '../lib/coreClient';
 import { Sidebar } from './Sidebar';
-import { EditorPane } from './EditorPane';
+import { EditorPane, type EditorPaneHandle } from './EditorPane';
 import { CommandPalette } from './CommandPalette';
 import { ImageViewer } from './ImageViewer';
 import { PdfViewer } from './PdfViewer';
@@ -57,15 +56,36 @@ import { SpaceSettingsSheet } from './SpaceSettingsSheet';
 import { CaptureModal } from './CaptureModal';
 import { RecordingPill } from './RecordingPill';
 import { SettingsModal } from './SettingsModal';
+import {
+  applyPreferencesToDom,
+  collapseBreadcrumbSegments,
+  loadPreferences,
+  resolveEffectiveTheme,
+  savePreferences,
+  shouldSuppressAutoSave,
+  type EditorPreferences,
+  type SaveBadgeState,
+} from '../lib/preferences';
 import type { NoteIndexEntry } from './cm6/wikilinks';
 
-type ThemeMode = 'light' | 'dark';
+type PendingSwitchAction =
+  | {
+      kind: 'open_note';
+      path: string;
+      label: string;
+      reason: 'embedded' | 'conflict';
+    }
+  | {
+      kind: 'close_tab';
+      path: string;
+      fallback: string | null;
+      label: string;
+      reason: 'embedded' | 'conflict';
+    };
 
-function detectInitialTheme(): ThemeMode {
-  if (typeof window === 'undefined') return 'light';
-  const stored = window.localStorage.getItem('knote.theme');
-  if (stored === 'light' || stored === 'dark') return stored;
-  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+function detectSystemPrefersDark(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return window.matchMedia('(prefers-color-scheme: dark)').matches;
 }
 
 function isPdfPath(path: string): boolean {
@@ -209,8 +229,14 @@ function restoreEol(text: string, eol: '\r\n' | '\n'): string {
 }
 
 export function AppShell() {
-  const [theme, setTheme] = useState<ThemeMode>(detectInitialTheme);
+  const [prefs, setPrefs] = useState<EditorPreferences>(() => loadPreferences());
+  const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(detectSystemPrefersDark);
+  const theme = resolveEffectiveTheme(prefs.theme, systemPrefersDark);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [revealedDir, setRevealedDir] = useState<{ path: string; seq: number } | null>(null);
+  const [ellipsisMenuOpen, setEllipsisMenuOpen] = useState(false);
+  const [pendingSwitch, setPendingSwitch] = useState<PendingSwitchAction | null>(null);
+  const [pendingSwitchBusy, setPendingSwitchBusy] = useState(false);
   const [vaultName, setVaultName] = useState('Vault');
   const [connected, setConnected] = useState(false);
   const [loadingTree, setLoadingTree] = useState(true);
@@ -268,12 +294,26 @@ export function AppShell() {
   const [draft, setDraft] = useState('');
   const [eol, setEol] = useState<'\r\n' | '\n'>('\n');
   const [saving, setSaving] = useState(false);
-  const [saveBadge, setSaveBadge] = useState<'idle' | 'saved' | 'conflict' | 'error'>('idle');
+  const [saveBadge, setSaveBadge] = useState<SaveBadgeState>('idle');
   const [conflictMessage, setConflictMessage] = useState<string | null>(null);
 
   const initialAutoSelectedRef = useRef(false);
   const vaultNameRef = useRef('Vault');
   const tabsHydratedRef = useRef(false);
+  const editorRef = useRef<EditorPaneHandle | null>(null);
+  const ellipsisRef = useRef<HTMLDivElement | null>(null);
+  const autoSaveTimerRef = useRef<number | null>(null);
+  const saveBadgeRef = useRef<SaveBadgeState>('idle');
+  const prefsRef = useRef<EditorPreferences>(prefs);
+  prefsRef.current = prefs;
+  saveBadgeRef.current = saveBadge;
+
+  const clearAutoSaveTimer = useCallback(() => {
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+  }, []);
   const leftPanelRef = usePanelRef();
   const rightPanelRef = usePanelRef();
   const { defaultLayout, onLayoutChanged } = useDefaultLayout({
@@ -353,13 +393,34 @@ export function AppShell() {
   }, [isDirty, activeDoc]);
 
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    try {
-      window.localStorage.setItem('knote.theme', theme);
-    } catch {
-      // Ignore storage error.
-    }
-  }, [theme]);
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e: MediaQueryListEvent) => setSystemPrefersDark(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  useEffect(() => {
+    applyPreferencesToDom(prefs, document.documentElement, systemPrefersDark);
+    savePreferences(prefs);
+  }, [prefs, systemPrefersDark]);
+
+  useEffect(() => {
+    if (!ellipsisMenuOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (ellipsisRef.current && !ellipsisRef.current.contains(e.target as Node)) {
+        setEllipsisMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onDocDown);
+    return () => window.removeEventListener('mousedown', onDocDown);
+  }, [ellipsisMenuOpen]);
+
+  useEffect(() => {
+    setEllipsisMenuOpen(false);
+  }, [currentDisplayPath]);
+
+  useEffect(() => () => clearAutoSaveTimer(), [clearAutoSaveTimer]);
 
   useEffect(() => {
     if (!tabsHydratedRef.current) return;
@@ -392,6 +453,7 @@ export function AppShell() {
   }, [splitPath, refreshLinksTick]);
 
   const handleSave = useCallback(async (): Promise<boolean> => {
+    clearAutoSaveTimer();
     const targetDoc = activeDocRef.current;
     if (!targetDoc) return true;
 
@@ -424,9 +486,11 @@ export function AppShell() {
           const normalizedSaved = normalizeText(saved.content);
           draftRef.current = normalizedSaved;
           setDraft(normalizedSaved);
+          saveBadgeRef.current = 'saved';
           setSaveBadge('saved');
         } else {
           // Concurrent edits arrived while PUT was in flight; preserve them and stay dirty.
+          saveBadgeRef.current = 'idle';
           setSaveBadge('idle');
         }
         setRefreshLinksTick((t) => t + 1);
@@ -434,9 +498,12 @@ export function AppShell() {
       } catch (err) {
         if (docEpochRef.current === currentEpoch) {
           if (err instanceof CoreApiError && err.status === 409) {
+            clearAutoSaveTimer();
+            saveBadgeRef.current = 'conflict';
             setSaveBadge('conflict');
-            setConflictMessage('该文件已在外部被修改（SHA-256 冲突），为防止覆写已中止保存。');
+            setConflictMessage('该文件已在外部被修改（SHA-256 冲突），自动保存已暂停，请重新加载磁盘版本后再编辑。');
           } else {
+            saveBadgeRef.current = 'error';
             setSaveBadge('error');
             setErrorBanner(err instanceof Error ? err.message : '保存失败');
           }
@@ -453,7 +520,74 @@ export function AppShell() {
     const promise = runSave();
     inFlightSaveRef.current = { id: saveId, epoch: currentEpoch, promise };
     return promise;
-  }, []);
+  }, [clearAutoSaveTimer]);
+
+  // Pause auto-save immediately whenever saveBadge enters conflict state.
+  useEffect(() => {
+    if (saveBadge === 'conflict') {
+      clearAutoSaveTimer();
+    }
+  }, [saveBadge, clearAutoSaveTimer]);
+
+  // Debounced auto-save for normal notes (strictly disabled for embedded repos and 409 conflict).
+  useEffect(() => {
+    clearAutoSaveTimer();
+    const doc = activeDoc;
+    const dirty = doc !== null && draft !== normalizeText(doc.content);
+    if (
+      shouldSuppressAutoSave({
+        hasDoc: doc !== null,
+        isDirty: dirty,
+        inEmbeddedRepo: Boolean(doc?.in_embedded_repo),
+        saveBadge,
+        autoSaveEnabled: prefs.autoSaveEnabled,
+      })
+    ) {
+      return;
+    }
+
+    autoSaveTimerRef.current = window.setTimeout(() => {
+      autoSaveTimerRef.current = null;
+      const liveDoc = activeDocRef.current;
+      const liveDirty = liveDoc !== null && draftRef.current !== normalizeText(liveDoc.content);
+      if (
+        shouldSuppressAutoSave({
+          hasDoc: liveDoc !== null,
+          isDirty: liveDirty,
+          inEmbeddedRepo: Boolean(liveDoc?.in_embedded_repo),
+          saveBadge: saveBadgeRef.current,
+          autoSaveEnabled: prefsRef.current.autoSaveEnabled,
+        })
+      ) {
+        return;
+      }
+      void handleSave();
+    }, prefs.autoSaveDelayMs);
+
+    return () => clearAutoSaveTimer();
+  }, [draft, activeDoc, saveBadge, prefs.autoSaveEnabled, prefs.autoSaveDelayMs, clearAutoSaveTimer, handleSave]);
+
+  // Flush dirty normal notes on window blur (never flush embedded repos or conflicted docs).
+  useEffect(() => {
+    const onBlur = () => {
+      const liveDoc = activeDocRef.current;
+      const liveDirty = liveDoc !== null && draftRef.current !== normalizeText(liveDoc.content);
+      if (
+        shouldSuppressAutoSave({
+          hasDoc: liveDoc !== null,
+          isDirty: liveDirty,
+          inEmbeddedRepo: Boolean(liveDoc?.in_embedded_repo),
+          saveBadge: saveBadgeRef.current,
+          autoSaveEnabled: prefsRef.current.autoSaveEnabled,
+        })
+      ) {
+        return;
+      }
+      void handleSave();
+    };
+    window.addEventListener('blur', onBlur);
+    return () => window.removeEventListener('blur', onBlur);
+  }, [handleSave]);
 
   const addTab = useCallback((path: string) => {
     setTabs((prev) => (prev.includes(path) ? prev : [...prev, path]));
@@ -462,24 +596,61 @@ export function AppShell() {
   const openNote = useCallback(
     async (
       path: string,
-      options?: { forceReload?: boolean; split?: boolean; suppressNotFoundBanner?: boolean },
+      options?: {
+        forceReload?: boolean;
+        split?: boolean;
+        suppressNotFoundBanner?: boolean;
+        skipDirtyCheck?: boolean;
+      },
     ): Promise<boolean> => {
       const forceReload = options?.forceReload ?? false;
+      const skipDirtyCheck = options?.skipDirtyCheck ?? false;
       if (options?.split) {
         setSplitPath(path);
         return true;
       }
 
+      const guardBeforeLeave = (): boolean => {
+        if (forceReload || skipDirtyCheck) return true;
+        const current = activeDocRef.current;
+        if (!current || !isBufferDirty()) return true;
+        if (current.in_embedded_repo) {
+          clearAutoSaveTimer();
+          setPendingSwitch({
+            kind: 'open_note',
+            path,
+            label: tabLabel(current.path),
+            reason: 'embedded',
+          });
+          return false;
+        }
+        if (saveBadgeRef.current === 'conflict') {
+          clearAutoSaveTimer();
+          setPendingSwitch({
+            kind: 'open_note',
+            path,
+            label: tabLabel(current.path),
+            reason: 'conflict',
+          });
+          return false;
+        }
+        return true;
+      };
+
       if (isPdfPath(path)) {
+        if (!guardBeforeLeave()) return false;
+        clearAutoSaveTimer();
         const seq = ++openSeqRef.current;
         pendingNavRef.current = true;
         try {
-          while (inFlightSaveRef.current?.epoch === docEpochRef.current || isBufferDirty()) {
-            const ok = await handleSave();
-            if (openSeqRef.current !== seq) return false;
-            if (!ok) {
-              pendingNavRef.current = false;
-              return false;
+          if (!skipDirtyCheck) {
+            while (inFlightSaveRef.current?.epoch === docEpochRef.current || isBufferDirty()) {
+              const ok = await handleSave();
+              if (openSeqRef.current !== seq) return false;
+              if (!ok) {
+                pendingNavRef.current = false;
+                return false;
+              }
             }
           }
           docEpochRef.current += 1;
@@ -496,6 +667,7 @@ export function AppShell() {
           setGlossaryViewOpen(false);
           setErrorBanner(null);
           setConflictMessage(null);
+          saveBadgeRef.current = 'idle';
           setSaveBadge('idle');
           addTab(path);
           pendingNavRef.current = false;
@@ -519,15 +691,19 @@ export function AppShell() {
       }
 
       if (isBinaryPath(path)) {
+        if (!guardBeforeLeave()) return false;
+        clearAutoSaveTimer();
         const seq = ++openSeqRef.current;
         pendingNavRef.current = true;
         try {
-          while (inFlightSaveRef.current?.epoch === docEpochRef.current || isBufferDirty()) {
-            const ok = await handleSave();
-            if (openSeqRef.current !== seq) return false;
-            if (!ok) {
-              pendingNavRef.current = false;
-              return false;
+          if (!skipDirtyCheck) {
+            while (inFlightSaveRef.current?.epoch === docEpochRef.current || isBufferDirty()) {
+              const ok = await handleSave();
+              if (openSeqRef.current !== seq) return false;
+              if (!ok) {
+                pendingNavRef.current = false;
+                return false;
+              }
             }
           }
           docEpochRef.current += 1;
@@ -544,6 +720,7 @@ export function AppShell() {
           setGlossaryViewOpen(false);
           setErrorBanner(null);
           setConflictMessage(null);
+          saveBadgeRef.current = 'idle';
           setSaveBadge('idle');
           addTab(path);
           pendingNavRef.current = false;
@@ -569,11 +746,13 @@ export function AppShell() {
         return true;
       }
 
+      if (!guardBeforeLeave()) return false;
+      clearAutoSaveTimer();
       const seq = ++openSeqRef.current;
       pendingNavRef.current = !forceReload;
 
       try {
-        if (!forceReload) {
+        if (!forceReload && !skipDirtyCheck) {
           // Drain in-flight saves and keep flushing until live buffer is completely clean.
           while (inFlightSaveRef.current?.epoch === docEpochRef.current || isBufferDirty()) {
             const ok = await handleSave();
@@ -587,11 +766,12 @@ export function AppShell() {
 
         setErrorBanner(null);
         setConflictMessage(null);
+        saveBadgeRef.current = 'idle';
         setSaveBadge('idle');
 
         const doc = await coreClient.readNote(path);
         if (openSeqRef.current !== seq) return false;
-        if (!forceReload && isBufferDirty()) {
+        if (!forceReload && !skipDirtyCheck && isBufferDirty()) {
           pendingNavRef.current = false;
           return false;
         }
@@ -634,26 +814,56 @@ export function AppShell() {
         return false;
       }
     },
-    [handleSave, isBufferDirty, addTab, activePdfPath, activeBinaryPath],
+    [handleSave, isBufferDirty, addTab, activePdfPath, activeBinaryPath, clearAutoSaveTimer],
   );
 
   const closeTab = useCallback(
-    async (path: string) => {
+    async (path: string, options?: { skipDirtyCheck?: boolean }) => {
+      const skipDirtyCheck = options?.skipDirtyCheck ?? false;
       const idx = tabs.indexOf(path);
       if (idx === -1) return;
       const next = tabs.filter((p) => p !== path);
 
       if (activePath === path) {
         const fallback = next[Math.min(idx, next.length - 1)] ?? null;
+        const current = activeDocRef.current;
+        if (!skipDirtyCheck && current && isBufferDirty()) {
+          if (current.in_embedded_repo) {
+            clearAutoSaveTimer();
+            setPendingSwitch({
+              kind: 'close_tab',
+              path,
+              fallback,
+              label: tabLabel(current.path),
+              reason: 'embedded',
+            });
+            return;
+          }
+          if (saveBadgeRef.current === 'conflict') {
+            clearAutoSaveTimer();
+            setPendingSwitch({
+              kind: 'close_tab',
+              path,
+              fallback,
+              label: tabLabel(current.path),
+              reason: 'conflict',
+            });
+            return;
+          }
+        }
+
         if (fallback) {
-          const ok = await openNote(fallback);
+          const ok = await openNote(fallback, { skipDirtyCheck });
           if (!ok) return;
         } else {
-          // Flush any dirty edits before closing the last open tab.
-          while (inFlightSaveRef.current?.epoch === docEpochRef.current || isBufferDirty()) {
-            const ok = await handleSave();
-            if (!ok) return;
+          if (!skipDirtyCheck) {
+            // Flush any dirty edits before closing the last open tab.
+            while (inFlightSaveRef.current?.epoch === docEpochRef.current || isBufferDirty()) {
+              const ok = await handleSave();
+              if (!ok) return;
+            }
           }
+          clearAutoSaveTimer();
           docEpochRef.current += 1;
           inFlightSaveRef.current = null;
           setSaving(false);
@@ -665,6 +875,7 @@ export function AppShell() {
           setBinaryNotice(null);
           setActivePath(null);
           setDraft('');
+          saveBadgeRef.current = 'idle';
           setSaveBadge('idle');
           setConflictMessage(null);
         }
@@ -672,8 +883,38 @@ export function AppShell() {
 
       setTabs((prev) => prev.filter((p) => p !== path));
     },
-    [tabs, activePath, openNote, handleSave, isBufferDirty],
+    [tabs, activePath, openNote, handleSave, isBufferDirty, clearAutoSaveTimer],
   );
+
+  const handlePendingSwitchSave = useCallback(async () => {
+    const action = pendingSwitch;
+    if (!action) return;
+    setPendingSwitchBusy(true);
+    try {
+      const ok = await handleSave();
+      if (!ok) return;
+      setPendingSwitch(null);
+      if (action.kind === 'open_note') {
+        await openNote(action.path, { skipDirtyCheck: true });
+      } else {
+        await closeTab(action.path, { skipDirtyCheck: true });
+      }
+    } finally {
+      setPendingSwitchBusy(false);
+    }
+  }, [pendingSwitch, handleSave, openNote, closeTab]);
+
+  const handlePendingSwitchDiscard = useCallback(async () => {
+    const action = pendingSwitch;
+    if (!action) return;
+    setPendingSwitch(null);
+    clearAutoSaveTimer();
+    if (action.kind === 'open_note') {
+      await openNote(action.path, { skipDirtyCheck: true });
+    } else {
+      await closeTab(action.path, { skipDirtyCheck: true });
+    }
+  }, [pendingSwitch, openNote, closeTab, clearAutoSaveTimer]);
 
   const openTarget = useCallback(
     async (rawTarget: string, opts: { split: boolean }) => {
@@ -961,12 +1202,36 @@ export function AppShell() {
         setProposalsOpen(false);
         return;
       }
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'p')
+      ) {
         e.preventDefault();
         setPaletteOpen((prev) => !prev);
         return;
       }
+      if ((e.metaKey || e.ctrlKey) && e.key === ',') {
+        e.preventDefault();
+        setSettingsOpen(true);
+        return;
+      }
       if (e.defaultPrevented) return;
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        (e.key.toLowerCase() === 'f' || e.code === 'KeyF') &&
+        activeDocRef.current &&
+        !glossaryViewOpen &&
+        !paletteOpen &&
+        !settingsOpen &&
+        !proposalsOpen &&
+        !captureOpen &&
+        !spaceSheetOpen &&
+        !fileDialog
+      ) {
+        e.preventDefault();
+        editorRef.current?.openSearch(e.altKey);
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n') {
         e.preventDefault();
         const dir = currentDisplayPath ? parentDirOf(currentDisplayPath) : '';
@@ -994,6 +1259,11 @@ export function AppShell() {
     handleSave,
     proposalsOpen,
     paletteOpen,
+    settingsOpen,
+    captureOpen,
+    spaceSheetOpen,
+    fileDialog,
+    glossaryViewOpen,
     toggleLeftSidebar,
     toggleRightRail,
     currentDisplayPath,
@@ -1523,11 +1793,27 @@ export function AppShell() {
     return out;
   }, [entries, projects]);
 
+  const revealFolderInSidebar = useCallback(
+    (dirPath: string) => {
+      if (!dirPath) return;
+      if (sidebarCollapsed) {
+        leftPanelRef.current?.expand();
+      }
+      setRevealedDir({ path: dirPath, seq: Date.now() });
+      setEllipsisMenuOpen(false);
+    },
+    [sidebarCollapsed, leftPanelRef],
+  );
+
   const breadcrumbParts = glossaryViewOpen
     ? ['术语纠偏表']
     : currentDisplayPath
       ? currentDisplayPath.split('/')
       : [];
+  const breadcrumbItems = useMemo(
+    () => (glossaryViewOpen ? [] : collapseBreadcrumbSegments(breadcrumbParts)),
+    [glossaryViewOpen, breadcrumbParts],
+  );
 
   return (
     <div className="knote-shell">
@@ -1564,6 +1850,15 @@ export function AppShell() {
             connected={connected}
             loading={loadingTree}
             collapsed={sidebarCollapsed}
+            theme={theme}
+            revealedDir={revealedDir}
+            onToggleTheme={() =>
+              setPrefs((prev) => ({
+                ...prev,
+                theme: resolveEffectiveTheme(prev.theme, systemPrefersDark) === 'light' ? 'dark' : 'light',
+              }))
+            }
+            onOpenSettings={() => setSettingsOpen(true)}
             onSelectNote={(path, opts) => {
               setGlossaryViewOpen(false);
               void openNote(path, opts);
@@ -1637,64 +1932,76 @@ export function AppShell() {
 
             <div
               data-testid="breadcrumb"
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 6,
-                minWidth: 0,
-                fontSize: 13,
-                color: 'var(--text-secondary)',
-                overflow: 'hidden',
-                whiteSpace: 'nowrap',
-              }}
+              className="knote-breadcrumb"
             >
-              {breadcrumbParts.length === 0 ? (
+              {glossaryViewOpen ? (
+                <span className="knote-breadcrumb-current">术语纠偏表</span>
+              ) : breadcrumbItems.length === 0 ? (
                 <span>工作台</span>
               ) : (
-                breadcrumbParts.map((part, idx) => (
-                  <span
-                    key={`${part}-${idx}`}
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      minWidth: 0,
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      color:
-                        idx === breadcrumbParts.length - 1
-                          ? 'var(--text-primary)'
-                          : 'var(--text-secondary)',
-                      fontWeight: idx === breadcrumbParts.length - 1 ? 500 : 400,
-                    }}
-                  >
-                    {idx > 0 && <span style={{ color: 'var(--text-tertiary)' }}>/</span>}
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{part}</span>
+                breadcrumbItems.map((item, idx) => (
+                  <span key={`${item.kind}-${idx}`} className="knote-breadcrumb-node">
+                    {idx > 0 && <span className="knote-breadcrumb-sep">/</span>}
+                    {item.kind === 'ellipsis' ? (
+                      <div className="knote-breadcrumb-ellipsis-wrap" ref={ellipsisRef}>
+                        <button
+                          type="button"
+                          className="knote-breadcrumb-ellipsis"
+                          data-testid="breadcrumb-ellipsis"
+                          title="展开中间路径"
+                          aria-expanded={ellipsisMenuOpen}
+                          onClick={() => setEllipsisMenuOpen((prev) => !prev)}
+                        >
+                          …
+                        </button>
+                        {ellipsisMenuOpen && (
+                          <div className="knote-breadcrumb-menu" role="menu">
+                            {item.hiddenPaths.map((hp) => (
+                              <button
+                                key={hp}
+                                type="button"
+                                role="menuitem"
+                                className="knote-breadcrumb-menu-item"
+                                onClick={() => revealFolderInSidebar(hp)}
+                              >
+                                {hp.split('/').pop()}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ) : item.isDir ? (
+                      <button
+                        type="button"
+                        className="knote-breadcrumb-btn"
+                        data-testid={`breadcrumb-dir-${item.fullPath}`}
+                        title={`在侧栏定位：${item.fullPath}`}
+                        onClick={() => revealFolderInSidebar(item.fullPath)}
+                      >
+                        {item.label}
+                      </button>
+                    ) : (
+                      <span className="knote-breadcrumb-current">{item.label}</span>
+                    )}
                   </span>
                 ))
               )}
               {isDirty && (
                 <span
                   data-testid="dirty-indicator"
-                  title="有未保存更改"
-                  style={{
-                    width: 7,
-                    height: 7,
-                    borderRadius: '9999px',
-                    background: 'var(--accent)',
-                    flexShrink: 0,
-                  }}
+                  title={activeDoc?.in_embedded_repo ? '有未保存更改（本地代码仓需手动 ⌘S）' : '有未保存更改'}
+                  className="knote-dirty-dot"
                 />
               )}
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
             <button
               type="button"
               className="knote-btn knote-btn-surface"
               data-testid="palette-trigger"
-              title="快速搜索与跳转 (⌘K)"
+              title="快速搜索与跳转 (⌘K / ⌘P)"
               onClick={() => setPaletteOpen(true)}
             >
               <Search size={13} strokeWidth={1.85} />
@@ -1776,52 +2083,71 @@ export function AppShell() {
               <Columns2 size={15} strokeWidth={1.75} />
             </button>
 
-            {saveBadge === 'saved' && !isDirty && (
-              <span className="knote-pill knote-pill-ok" data-testid="save-status">
-                <Check size={11} strokeWidth={2.5} />
-                已保存
-              </span>
-            )}
-            {saveBadge === 'conflict' && (
-              <span className="knote-pill knote-pill-warn" data-testid="save-status">
-                冲突未保存
-              </span>
-            )}
-
             <button
               type="button"
-              className={`knote-btn${isDirty ? ' knote-btn-primary' : ' knote-btn-surface'}`}
+              className={`knote-save-indicator${
+                saving
+                  ? ' is-saving'
+                  : saveBadge === 'conflict'
+                    ? ' is-conflict'
+                    : saveBadge === 'error'
+                      ? ' is-error'
+                      : isDirty
+                        ? ' is-dirty'
+                        : saveBadge === 'saved'
+                          ? ' is-saved'
+                          : ''
+              }`}
               data-testid="save-button"
               disabled={!activeDoc || saving}
+              title={
+                activeDoc?.in_embedded_repo
+                  ? '本地代码仓仅手动保存 (⌘S)'
+                  : '保存当前文档 (⌘S)'
+              }
+              aria-label={
+                saving
+                  ? '正在保存'
+                  : saveBadge === 'conflict'
+                    ? '冲突未保存'
+                    : isDirty
+                      ? '有未保存更改，点击保存'
+                      : saveBadge === 'saved'
+                        ? '已保存'
+                        : '保存'
+              }
               onClick={() => void handleSave()}
             >
-              <Save size={13} strokeWidth={1.9} />
-              <span>{saving ? '保存中…' : '保存'}</span>
-              <span style={{ opacity: 0.72, fontSize: 11, fontFamily: 'var(--font-mono)' }}>
-                ⌘S
-              </span>
-            </button>
-
-            <button
-              type="button"
-              className="knote-btn knote-btn-icon"
-              data-testid="settings-trigger"
-              title="设置（LLM / ASR / 睡眠巩固 / memsearch / MCP）"
-              aria-label="打开设置"
-              onClick={() => setSettingsOpen(true)}
-            >
-              <Settings size={15} strokeWidth={1.75} />
-            </button>
-
-            <button
-              type="button"
-              className="knote-btn knote-btn-icon"
-              data-testid="theme-toggle"
-              title={theme === 'light' ? '切换深色外观' : '切换浅色外观'}
-              aria-label={theme === 'light' ? '切换深色外观' : '切换浅色外观'}
-              onClick={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
-            >
-              {theme === 'light' ? <Moon size={15} strokeWidth={1.75} /> : <Sun size={15} strokeWidth={1.75} />}
+              {saving ? (
+                <>
+                  <Loader2 size={12} className="knote-spin" />
+                  <span data-testid="save-status">保存中</span>
+                </>
+              ) : saveBadge === 'conflict' ? (
+                <>
+                  <AlertTriangle size={12} strokeWidth={2.2} />
+                  <span data-testid="save-status">冲突未保存</span>
+                </>
+              ) : saveBadge === 'error' ? (
+                <>
+                  <span className="knote-save-dot is-error" aria-hidden="true" />
+                  <span data-testid="save-status">保存失败</span>
+                </>
+              ) : isDirty ? (
+                <>
+                  <span className="knote-save-dot" aria-hidden="true" />
+                  <span data-testid="save-status">
+                    {activeDoc?.in_embedded_repo ? '手动保存' : '未保存'}
+                  </span>
+                </>
+              ) : saveBadge === 'saved' ? (
+                <>
+                  <Check size={12} strokeWidth={2.5} />
+                  <span data-testid="save-status">已保存</span>
+                </>
+              ) : (
+                <Save size={14} strokeWidth={1.75} />
+              )}
             </button>
 
             <button
@@ -1969,16 +2295,21 @@ export function AppShell() {
               />
             ) : (
               <EditorPane
+                ref={editorRef}
                 doc={activeDoc}
                 draft={draft}
                 eol={eol}
                 theme={theme}
                 conflictMessage={conflictMessage}
                 notes={noteEntries}
+                showTechMeta={prefs.showTechMeta}
                 onChangeDraft={(next) => {
                   draftRef.current = next;
                   setDraft(next);
-                  if (saveBadge === 'saved') setSaveBadge('idle');
+                  if (saveBadgeRef.current === 'saved') {
+                    saveBadgeRef.current = 'idle';
+                    setSaveBadge('idle');
+                  }
                   if (pendingNavRef.current) {
                     openSeqRef.current += 1;
                     pendingNavRef.current = false;
@@ -2078,9 +2409,14 @@ export function AppShell() {
       >
         <RightContextRail
           open={rightRailOpen}
+          vaultName={vaultName}
           entries={entries}
+          projects={projects}
           activePath={glossaryViewOpen ? null : activeDoc?.path ?? activePdfPath}
           activeSha256={activeDoc?.sha256 ?? null}
+          activeContent={activeDoc ? draft : ''}
+          activeNoteProtected={Boolean(activeDoc?.readonly_protected)}
+          activeNoteInEmbeddedRepo={Boolean(activeDoc?.in_embedded_repo)}
           refreshLinksTick={refreshLinksTick}
           project={activeProject}
           gitSummaries={gitSummaries}
@@ -2090,6 +2426,7 @@ export function AppShell() {
             setGlossaryViewOpen(false);
             void openNote(path, opts);
           }}
+          onJumpToLine={(line) => editorRef.current?.scrollToLine(line)}
           onOpenProjectSettings={(project) => {
             setEditingSpaceId(project?.id ?? null);
             setEditingTargetFolder(null);
@@ -2162,6 +2499,80 @@ export function AppShell() {
         onSubmitCreate={(kind, dir, name) => void handleSubmitCreate(kind, dir, name)}
         onConfirmTrash={(entry) => void handleConfirmTrash(entry)}
       />
+
+      {pendingSwitch && (
+        <div
+          className="knote-modal-backdrop"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !pendingSwitchBusy) {
+              setPendingSwitch(null);
+            }
+          }}
+        >
+          <div
+            className="knote-file-dialog"
+            role="alertdialog"
+            aria-modal="true"
+            data-testid="unsaved-switch-dialog"
+          >
+            <div className="knote-file-dialog-header">
+              <div className="knote-file-dialog-title">
+                <AlertTriangle size={15} strokeWidth={2} style={{ color: 'var(--semantic-orange)' }} />
+                <span>
+                  {pendingSwitch.reason === 'embedded'
+                    ? '未保存的本地代码修改'
+                    : '文件存在未解决的冲突'}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="knote-btn knote-btn-icon"
+                aria-label="取消"
+                disabled={pendingSwitchBusy}
+                onClick={() => setPendingSwitch(null)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <p className="knote-file-dialog-desc">
+              {pendingSwitch.reason === 'embedded'
+                ? `「${pendingSwitch.label}」位于本地代码仓，自动保存已关闭。切换前如何处理未保存修改？`
+                : `「${pendingSwitch.label}」已在磁盘外部变更，自动保存已暂停。切换前请决定放弃本地未保存更改或留在本页重载。`}
+            </p>
+            <div className="knote-file-dialog-footer">
+              <button
+                type="button"
+                className="knote-btn knote-btn-surface"
+                data-testid="unsaved-cancel-switch-btn"
+                disabled={pendingSwitchBusy}
+                onClick={() => setPendingSwitch(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="knote-btn knote-btn-danger"
+                data-testid="unsaved-discard-switch-btn"
+                disabled={pendingSwitchBusy}
+                onClick={() => void handlePendingSwitchDiscard()}
+              >
+                放弃修改
+              </button>
+              {pendingSwitch.reason === 'embedded' && (
+                <button
+                  type="button"
+                  className="knote-btn knote-btn-primary"
+                  data-testid="unsaved-save-switch-btn"
+                  disabled={pendingSwitchBusy}
+                  onClick={() => void handlePendingSwitchSave()}
+                >
+                  {pendingSwitchBusy ? '保存中…' : '保存并切换'}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       <CaptureModal
         open={captureOpen}

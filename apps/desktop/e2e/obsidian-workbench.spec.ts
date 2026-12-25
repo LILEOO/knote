@@ -1,5 +1,6 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -25,6 +26,45 @@ const TASK2_SCREENSHOT_PATH = path.join(
   REPO_ROOT,
   '.superpowers/sdd/2026-12-26-obsidian-workbench-spaces-plan/task-2-screenshot.png',
 );
+const TASK5_SCREENSHOT_PATH = path.join(
+  REPO_ROOT,
+  '.superpowers/sdd/2026-12-26-obsidian-workbench-spaces-plan/task-5-screenshot.png',
+);
+
+function initTempGitRepo(repoDir: string): void {
+  fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+  const env = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Knote Test',
+    GIT_AUTHOR_EMAIL: 'test@knote.local',
+    GIT_COMMITTER_NAME: 'Knote Test',
+    GIT_COMMITTER_EMAIL: 'test@knote.local',
+  };
+  const run = (args: string[]) => {
+    execFileSync('git', args, { cwd: repoDir, env, stdio: 'pipe' });
+  };
+  run(['init', '-b', 'main']);
+  fs.writeFileSync(
+    path.join(repoDir, 'README.md'),
+    '# Mini App\n\nEMBEDDED_SECRET_CANARY\n',
+  );
+  fs.writeFileSync(
+    path.join(repoDir, 'src/index.ts'),
+    [
+      'export interface UserProfile {',
+      '  id: string;',
+      '  name: string;',
+      '}',
+      '',
+      'export function greet(profile: UserProfile): string {',
+      '  return `Hello, ${profile.name}!`;',
+      '}',
+      '',
+    ].join('\n'),
+  );
+  run(['add', '.']);
+  run(['commit', '-m', 'chore: init embedded repo']);
+}
 
 function readHumanToken(runtimeDir: string): string {
   const raw = fs.readFileSync(path.join(runtimeDir, 'human-runtime.json'), 'utf8');
@@ -475,5 +515,317 @@ test.describe('V0.2 Obsidian Workbench Tracer Bullet', () => {
     expect(unexpectedHttpErrors, `unexpected HTTP >= 400: ${unexpectedHttpErrors.join(', ')}`).toEqual([]);
     expect(consoleErrors, `console errors: ${consoleErrors.join('\n')}`).toEqual([]);
     expect(pageErrors, `page errors: ${pageErrors.join('\n')}`).toEqual([]);
+  });
+
+  test('Task 5: auto-save, 409 conflict pause, embedded repo manual-save, CM6 search/highlight, outline, breadcrumb, shortcuts, and Agent context/sessions', async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    const unexpectedHttpErrors: string[] = [];
+    let allowSingleConflictPut = false;
+    let conflictPutCount = 0;
+
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        const text = msg.text();
+        // Browser logs the expected provoked HTTP 409 resource error once.
+        if (allowSingleConflictPut && conflictPutCount <= 1 && text.includes('409')) {
+          return;
+        }
+        consoleErrors.push(text);
+      }
+    });
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('response', (res) => {
+      if (
+        res.status() === 409 &&
+        res.request().method() === 'PUT' &&
+        res.url().includes('/api/v1/vault/note')
+      ) {
+        conflictPutCount += 1;
+        if (allowSingleConflictPut && conflictPutCount === 1) {
+          return;
+        }
+      }
+      if (res.status() >= 400) {
+        unexpectedHttpErrors.push(`${res.status()} ${res.url()}`);
+      }
+    });
+
+    // Seed fixtures: protected note, embedded .git repo with .ts & README.md, deep nested note
+    fs.mkdirSync(path.join(vaultDir, 'notes'), { recursive: true });
+    fs.writeFileSync(path.join(vaultDir, 'notes/private.md'), '# 私有笔记\n\nPRIVATE_CANARY\n');
+
+    const spaceRoot = path.join(vaultDir, '代码实验空间');
+    const embeddedDir = path.join(spaceRoot, 'mini-app');
+    fs.mkdirSync(spaceRoot, { recursive: true });
+    fs.writeFileSync(
+      path.join(spaceRoot, '主说明.md'),
+      [
+        '# 主说明',
+        '',
+        '## 第一节 背景',
+        '用于验证大纲跳转与页内查找关键字 KNOTE_SEARCH_HIT。',
+        '',
+        ...Array.from({ length: 18 }, (_, idx) => `补充段落 ${idx + 1}：保持页面充足滚动高度。`),
+        '',
+        '## 第二节 结论',
+        '滚动定位终点段落。',
+        '',
+      ].join('\n'),
+    );
+    initTempGitRepo(embeddedDir);
+
+    const deepRelDir = '根目录/二级/三级/四级';
+    const deepRelNote = `${deepRelDir}/深层文档.md`;
+    fs.mkdirSync(path.join(vaultDir, deepRelDir), { recursive: true });
+    fs.writeFileSync(path.join(vaultDir, deepRelNote), '# 深层文档\n\n路径折叠测试。\n');
+
+    const autoSaveRel = 'inbox/autosave-check.md';
+    const autoSaveDisk = path.join(vaultDir, autoSaveRel);
+    fs.writeFileSync(autoSaveDisk, '# 自动保存测试\n\n初始正文。\n');
+
+    // Start a tiny mock OpenAI-compatible server for Agent session switcher E2E
+    const capturedAgentBodies: string[] = [];
+    const mockLlm = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
+        capturedAgentBodies.push(body);
+        const reply = body.includes('会话甲')
+          ? '回复：已记录会话甲的上下文。'
+          : '回复：已记录会话乙的上下文。';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { role: 'assistant', content: reply }, finish_reason: 'stop' }],
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => mockLlm.listen(0, '127.0.0.1', () => resolve()));
+    const llmAddr = mockLlm.address();
+    if (!llmAddr || typeof llmAddr === 'string') {
+      throw new Error('Failed to bind mock LLM');
+    }
+
+    const apiBase = `http://127.0.0.1:${coreReady.http_port}`;
+    const humanToken = readHumanToken(runtimeDir);
+    try {
+      // Configure LLM and register 代码实验空间 via real Core API
+      await fetch(`${apiBase}/api/v1/settings/llm`, {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${humanToken}`,
+          'Content-Type': 'application/json',
+          'X-Knote-Caller': 'human',
+        },
+        body: JSON.stringify({
+          active_provider: 'open_ai_compatible',
+          openai_base_url: `http://127.0.0.1:${llmAddr.port}/v1`,
+          openai_model: 'mock-task5',
+          openai_api_key: 'sk-task5-mock',
+        }),
+      });
+      await fetch(`${apiBase}/api/v1/spaces/upsert`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${humanToken}`,
+          'Content-Type': 'application/json',
+          'X-Knote-Caller': 'human',
+        },
+        body: JSON.stringify({
+          vault_dir: '代码实验空间',
+          display_name: '代码实验空间',
+          sleep_enabled: true,
+        }),
+      });
+
+      const appUrl = `${viteUrl}/?api=${encodeURIComponent(apiBase)}&token=${encodeURIComponent(
+        humanToken,
+      )}`;
+      await page.goto(appUrl, { waitUntil: 'networkidle' });
+
+      // 1. Decluttered topbar: Settings & Theme toggle live in sidebar footer, NOT in topbar
+      await expect(page.locator('.knote-toolbar [data-testid="settings-trigger"]')).toHaveCount(0);
+      await expect(page.locator('.knote-toolbar [data-testid="theme-toggle"]')).toHaveCount(0);
+      await expect(page.locator('.knote-sidebar-footer [data-testid="settings-trigger"]')).toBeVisible();
+      await expect(page.locator('.knote-sidebar-footer [data-testid="theme-toggle"]')).toBeVisible();
+
+      // 2. Shortcuts: Cmd+P opens CommandPalette alias; Cmd+, opens SettingsModal
+      await page.keyboard.press('Meta+p');
+      await expect(page.getByTestId('command-palette')).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(page.getByTestId('command-palette')).toBeHidden();
+
+      await page.keyboard.press('Meta+,');
+      await expect(page.getByTestId('settings-modal')).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(page.locator('.knote-settings-overlay')).toHaveAttribute('data-open', 'false');
+
+      // 3. Normal note debounced auto-save + default hidden #sha256 / LF
+      await page.getByTestId(`tree-item-${autoSaveRel}`).click();
+      await expect(page.getByTestId('note-title')).toContainText('autosave-check');
+      await expect(page.getByTestId('note-sha')).toHaveCount(0);
+      await expect(page.getByTestId('note-eol')).toHaveCount(0);
+
+      const cmContent = page.locator('[data-testid="cm-editor"] .cm-content');
+      await cmContent.click();
+      await page.keyboard.press('Meta+ArrowDown');
+      await page.keyboard.type('\n自动保存持久化验证');
+      await expect(page.getByTestId('save-status')).toContainText('已保存', { timeout: 4000 });
+      expect(fs.readFileSync(autoSaveDisk, 'utf8')).toContain('自动保存持久化验证');
+
+      await page.reload({ waitUntil: 'networkidle' });
+      await expect(page.locator('[data-testid="cm-editor"] .cm-content')).toContainText(
+        '自动保存持久化验证',
+      );
+
+      // 4. External disk overwrite -> 409 conflict pauses auto-save with zero retry loops
+      allowSingleConflictPut = true;
+      fs.writeFileSync(autoSaveDisk, '# 自动保存测试\n\n外部修改版本。\n');
+      await page.locator('[data-testid="cm-editor"] .cm-content').click();
+      await page.keyboard.press('Meta+ArrowDown');
+      await page.keyboard.type(' 冲突编辑');
+      await expect(page.getByTestId('conflict-banner')).toBeVisible({ timeout: 4500 });
+      await expect(page.getByTestId('save-status')).toContainText('冲突未保存');
+      expect(conflictPutCount).toBe(1);
+
+      // Wait past another auto-save window and trigger blur — MUST NOT retry 409 PUT
+      await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+      await page.waitForTimeout(2100);
+      expect(conflictPutCount).toBe(1);
+
+      // Attempting to switch away during conflict prompts instead of retrying PUT
+      await page.getByTestId('tree-item-代码实验空间/主说明.md').click();
+      await expect(page.getByTestId('unsaved-switch-dialog')).toBeVisible();
+      await expect(page.getByTestId('unsaved-save-switch-btn')).toHaveCount(0);
+      await page.getByTestId('unsaved-cancel-switch-btn').click();
+      expect(conflictPutCount).toBe(1);
+
+      // Reload from disk clears conflict cleanly
+      await page.getByTestId('conflict-reload-btn').click();
+      await expect(page.getByTestId('conflict-banner')).toBeHidden();
+      await expect(page.locator('[data-testid="cm-editor"] .cm-content')).toContainText(
+        '外部修改版本。',
+      );
+      allowSingleConflictPut = false;
+
+      // 5. Embedded local code repo .ts file: syntax highlight + banner + NO auto-save / NO blur save + manual Cmd+S
+      const embeddedTsRel = '代码实验空间/mini-app/src/index.ts';
+      const embeddedTsDisk = path.join(vaultDir, embeddedTsRel);
+      const originalTs = fs.readFileSync(embeddedTsDisk, 'utf8');
+      await page.getByTestId(`tree-item-${embeddedTsRel}`).click();
+      await expect(page.getByTestId('embedded-repo-banner')).toContainText(
+        '本地代码仓 · 仅手动保存 · Agent 只读',
+      );
+      await expect(page.getByTestId('note-language')).toContainText('TypeScript');
+      const tokenColorCount = await page.evaluate(() => {
+        const spans = Array.from(document.querySelectorAll('[data-testid="cm-editor"] .cm-line span'));
+        return new Set(spans.map((s) => window.getComputedStyle(s).color)).size;
+      });
+      expect(tokenColorCount).toBeGreaterThanOrEqual(3);
+
+      await page.locator('[data-testid="cm-editor"] .cm-content').click();
+      await page.keyboard.press('Meta+ArrowDown');
+      await page.keyboard.type('\n// MANUAL_ONLY_EDIT');
+      await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+      await page.waitForTimeout(2100);
+      expect(fs.readFileSync(embeddedTsDisk, 'utf8')).toBe(originalTs);
+
+      // Switching away prompts instead of silently auto-saving embedded file
+      await page.getByTestId('tree-item-代码实验空间/主说明.md').click();
+      await expect(page.getByTestId('unsaved-switch-dialog')).toBeVisible();
+      await expect(page.getByTestId('unsaved-save-switch-btn')).toBeVisible();
+      await page.getByTestId('unsaved-cancel-switch-btn').click();
+      expect(fs.readFileSync(embeddedTsDisk, 'utf8')).toBe(originalTs);
+
+      // Manual Cmd+S saves to disk
+      await page.keyboard.press('Meta+s');
+      await expect(page.getByTestId('save-status')).toContainText('已保存');
+      expect(fs.readFileSync(embeddedTsDisk, 'utf8')).toContain('// MANUAL_ONLY_EDIT');
+
+      // 6. Clickable collapsing breadcrumb on depth > 3 path
+      await page.getByTestId(`tree-item-${deepRelNote}`).click();
+      await expect(page.getByTestId('breadcrumb-ellipsis')).toBeVisible();
+      await page.getByTestId('breadcrumb-dir-根目录/二级/三级/四级').click();
+      await expect(page.getByTestId(`tree-item-${deepRelDir}`)).toHaveAttribute(
+        'data-revealed',
+        'true',
+      );
+
+      // 7. Outline jump + Cmd+F in-page search + HITL screenshot
+      await page.getByTestId('tree-item-代码实验空间/主说明.md').click();
+      await expect(page.getByTestId('outline-panel')).toBeVisible();
+      await page.getByTestId('outline-item-25').click();
+      await expect(page.getByText('滚动定位终点段落。')).toBeInViewport();
+      await page.keyboard.press('Meta+f');
+      const searchInput = page.locator('.cm-search input[name="search"]');
+      await expect(searchInput).toBeVisible();
+      await searchInput.fill('KNOTE_SEARCH_HIT');
+      await searchInput.press('Enter');
+      await expect(page.locator('.cm-searchMatch').first()).toBeVisible();
+      // Scroll smoothly to top so the clean H1 header, decluttered topbar, search bar & highlight, and outline are all framed cleanly
+      await page.locator('.knote-editor-scroll').evaluate((el) => {
+        el.scrollTop = 0;
+      });
+      await page.waitForTimeout(80);
+
+      fs.mkdirSync(path.dirname(TASK5_SCREENSHOT_PATH), { recursive: true });
+      await page.screenshot({ path: TASK5_SCREENSHOT_PATH, fullPage: true });
+
+      // 8. Agent auto-context capsule, suppression on protected & non-egress embedded repo, manual @ block, and session history switcher
+      await page.getByTestId('context-tab-agent').click();
+      await expect(page.getByTestId('agent-auto-context-pill')).toContainText('主说明.md');
+      await expect(page.getByTestId('agent-auto-context-pill')).toContainText('代码实验空间');
+
+      // Send session A turn (with auto-context active)
+      await page.getByTestId('agent-input').fill('记录会话甲');
+      await page.getByTestId('agent-send-btn').click();
+      await expect(page.getByTestId('agent-msg-assistant').first()).toContainText('会话甲');
+
+      // Create session B and send turn
+      await page.getByTestId('agent-new-session-btn').click();
+      await page.getByTestId('agent-input').fill('记录会话乙');
+      await page.getByTestId('agent-send-btn').click();
+      await expect(page.getByTestId('agent-msg-assistant').first()).toContainText('会话乙');
+
+      // Reload -> session B restored from vault-scoped localStorage, switcher loads session A!
+      await page.reload({ waitUntil: 'networkidle' });
+      await page.getByTestId('context-tab-agent').click();
+      await expect(page.getByTestId('agent-messages')).toContainText('会话乙');
+      await page.getByTestId('agent-sessions-trigger').click();
+      await expect(page.getByTestId('agent-sessions-menu')).toBeVisible();
+      await page.getByTestId('agent-sessions-menu').getByText('记录会话甲').click();
+      await expect(page.getByTestId('agent-messages')).toContainText('会话甲');
+
+      // Protected note MUST suppress auto-context capsule
+      await page.getByTestId('tree-item-notes/private.md').click();
+      await expect(page.getByTestId('agent-auto-context-pill')).toHaveCount(0);
+      await expect(page.getByTestId('agent-context-suppressed')).toContainText('保护区');
+
+      // Non-egress embedded repo file MUST suppress auto-context capsule AND block manual @-reference
+      await page.getByTestId('tree-item-代码实验空间/mini-app/README.md').click();
+      await expect(page.getByTestId('agent-auto-context-pill')).toHaveCount(0);
+      await expect(page.getByTestId('agent-context-suppressed')).toContainText('未开启源码出站');
+      await page.getByTestId('agent-ref-picker-btn').click();
+      await page.getByTestId('agent-ref-picker').locator('input').fill('mini-app');
+      await page.getByTestId('agent-ref-option-代码实验空间/mini-app/README.md').click();
+      await expect(page.getByTestId('agent-explicit-refs')).toHaveCount(0);
+      await expect(page.getByTestId('agent-egress-blocked-hint')).toContainText('已拦截引用');
+
+      expect(capturedAgentBodies.join('\n')).not.toContain('EMBEDDED_SECRET_CANARY');
+      expect(capturedAgentBodies.join('\n')).not.toContain('PRIVATE_CANARY');
+
+      // Hard-gate assertions
+      await assertMediaIntact(page);
+      expect(unexpectedHttpErrors, `unexpected HTTP >= 400: ${unexpectedHttpErrors.join(', ')}`).toEqual([]);
+      expect(consoleErrors, `console errors: ${consoleErrors.join('\n')}`).toEqual([]);
+      expect(pageErrors, `page errors: ${pageErrors.join('\n')}`).toEqual([]);
+    } finally {
+      await new Promise<void>((resolve) => mockLlm.close(() => resolve()));
+    }
   });
 });

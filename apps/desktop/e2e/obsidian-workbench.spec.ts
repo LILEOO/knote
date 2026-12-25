@@ -880,8 +880,15 @@ test.describe('V0.2 Obsidian Workbench Tracer Bullet', () => {
     const consoleErrors: string[] = [];
     const pageErrors: string[] = [];
     const unexpectedHttpErrors: string[] = [];
+    let allowExpectedSwitch400 = false;
     page.on('console', (msg) => {
-      if (msg.type() === 'error') consoleErrors.push(msg.text());
+      if (msg.type() === 'error') {
+        const text = msg.text();
+        if (allowExpectedSwitch400 && text.includes('status of 400 (Bad Request)')) {
+          return;
+        }
+        consoleErrors.push(text);
+      }
     });
     page.on('pageerror', (err) => pageErrors.push(err.message));
     page.on('response', (res) => {
@@ -1034,19 +1041,58 @@ test.describe('V0.2 Obsidian Workbench Tracer Bullet', () => {
       await expect(page.getByTestId('inbox-badge-待整理')).toBeVisible();
       await expect(page.getByTestId('proposals-badge')).toHaveText('1');
 
-      // 5. Switch to Vault B via Sidebar top Vault dropdown -> ZERO stale Vault A data
-      await page.getByTestId('vault-switcher-trigger').click();
-      await page.getByTestId('vault-switcher-open-other').click();
-      await page.getByTestId('vault-switcher-path-input').fill(vaultB);
-      await page.getByTestId('vault-switcher-open-submit').click();
+      // 5. Switch to Vault B directly inside SettingsModal WITHOUT closing it ->
+      // per-vault tabs (security, sleep, index) MUST immediately reflect Vault B with zero stale state.
+      await page.keyboard.press('ControlOrMeta+,');
+      await expect(page.getByTestId('settings-modal')).toBeVisible();
+      await page.getByTestId('settings-nav-sleep').click();
+      await page.getByTestId('settings-sleep-dryrun-btn').click();
+      await expect(page.getByTestId('settings-sleep-report')).toBeVisible();
+      await expect(page.getByTestId('settings-space-row-legacy-space')).toBeVisible();
 
+      await page.getByTestId('settings-nav-index').click();
+      await expect(page.getByTestId('settings-section-index')).toContainText('milvus.db');
+      const vaultAHealth = (await (
+        await fetch(`${apiBase}/api/v1/health`, {
+          headers: { Authorization: `Bearer ${humanToken}` },
+        })
+      ).json()) as { vault_id: string };
+      await expect(page.getByTestId('settings-section-index')).toContainText(vaultAHealth.vault_id);
+
+      await page.getByTestId('settings-nav-general').click();
+      await page.getByTestId('settings-vault-path-input').fill(vaultB);
+      await page.getByTestId('settings-vault-switch-btn').click();
+      await expect(page.getByTestId('settings-section-general')).toContainText('已安全切换至新 Vault');
+
+      const vaultBHealth = (await (
+        await fetch(`${apiBase}/api/v1/health`, {
+          headers: { Authorization: `Bearer ${humanToken}` },
+        })
+      ).json()) as { vault_id: string };
+      expect(vaultBHealth.vault_id).not.toBe(vaultAHealth.vault_id);
+
+      // Without closing SettingsModal, verify per-vault tabs cleared Vault A state immediately
+      await page.getByTestId('settings-nav-sleep').click();
+      await expect(page.getByTestId('settings-sleep-report')).toHaveCount(0);
+      await expect(page.getByTestId('settings-space-row-legacy-space')).toHaveCount(0);
+
+      await page.getByTestId('settings-nav-security').click();
+      await expect(page.getByTestId('settings-protected-remove-机密草稿')).toHaveCount(0);
+
+      await page.getByTestId('settings-nav-index').click();
+      await expect(page.getByTestId('settings-section-index')).toContainText(vaultBHealth.vault_id);
+      await expect(page.getByTestId('settings-section-index')).not.toContainText(vaultAHealth.vault_id);
+
+      await page.getByTestId('settings-close-btn').click();
+
+      // Confirm workspace tree & proposals reflect Vault B with ZERO stale Vault A data
       await expect(page.getByTestId('tree-item-Beta空间')).toBeVisible();
       await expect(page.getByTestId('tree-item-新空间')).toHaveCount(0);
       await expect(page.getByTestId('tree-item-机密草稿')).toHaveCount(0);
       await expect(page.getByTestId('proposals-badge')).toHaveText('0');
       await expect(page.getByTestId('sidebar-filter-spaces')).toContainText('0');
 
-      // 6. Switch back to Vault A via recent vaults list -> tab, space, and proposal restored
+      // 6. Switch back to Vault A via Sidebar dropdown recent vaults list -> tab, space, and proposal restored
       await page.getByTestId('vault-switcher-trigger').click();
       const recentItems = page.getByTestId('vault-switcher-menu').locator('[role="menuitem"][data-active="false"]');
       await recentItems.first().click();
@@ -1057,9 +1103,27 @@ test.describe('V0.2 Obsidian Workbench Tracer Bullet', () => {
       await expect(page.getByTestId('proposals-badge')).toHaveText('1');
       await expect(page.getByTestId('sidebar-filter-spaces')).toContainText('1');
 
+      // Verify Sidebar dropdown handles failed Vault switch gracefully (error banner, zero unhandled rejections)
+      const missingVaultPath = path.join(tempRoot, 'does-not-exist-vault');
+      allowExpectedSwitch400 = true;
+      await page.getByTestId('vault-switcher-trigger').click();
+      await page.getByTestId('vault-switcher-open-other').click();
+      await page.getByTestId('vault-switcher-path-input').fill(missingVaultPath);
+      await page.getByTestId('vault-switcher-open-submit').click();
+      await expect(page.getByTestId('error-banner')).toContainText('无法访问 Vault 目录');
+      allowExpectedSwitch400 = false;
+      await page.getByTestId('error-banner').getByRole('button', { name: '关闭提示' }).click();
+
       // Hard-gate assertions
       await assertMediaIntact(page);
-      expect(unexpectedHttpErrors, `unexpected HTTP >= 400: ${unexpectedHttpErrors.join(', ')}`).toEqual([]);
+      const expectedSwitch400s = unexpectedHttpErrors.filter(
+        (e) => e.startsWith('400 ') && e.includes('/api/v1/app/switch-vault'),
+      );
+      expect(expectedSwitch400s.length).toBe(1);
+      const filteredHttpErrors = unexpectedHttpErrors.filter(
+        (e) => !(e.startsWith('400 ') && e.includes('/api/v1/app/switch-vault')),
+      );
+      expect(filteredHttpErrors, `unexpected HTTP >= 400: ${filteredHttpErrors.join(', ')}`).toEqual([]);
       expect(consoleErrors, `console errors: ${consoleErrors.join('\n')}`).toEqual([]);
       expect(pageErrors, `page errors: ${pageErrors.join('\n')}`).toEqual([]);
     } finally {

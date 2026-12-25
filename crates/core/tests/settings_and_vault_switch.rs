@@ -242,6 +242,7 @@ async fn switch_vault_rejected_while_recording_active() {
     .unwrap();
 
     let active = host.active_app();
+    let cfg_before = host.app_config().load().unwrap();
     let session = active
         .capture()
         .start_recording("SpaceA", CaptureMode::Both)
@@ -259,11 +260,14 @@ async fn switch_vault_rejected_while_recording_active() {
         "expected CoreError::Conflict, got {err:?}"
     );
 
-    // Still pointing at Vault A with zero disruption
+    // Still pointing at Vault A with zero disruption AND app-config.json untouched
     assert_eq!(
         host.active_vault_root(),
         fs::canonicalize(&vault_a).unwrap()
     );
+    let cfg_after_reject = host.app_config().load().unwrap();
+    assert_eq!(cfg_after_reject.active_vault_root, cfg_before.active_vault_root);
+    assert_eq!(cfg_after_reject.recent_vaults, cfg_before.recent_vaults);
     assert_eq!(
         host.active_app().capture().recording_status().state,
         RecordingState::Recording
@@ -526,4 +530,64 @@ fn env_knote_vault_root_takes_precedence_over_app_config_for_deterministic_tests
     };
     let resolved_fallback = resolve_startup_vault_root(&deleted_cfg, None, fallback_vault.clone());
     assert_eq!(resolved_fallback, fallback_vault);
+}
+
+#[tokio::test]
+async fn memsearch_global_binary_path_updates_and_clears_propagate_across_vaults() {
+    let tmp = TempDir::new().unwrap();
+    let base_rt = tmp.path().join("runtime");
+    let vault_a = tmp.path().join("vault-a");
+    let vault_b = tmp.path().join("vault-b");
+    fs::create_dir_all(&vault_a).unwrap();
+    fs::create_dir_all(&vault_b).unwrap();
+
+    // Seed a legacy per-vault binary_path inside Vault A before global config exists
+    let rt_a = vault_runtime_dir(&base_rt, &vault_a).unwrap();
+    fs::write(
+        rt_a.join("memsearch-config.json"),
+        serde_json::json!({ "binary_path": "/legacy/vault-a/memsearch" }).to_string(),
+    )
+    .unwrap();
+
+    let host = CoreHost::init(
+        vault_a.clone(),
+        base_rt.clone(),
+        vec![],
+        vec![],
+        Arc::new(MemorySecretStore::new()),
+    )
+    .await
+    .unwrap();
+
+    // Migrated into global config on first init
+    assert_eq!(
+        host.active_app().memsearch().get_config().binary_path,
+        Some(PathBuf::from("/legacy/vault-a/memsearch"))
+    );
+
+    // Switch A -> B: B inherits global binary_path
+    host.switch_vault(vault_b.clone()).await.unwrap();
+    assert_eq!(
+        host.active_app().memsearch().get_config().binary_path,
+        Some(PathBuf::from("/legacy/vault-a/memsearch"))
+    );
+
+    // Update binary_path in B -> switch back to A: A MUST see B's update, NOT stale per-vault A
+    host.active_app()
+        .memsearch()
+        .set_binary_path(Some(PathBuf::from("/opt/homebrew/bin/memsearch-v2")))
+        .unwrap();
+    host.switch_vault(vault_a.clone()).await.unwrap();
+    assert_eq!(
+        host.active_app().memsearch().get_config().binary_path,
+        Some(PathBuf::from("/opt/homebrew/bin/memsearch-v2"))
+    );
+
+    // Clear binary_path in B -> switch back to A: A MUST see None, NOT stale per-vault A
+    host.switch_vault(vault_b.clone()).await.unwrap();
+    host.active_app().memsearch().set_binary_path(None).unwrap();
+    host.switch_vault(vault_a.clone()).await.unwrap();
+    assert_eq!(host.active_app().memsearch().get_config().binary_path, None);
+
+    host.shutdown().await;
 }

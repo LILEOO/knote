@@ -137,12 +137,18 @@ impl MemsearchBridge {
         }
     }
 
-    /// Supplies a global runtime directory to persist/fallback `binary_path` across
-    /// Vault switches without leaking per-vault index counts or errors.
+    /// Supplies a global runtime directory as the authoritative source for `binary_path`
+    /// across Vault switches (migrating legacy per-vault `binary_path` once when the global
+    /// config file does not yet exist) without leaking per-vault index counts or errors.
     pub fn with_config_dir(mut self, config_dir: PathBuf) -> Self {
+        let global_path = config_dir.join(MEMSEARCH_CONFIG_NAME);
         if let Ok(mut guard) = self.config.lock() {
-            if guard.binary_path.is_none() {
+            if global_path.exists() {
                 guard.binary_path = load_config(&config_dir).binary_path;
+            } else if guard.binary_path.is_some() {
+                let mut global_cfg = MemsearchConfig::default();
+                global_cfg.binary_path = guard.binary_path.clone();
+                let _ = save_config(&config_dir, &global_cfg);
             }
         }
         self.config_dir = Some(config_dir);

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -200,6 +200,9 @@ export function SettingsModal({
 
   const recordingActive = (recordingStatus?.state ?? 'idle') !== 'idle';
   const allDirs = useMemo(() => collectDirs(entries), [entries]);
+  const prevOpenRef = useRef(false);
+  const prevVaultIdRef = useRef(vaultId);
+  const switchedFromModalRef = useRef(false);
 
   useEffect(() => {
     setAttachmentsInput(vaultSettings.attachments_dir);
@@ -207,36 +210,69 @@ export function SettingsModal({
   }, [vaultSettings]);
 
   useEffect(() => {
-    if (!open) return;
-    setGeneralMsg(null);
-    setGeneralErr(null);
+    if (!open) {
+      prevOpenRef.current = false;
+      switchedFromModalRef.current = false;
+      return;
+    }
+
+    const justOpened = !prevOpenRef.current;
+    const vaultChanged = prevVaultIdRef.current !== vaultId;
+    prevOpenRef.current = true;
+    prevVaultIdRef.current = vaultId;
+
+    if (!justOpened && !vaultChanged) return;
+
+    let cancelled = false;
+
+    if (justOpened) {
+      setGeneralMsg(null);
+      setGeneralErr(null);
+      setLlmMsg(null);
+      setLlmErr(null);
+      setAsrMsg(null);
+      setAsrErr(null);
+      setCopiedMcp(false);
+
+      void coreClient
+        .getLlmSettings()
+        .then((st) => {
+          if (cancelled) return;
+          setLlmStatus(st);
+          setProviderKind(st.active_provider);
+          setOpenaiBaseUrl(st.openai_base_url);
+          setOpenaiModel(st.openai_model);
+          setGeminiModel(st.gemini_model);
+        })
+        .catch(() => {});
+    } else if (vaultChanged) {
+      setGeneralErr(null);
+      if (!switchedFromModalRef.current) {
+        setGeneralMsg(null);
+      }
+      switchedFromModalRef.current = false;
+    }
+
+    // Reset per-vault transient UI state both on open and on live Vault switch while open.
     setSecurityMsg(null);
     setSecurityErr(null);
-    setLlmMsg(null);
-    setLlmErr(null);
-    setAsrMsg(null);
-    setAsrErr(null);
+    setNewProtectedPath('');
+    setNewDenyPath('');
+    setSleepState(null);
+    setSleepReport(null);
     setSleepErr(null);
     setSleepMsg(null);
+    setIndexStatus(null);
     setIndexMsg(null);
-    setCopiedMcp(false);
+    setMemsearchPath('');
     setRelocatingSpaceId(null);
     setRelocateTargetDir('');
-
-    void coreClient
-      .getLlmSettings()
-      .then((st) => {
-        setLlmStatus(st);
-        setProviderKind(st.active_provider);
-        setOpenaiBaseUrl(st.openai_base_url);
-        setOpenaiModel(st.openai_model);
-        setGeminiModel(st.gemini_model);
-      })
-      .catch(() => {});
+    setSpaceActionBusyId(null);
 
     void coreClient
       .getSleepState()
       .then((st) => {
+        if (cancelled) return;
         setSleepState(st);
         setSleepHour(st.schedule_hour);
         setSleepMinute(st.schedule_minute);
@@ -247,6 +283,7 @@ export function SettingsModal({
     void coreClient
       .getIndexStatus()
       .then((st) => {
+        if (cancelled) return;
         setIndexStatus(st);
         setMemsearchPath(st.binary_path ?? '');
       })
@@ -254,8 +291,12 @@ export function SettingsModal({
 
     void onRefreshProjects();
     void onRefreshCaptureState();
+
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+  }, [open, vaultId]);
 
   useEffect(() => {
     if (!open) return;
@@ -305,11 +346,13 @@ export function SettingsModal({
     setSwitchingVault(true);
     setGeneralErr(null);
     setGeneralMsg(null);
+    switchedFromModalRef.current = true;
     try {
       await onSwitchVault(trimmed);
       setTargetVaultPath('');
       setGeneralMsg('已安全切换至新 Vault');
     } catch (err) {
+      switchedFromModalRef.current = false;
       setGeneralErr(err instanceof Error ? err.message : '切换 Vault 失败');
     } finally {
       setSwitchingVault(false);

@@ -1294,12 +1294,20 @@ export function AppShell() {
         }
         const ok = await handleSave();
         if (!ok) {
-          throw new Error('保存当前笔记失败，已取消切换 Vault');
+          const msg = '保存当前笔记失败，已取消切换 Vault';
+          setErrorBanner(msg);
+          throw new Error(msg);
         }
       }
-      const res = await coreClient.switchVault(trimmed);
-      await reloadForSwitchedVault(res);
-      setNoticeBanner(`已切换至 Vault：${res.vault_name}`);
+      try {
+        const res = await coreClient.switchVault(trimmed);
+        await reloadForSwitchedVault(res);
+        setNoticeBanner(`已切换至 Vault：${res.vault_name}`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '切换 Vault 失败';
+        setErrorBanner(msg);
+        throw err instanceof Error ? err : new Error(msg);
+      }
     },
     [recordingState, isBufferDirty, handleSave, reloadForSwitchedVault],
   );

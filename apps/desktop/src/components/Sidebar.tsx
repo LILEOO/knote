@@ -974,7 +974,9 @@ export function Sidebar({
                     onClick={() => {
                       setVaultMenuOpen(false);
                       if (!isCurrent) {
-                        void onSwitchVault(v.path);
+                        void onSwitchVault(v.path).catch(() => {
+                          // Error banner is surfaced by AppShell.handleSwitchVault.
+                        });
                       }
                     }}
                   >
@@ -1029,7 +1031,9 @@ export function Sidebar({
                       const next = manualVaultPath.trim();
                       setVaultMenuOpen(false);
                       setManualVaultPathOpen(false);
-                      void onSwitchVault(next);
+                      void onSwitchVault(next).catch(() => {
+                        // Error banner is surfaced by AppShell.handleSwitchVault.
+                      });
                     }
                   }}
                 />
@@ -1043,7 +1047,9 @@ export function Sidebar({
                     const next = manualVaultPath.trim();
                     setVaultMenuOpen(false);
                     setManualVaultPathOpen(false);
-                    void onSwitchVault(next);
+                    void onSwitchVault(next).catch(() => {
+                      // Error banner is surfaced by AppShell.handleSwitchVault.
+                    });
                   }}
                 >
                   切换

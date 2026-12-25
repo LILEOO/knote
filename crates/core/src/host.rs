@@ -242,15 +242,8 @@ impl CoreHost {
         )
         .await?;
 
-        let cfg = match self.app_config.record_vault(&canon_target, true) {
-            Ok(c) => c,
-            Err(err) => {
-                next_active.stop_background();
-                return Err(err);
-            }
-        };
-
         // Re-check recording state atomically right as we swap out the old ActiveCore.
+        // Do NOT mutate app-config.json before the swap commits.
         let mut old_active = {
             let mut slot = self.active.write().unwrap_or_else(|e| e.into_inner());
             if slot.core.capture().recording_status().state != RecordingState::Idle {
@@ -266,6 +259,18 @@ impl CoreHost {
         // Stop old watcher, sleep ticker, and event forwarder outside the write lock.
         old_active.stop_background();
 
+        // Persist active_vault_root & recent_vaults only after the swap has committed.
+        let recent_vaults = match self.app_config.record_vault(&canon_target, true) {
+            Ok(cfg) => cfg.recent_vaults,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to persist app-config.json after vault switch");
+                self.app_config
+                    .load()
+                    .map(|c| c.recent_vaults)
+                    .unwrap_or_default()
+            }
+        };
+
         let info = self.active_info();
         let _ = self.events.send(CoreEvent::VaultSwitched {
             vault_root: info.vault_root.clone(),
@@ -277,7 +282,7 @@ impl CoreHost {
             vault_root: info.vault_root,
             vault_name: info.vault_name,
             vault_id: info.vault_id,
-            recent_vaults: cfg.recent_vaults,
+            recent_vaults,
         })
     }
 

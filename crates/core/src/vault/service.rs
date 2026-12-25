@@ -13,6 +13,8 @@ use uuid::Uuid;
 
 use crate::error::{CoreError, CoreResult};
 use crate::policy::path_guard::{AccessMode, PathGuard};
+use crate::policy::settings::VaultSettingsService;
+use crate::policy::walk_filter::{VaultWalkFilter, WalkPurpose};
 use crate::server::uds::CoreEvent;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -93,6 +95,7 @@ pub struct VaultService {
     guard: Arc<PathGuard>,
     write_lock: Mutex<()>,
     event_tx: Option<broadcast::Sender<CoreEvent>>,
+    settings: Option<Arc<VaultSettingsService>>,
 }
 
 impl VaultService {
@@ -101,11 +104,17 @@ impl VaultService {
             guard,
             write_lock: Mutex::new(()),
             event_tx: None,
+            settings: None,
         }
     }
 
     pub fn with_events(mut self, event_tx: broadcast::Sender<CoreEvent>) -> Self {
         self.event_tx = Some(event_tx);
+        self
+    }
+
+    pub fn with_settings(mut self, settings: Arc<VaultSettingsService>) -> Self {
+        self.settings = Some(settings);
         self
     }
 
@@ -522,6 +531,12 @@ impl VaultService {
             return Ok(Vec::new());
         }
 
+        let show_dotfiles = self
+            .settings
+            .as_ref()
+            .map(|s| s.show_dotfiles())
+            .unwrap_or(false);
+
         let mut entries = Vec::new();
         for item in fs::read_dir(dir)? {
             let item = match item {
@@ -529,14 +544,20 @@ impl VaultService {
                 Err(_) => continue,
             };
             let file_name = item.file_name().to_string_lossy().into_owned();
-            if should_skip_name(&file_name) {
-                continue;
-            }
             let raw_path = item.path();
             let Ok(symlink_meta) = fs::symlink_metadata(&raw_path) else {
                 continue;
             };
             let is_symlink = symlink_meta.file_type().is_symlink();
+            let raw_is_dir = symlink_meta.file_type().is_dir();
+            if VaultWalkFilter::should_skip_entry(
+                &file_name,
+                raw_is_dir,
+                WalkPurpose::SidebarTree,
+                show_dotfiles,
+            ) {
+                continue;
+            }
 
             let Some(safe_path) = self.guard.resolve_for_listing(&raw_path) else {
                 continue;
@@ -544,6 +565,16 @@ impl VaultService {
             let Ok(meta) = fs::metadata(&safe_path) else {
                 continue;
             };
+            if meta.is_dir()
+                && VaultWalkFilter::should_skip_entry(
+                    &file_name,
+                    true,
+                    WalkPurpose::SidebarTree,
+                    show_dotfiles,
+                )
+            {
+                continue;
+            }
             let Ok(rel) = self.guard.relative_path(&raw_path) else {
                 continue;
             };
@@ -593,10 +624,6 @@ impl VaultService {
 
         Ok(entries)
     }
-}
-
-fn should_skip_name(name: &str) -> bool {
-    name == ".DS_Store" || name.starts_with(".knote.tmp.")
 }
 
 fn is_restricted_agent_create_path(rel_path: &str) -> bool {

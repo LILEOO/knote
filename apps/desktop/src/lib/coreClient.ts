@@ -324,11 +324,27 @@ export interface CreateProposalReq {
 }
 
 export type RepoStatus = 'connected' | 'missing' | 'not_git_repo' | 'unbound';
+export type RepoKind = 'external' | 'embedded';
+export type SpaceDirStatus = 'ok' | 'missing';
+
+export interface RepoManifest {
+  id: string;
+  kind: RepoKind;
+  path: string;
+  label?: string | null;
+  allow_source_egress: boolean;
+  focus_paths?: string[];
+  auto_detected: boolean;
+  repo_status: RepoStatus;
+}
 
 export interface ProjectManifest {
   id: string;
   display_name: string;
   vault_dir: string;
+  dir_status: SpaceDirStatus;
+  sleep_enabled: boolean;
+  repos: RepoManifest[];
   repo_path?: string | null;
   allow_source_egress: boolean;
   repo_status: RepoStatus;
@@ -338,6 +354,14 @@ export interface ProjectManifest {
   audio_count: number;
   docs: string[];
   audio_files: string[];
+}
+
+export interface UpsertSpaceReq {
+  space_id?: string | null;
+  vault_dir: string;
+  display_name?: string | null;
+  sleep_enabled?: boolean | null;
+  wiki_page?: string | null;
 }
 
 export interface GitCommitSummary {
@@ -1097,6 +1121,29 @@ export const coreClient = {
       return invokeCore<ProjectManifest>('project_get', { id });
     }
     return httpRequest<ProjectManifest>(`/api/v1/projects/${encodeURIComponent(id)}`);
+  },
+
+  async upsertSpace(req: UpsertSpaceReq): Promise<ProjectManifest> {
+    if (isTauriRuntime()) {
+      return invokeCore<ProjectManifest>('space_upsert', { req });
+    }
+    return httpRequest<ProjectManifest>('/api/v1/spaces/upsert', {
+      method: 'POST',
+      headers: { 'X-Knote-Caller': 'human' },
+      body: JSON.stringify(req),
+    });
+  },
+
+  async removeSpace(spaceId: string): Promise<void> {
+    if (isTauriRuntime()) {
+      await invokeCore<void>('space_remove', { spaceId });
+      return;
+    }
+    await httpRequest<{ ok: boolean }>('/api/v1/spaces/remove', {
+      method: 'POST',
+      headers: { 'X-Knote-Caller': 'human' },
+      body: JSON.stringify({ space_id: spaceId }),
+    });
   },
 
   async upsertProjectBinding(req: UpsertProjectBindingReq): Promise<ProjectManifest> {

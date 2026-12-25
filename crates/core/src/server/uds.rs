@@ -39,7 +39,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::project::glossary::GlossaryService;
 use crate::project::registry::{
     GitSummary, ProjectManifest, ProjectRegistry, RepoFileContent, RepoTreeEntry,
-    UpsertProjectBindingReq,
+    UpsertProjectBindingReq, UpsertSpaceReq,
 };
 use crate::proposal::service::ProposalService;
 use crate::proposal::types::{
@@ -354,6 +354,8 @@ fn build_router(state: ServerState) -> Router {
         )
         .route("/api/v1/vault/asset", get(vault_read_asset_handler))
         .route("/api/v1/projects", get(projects_list_handler))
+        .route("/api/v1/spaces/upsert", post(spaces_upsert_handler))
+        .route("/api/v1/spaces/remove", post(spaces_remove_handler))
         .route("/api/v1/projects/{id}", get(projects_get_handler))
         .route(
             "/api/v1/projects/{id}/binding",
@@ -969,6 +971,48 @@ async fn projects_list_handler(
     let projects_svc = Arc::clone(&state.projects);
     let projects = run_blocking(move || projects_svc.list()).await?;
     Ok(Json(ProjectsListResponse { projects }))
+}
+
+async fn spaces_upsert_handler(
+    State(state): State<ServerState>,
+    Extension(scope): Extension<AuthScope>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertSpaceReq>,
+) -> Result<Json<ProjectManifest>, ApiError> {
+    let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
+    if caller != CallerRole::HumanUI {
+        return Err(CoreError::AccessDenied(
+            "only HumanUI token may invoke POST /api/v1/spaces/upsert".into(),
+        )
+        .into());
+    }
+    let projects_svc = Arc::clone(&state.projects);
+    let manifest = run_blocking(move || projects_svc.upsert_space(caller, req)).await?;
+    Ok(Json(manifest))
+}
+
+#[derive(Deserialize)]
+struct RemoveSpaceBody {
+    space_id: String,
+}
+
+async fn spaces_remove_handler(
+    State(state): State<ServerState>,
+    Extension(scope): Extension<AuthScope>,
+    headers: HeaderMap,
+    Json(body): Json<RemoveSpaceBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let caller = resolve_caller_for_scope(scope, &headers, CallerRole::HumanUI)?;
+    if caller != CallerRole::HumanUI {
+        return Err(CoreError::AccessDenied(
+            "only HumanUI token may invoke POST /api/v1/spaces/remove".into(),
+        )
+        .into());
+    }
+    let projects_svc = Arc::clone(&state.projects);
+    let space_id = body.space_id;
+    run_blocking(move || projects_svc.remove_space(caller, &space_id)).await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 async fn projects_get_handler(

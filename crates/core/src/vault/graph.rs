@@ -14,6 +14,8 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::error::{CoreError, CoreResult};
 use crate::policy::path_guard::{AccessMode, PathGuard};
+use crate::policy::walk_filter::{VaultWalkFilter, WalkPurpose};
+use crate::project::embedded_index::EmbeddedRepoIndex;
 use crate::server::uds::CoreEvent;
 use crate::vault::frontmatter::parse_frontmatter;
 use crate::vault::service::sha256_hex;
@@ -85,6 +87,7 @@ impl Drop for WatcherHandle {
 pub struct MarkdownGraphEngine {
     guard: Arc<PathGuard>,
     conn: Mutex<Connection>,
+    embedded_index: Option<Arc<EmbeddedRepoIndex>>,
 }
 
 impl MarkdownGraphEngine {
@@ -99,6 +102,7 @@ impl MarkdownGraphEngine {
         Ok(Self {
             guard,
             conn: Mutex::new(conn),
+            embedded_index: None,
         })
     }
 
@@ -108,7 +112,19 @@ impl MarkdownGraphEngine {
         Ok(Self {
             guard,
             conn: Mutex::new(conn),
+            embedded_index: None,
         })
+    }
+
+    pub fn with_embedded_index(mut self, embedded_index: Arc<EmbeddedRepoIndex>) -> Self {
+        self.embedded_index = Some(embedded_index);
+        self
+    }
+
+    fn is_embedded(&self, rel: &str) -> bool {
+        self.embedded_index
+            .as_ref()
+            .is_some_and(|idx| idx.is_embedded_repo_path(rel))
     }
 
     pub fn guard(&self) -> &Arc<PathGuard> {
@@ -252,6 +268,15 @@ impl MarkdownGraphEngine {
             return self.index_dir(&abs_path);
         }
         let canonical_rel = self.guard.relative_path(&abs_path)?;
+        if VaultWalkFilter::should_skip_rel_path(
+            &canonical_rel,
+            false,
+            WalkPurpose::IndexAndSleep,
+            false,
+        ) || self.is_embedded(&canonical_rel)
+        {
+            return Ok(false);
+        }
         let is_md = is_markdown_path(&abs_path);
 
         let mut conn = self
@@ -329,6 +354,15 @@ impl MarkdownGraphEngine {
         }
         let rel = self.guard.relative_path(abs_dir)?;
         if !rel.is_empty() {
+            if VaultWalkFilter::should_skip_rel_path(
+                &rel,
+                true,
+                WalkPurpose::IndexAndSleep,
+                false,
+            ) || self.is_embedded(&rel)
+            {
+                return Ok(false);
+            }
             let safe = self.guard.resolve_vault_path(&rel, AccessMode::Read)?;
             if !safe.is_dir() {
                 return Ok(false);
@@ -506,10 +540,15 @@ impl MarkdownGraphEngine {
                             if engine.guard.is_hard_denied_abs(&p) {
                                 continue;
                             }
-                            if p.file_name()
-                                .and_then(|n| n.to_str())
-                                .map(|n| n == ".DS_Store" || n.starts_with(".knote.tmp."))
-                                .unwrap_or(false)
+                            let Ok(rel) = engine.guard.relative_path(&p) else {
+                                continue;
+                            };
+                            if VaultWalkFilter::should_skip_rel_path(
+                                &rel,
+                                p.is_dir(),
+                                WalkPurpose::IndexAndSleep,
+                                false,
+                            ) || engine.is_embedded(&rel)
                             {
                                 continue;
                             }
@@ -831,9 +870,6 @@ impl MarkdownGraphEngine {
 
         for item in iter.flatten() {
             let file_name = item.file_name().to_string_lossy().into_owned();
-            if file_name == ".DS_Store" || file_name.starts_with(".knote.tmp.") {
-                continue;
-            }
             let raw_path = item.path();
             if self.guard.is_hard_denied_abs(&raw_path) {
                 *skipped_denied += 1;
@@ -843,6 +879,15 @@ impl MarkdownGraphEngine {
                 continue;
             };
             let is_symlink = symlink_meta.file_type().is_symlink();
+            let raw_is_dir = symlink_meta.file_type().is_dir();
+            if VaultWalkFilter::should_skip_entry(
+                &file_name,
+                raw_is_dir,
+                WalkPurpose::IndexAndSleep,
+                false,
+            ) {
+                continue;
+            }
 
             let Some(safe_path) = self.guard.resolve_for_listing(&raw_path) else {
                 *skipped_denied += 1;
@@ -855,9 +900,19 @@ impl MarkdownGraphEngine {
                 *skipped_denied += 1;
                 continue;
             };
+            if self.is_embedded(&rel) {
+                continue;
+            }
 
             if meta.is_dir() {
-                if is_symlink {
+                if is_symlink
+                    || VaultWalkFilter::should_skip_entry(
+                        &file_name,
+                        true,
+                        WalkPurpose::IndexAndSleep,
+                        false,
+                    )
+                {
                     continue;
                 }
                 self.walk_for_index(

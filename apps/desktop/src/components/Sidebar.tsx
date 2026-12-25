@@ -1,24 +1,24 @@
 import { useMemo, useState } from 'react';
 import {
-  Archive,
-  BookOpen,
-  Brain,
+  AlertTriangle,
   ChevronRight,
   FileAudio,
   FileText,
   FileType,
   Folder,
-  FolderGit2,
-  FolderKanban,
   FolderOpen,
   Image as ImageIcon,
   Lock,
   PanelLeftClose,
   Plus,
   RefreshCw,
+  Star,
   Tag,
 } from 'lucide-react';
 import type { ProjectManifest, TreeEntry } from '../lib/coreClient';
+import { FileContextMenu } from './FileContextMenu';
+
+type SidebarFilter = 'all' | 'spaces';
 
 interface SidebarProps {
   vaultName: string;
@@ -31,16 +31,23 @@ interface SidebarProps {
   connected: boolean;
   loading: boolean;
   collapsed: boolean;
-  onSelectNote: (path: string) => void;
+  onSelectNote: (path: string, opts?: { split?: boolean }) => void;
   onSelectProject: (projectId: string) => void;
+  onToggleSpace: (entry: TreeEntry, currentSpace: ProjectManifest | null) => void;
+  onRemoveSpaceById: (spaceId: string) => void;
   onOpenProjectSettings: (project: ProjectManifest | null) => void;
   onOpenGlossary: () => void;
   onRefresh: () => void;
   onCollapse: () => void;
 }
 
-function normKey(s: string): string {
-  return s.trim().normalize('NFC').toLowerCase();
+function normRelKey(s: string): string {
+  return s
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter((seg) => seg.length > 0 && seg !== '.')
+    .map((seg) => seg.normalize('NFC').toLowerCase())
+    .join('/');
 }
 
 function fileIcon(name: string, isActive: boolean) {
@@ -92,107 +99,170 @@ function fileIcon(name: string, isActive: boolean) {
   );
 }
 
+function hasSpaceWarning(space: ProjectManifest): boolean {
+  if (space.dir_status === 'missing') return true;
+  return space.repos.some(
+    (r) => r.repo_status === 'missing' || r.repo_status === 'not_git_repo',
+  );
+}
+
+function findNestedEntry(entries: TreeEntry[], relPath: string): TreeEntry | null {
+  const target = normRelKey(relPath);
+  for (const e of entries) {
+    if (normRelKey(e.path) === target) return e;
+    if (e.kind === 'dir' && e.children) {
+      const found = findNestedEntry(e.children, relPath);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
 function TreeNode({
   entry,
   depth,
   activePath,
   dirtyPaths,
   expandedDirs,
+  spaceByDirKey,
   onToggleDir,
   onSelectNote,
+  onToggleSpace,
 }: {
   entry: TreeEntry;
   depth: number;
   activePath: string | null;
   dirtyPaths: Set<string>;
   expandedDirs: Set<string>;
+  spaceByDirKey: Map<string, ProjectManifest>;
   onToggleDir: (path: string) => void;
-  onSelectNote: (path: string) => void;
+  onSelectNote: (path: string, opts?: { split?: boolean }) => void;
+  onToggleSpace: (entry: TreeEntry, currentSpace: ProjectManifest | null) => void;
 }) {
   const isDir = entry.kind === 'dir';
   const isExpanded = expandedDirs.has(entry.path);
   const isActive = activePath === entry.path;
   const isDirty = dirtyPaths.has(entry.path);
+  const directSpace = isDir ? (spaceByDirKey.get(normRelKey(entry.path)) ?? null) : null;
+  const repoCount = directSpace?.repos.length ?? 0;
+  const warn = directSpace ? hasSpaceWarning(directSpace) : false;
 
   const displayName =
     entry.kind === 'file' ? entry.name.replace(/\.md$/i, '') : entry.name;
 
   return (
     <div>
-      <button
-        type="button"
-        className="knote-tree-row"
-        data-active={isActive}
-        data-testid={`tree-item-${entry.path}`}
-        style={{ paddingLeft: `${8 + depth * 12}px` }}
-        title={
-          entry.readonly_protected
-            ? `${entry.path}（只读保护区：仅人类编辑器保存）`
-            : entry.path
-        }
-        onClick={() => {
-          if (isDir) {
-            onToggleDir(entry.path);
-          } else {
-            onSelectNote(entry.path);
-          }
-        }}
+      <FileContextMenu
+        entry={entry}
+        space={directSpace}
+        onToggleSpace={onToggleSpace}
+        onOpenNote={onSelectNote}
       >
-        {isDir ? (
-          <>
-            <ChevronRight
-              size={12}
-              strokeWidth={2}
+        <button
+          type="button"
+          className="knote-tree-row"
+          data-active={isActive}
+          data-space={directSpace ? 'true' : undefined}
+          data-testid={`tree-item-${entry.path}`}
+          style={{ paddingLeft: `${8 + depth * 12}px` }}
+          title={
+            directSpace
+              ? `${entry.path}（沉淀空间${repoCount > 0 ? ` · ${repoCount} 个代码仓` : ''}）`
+              : entry.readonly_protected
+                ? `${entry.path}（只读保护区：仅人类编辑器保存）`
+                : entry.path
+          }
+          onClick={() => {
+            if (isDir) {
+              onToggleDir(entry.path);
+            } else {
+              onSelectNote(entry.path);
+            }
+          }}
+        >
+          {isDir ? (
+            <>
+              <ChevronRight
+                size={12}
+                strokeWidth={2}
+                style={{
+                  flexShrink: 0,
+                  color: 'var(--text-tertiary)',
+                  transform: isExpanded ? 'rotate(90deg)' : 'rotate(0deg)',
+                }}
+              />
+              {isExpanded ? (
+                <FolderOpen
+                  size={14}
+                  strokeWidth={1.75}
+                  style={{ flexShrink: 0, color: 'var(--accent)' }}
+                />
+              ) : (
+                <Folder
+                  size={14}
+                  strokeWidth={1.75}
+                  style={{ flexShrink: 0, color: 'var(--accent)' }}
+                />
+              )}
+            </>
+          ) : (
+            <>
+              <span style={{ width: 12, flexShrink: 0 }} />
+              {fileIcon(entry.name, isActive)}
+            </>
+          )}
+          <span className="knote-ellipsis" style={{ flex: 1 }}>
+            {displayName}
+          </span>
+          {directSpace && (
+            <span className="knote-space-indicators">
+              {repoCount > 0 && (
+                <span className="knote-space-repo-count" title={`关联 ${repoCount} 个代码仓`}>
+                  {repoCount}仓
+                </span>
+              )}
+              {warn && (
+                <span
+                  className="knote-sidebar-mini-dot is-warn"
+                  title={
+                    directSpace.dir_status === 'missing'
+                      ? '原目录已失联'
+                      : '关联代码仓状态异常'
+                  }
+                />
+              )}
+              <Star
+                size={11}
+                strokeWidth={2}
+                fill="currentColor"
+                className="knote-space-star"
+                data-testid={`space-star-${entry.path}`}
+                aria-label="沉淀空间"
+              />
+            </span>
+          )}
+          {entry.readonly_protected && !directSpace && (
+            <Lock
+              size={11}
+              strokeWidth={1.9}
+              aria-label="只读保护区"
+              style={{ flexShrink: 0, color: 'var(--semantic-orange)', opacity: 0.9 }}
+            />
+          )}
+          {isDirty && (
+            <span
+              aria-label="未保存更改"
               style={{
+                width: 6,
+                height: 6,
+                borderRadius: '9999px',
+                background: 'var(--accent)',
                 flexShrink: 0,
-                color: 'var(--text-tertiary)',
-                transform: isExpanded ? 'rotate(90deg)' : 'rotate(0deg)',
               }}
             />
-            {isExpanded ? (
-              <FolderOpen
-                size={14}
-                strokeWidth={1.75}
-                style={{ flexShrink: 0, color: 'var(--accent)' }}
-              />
-            ) : (
-              <Folder
-                size={14}
-                strokeWidth={1.75}
-                style={{ flexShrink: 0, color: 'var(--accent)' }}
-              />
-            )}
-          </>
-        ) : (
-          <>
-            <span style={{ width: 12, flexShrink: 0 }} />
-            {fileIcon(entry.name, isActive)}
-          </>
-        )}
-        <span className="knote-ellipsis" style={{ flex: 1 }}>
-          {displayName}
-        </span>
-        {entry.readonly_protected && (
-          <Lock
-            size={11}
-            strokeWidth={1.9}
-            aria-label="只读保护区"
-            style={{ flexShrink: 0, color: 'var(--semantic-orange)', opacity: 0.9 }}
-          />
-        )}
-        {isDirty && (
-          <span
-            aria-label="未保存更改"
-            style={{
-              width: 6,
-              height: 6,
-              borderRadius: '9999px',
-              background: 'var(--accent)',
-              flexShrink: 0,
-            }}
-          />
-        )}
-      </button>
+          )}
+        </button>
+      </FileContextMenu>
 
       {isDir && isExpanded && entry.children && entry.children.length > 0 && (
         <div>
@@ -204,29 +274,16 @@ function TreeNode({
               activePath={activePath}
               dirtyPaths={dirtyPaths}
               expandedDirs={expandedDirs}
+              spaceByDirKey={spaceByDirKey}
               onToggleDir={onToggleDir}
               onSelectNote={onSelectNote}
+              onToggleSpace={onToggleSpace}
             />
           ))}
         </div>
       )}
     </div>
   );
-}
-
-function isAudioName(name: string): boolean {
-  return /\.(m4a|wav|mp3)$/i.test(name);
-}
-
-function findNestedEntry(entries: TreeEntry[], relPath: string): TreeEntry | null {
-  for (const e of entries) {
-    if (e.path === relPath) return e;
-    if (e.kind === 'dir' && e.children) {
-      const found = findNestedEntry(e.children, relPath);
-      if (found) return found;
-    }
-  }
-  return null;
 }
 
 export function Sidebar({
@@ -242,42 +299,29 @@ export function Sidebar({
   collapsed,
   onSelectNote,
   onSelectProject,
+  onToggleSpace,
+  onRemoveSpaceById,
   onOpenProjectSettings,
   onOpenGlossary,
   onRefresh,
   onCollapse,
 }: SidebarProps) {
-  const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(new Set());
+  const [filter, setFilter] = useState<SidebarFilter>('all');
   const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(new Set());
-  const [collapsedSections, setCollapsedSections] = useState<Set<string>>(new Set());
+  const [collapsedSpaces, setCollapsedSpaces] = useState<Set<string>>(new Set());
 
-  const { learningDir, wikiDir, archiveDir, otherEntries } = useMemo(() => {
-    const projectDirKeys = new Set(projects.map((p) => normKey(p.vault_dir)));
-    let learn: TreeEntry | null = null;
-    let wiki: TreeEntry | null = null;
-    let archive: TreeEntry | null = null;
-    const rest: TreeEntry[] = [];
+  const visibleEntries = useMemo(
+    () => entries.filter((e) => e.name !== '.agent-kb'),
+    [entries],
+  );
 
-    for (const e of entries) {
-      const k = normKey(e.name);
-      if (e.kind === 'dir' && k === normKey('学习')) {
-        learn = e;
-      } else if (e.kind === 'dir' && k === 'wiki') {
-        wiki = e;
-      } else if (e.kind === 'dir' && k === normKey('归档')) {
-        archive = e;
-      } else if (e.kind === 'dir' && projectDirKeys.has(k)) {
-        // Rendered inside 项目空间 section so every file has one canonical home.
-        continue;
-      } else if (e.name === '.agent-kb') {
-        // Manifest YAML lives under config/settings UI rather than cluttering daily notes.
-        continue;
-      } else {
-        rest.push(e);
-      }
+  const spaceByDirKey = useMemo(() => {
+    const map = new Map<string, ProjectManifest>();
+    for (const p of projects) {
+      map.set(normRelKey(p.vault_dir), p);
     }
-    return { learningDir: learn, wikiDir: wiki, archiveDir: archive, otherEntries: rest };
-  }, [entries, projects]);
+    return map;
+  }, [projects]);
 
   const expandedDirs = useMemo(() => {
     const out = new Set<string>();
@@ -289,9 +333,9 @@ export function Sidebar({
         }
       }
     };
-    collect(entries);
+    collect(visibleEntries);
     return out;
-  }, [entries, collapsedDirs]);
+  }, [visibleEntries, collapsedDirs]);
 
   const handleToggleDir = (path: string) => {
     setCollapsedDirs((prev) => {
@@ -305,25 +349,13 @@ export function Sidebar({
     });
   };
 
-  const handleToggleProject = (id: string) => {
-    setCollapsedProjects((prev) => {
+  const handleToggleSpaceExpand = (id: string) => {
+    setCollapsedSpaces((prev) => {
       const next = new Set(prev);
       if (next.has(id)) {
         next.delete(id);
       } else {
         next.add(id);
-      }
-      return next;
-    });
-  };
-
-  const handleToggleSection = (sec: string) => {
-    setCollapsedSections((prev) => {
-      const next = new Set(prev);
-      if (next.has(sec)) {
-        next.delete(sec);
-      } else {
-        next.add(sec);
       }
       return next;
     });
@@ -378,6 +410,16 @@ export function Sidebar({
           <button
             type="button"
             className="knote-btn knote-btn-icon"
+            title="绑定代码仓 / 管理空间"
+            aria-label="绑定项目"
+            data-testid="add-project-binding-btn"
+            onClick={() => onOpenProjectSettings(null)}
+          >
+            <Plus size={14} strokeWidth={2} />
+          </button>
+          <button
+            type="button"
+            className="knote-btn knote-btn-icon"
             title="刷新目录"
             aria-label="刷新目录"
             onClick={onRefresh}
@@ -403,376 +445,214 @@ export function Sidebar({
         </span>
       </div>
 
-      {/* 5-Section Project Space Navigation */}
+      {/* 0ms Instant Filter Capsule: 全部文件 / ★沉淀空间 (N) */}
+      <div className="knote-sidebar-filter-wrap">
+        <div
+          className="knote-sidebar-filter"
+          role="tablist"
+          aria-label="文件树筛选"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={filter === 'all'}
+            className="knote-sidebar-filter-btn"
+            data-active={filter === 'all'}
+            data-testid="sidebar-filter-all"
+            onClick={() => setFilter('all')}
+          >
+            全部文件
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={filter === 'spaces'}
+            className="knote-sidebar-filter-btn"
+            data-active={filter === 'spaces'}
+            data-testid="sidebar-filter-spaces"
+            onClick={() => setFilter('spaces')}
+          >
+            <Star
+              size={11}
+              strokeWidth={2}
+              fill={filter === 'spaces' ? 'currentColor' : 'none'}
+              style={{
+                color: filter === 'spaces' ? 'var(--accent)' : 'var(--text-tertiary)',
+                flexShrink: 0,
+              }}
+            />
+            <span>沉淀空间 ({projects.length})</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Single Obsidian-style Real File Tree */}
       <nav data-testid="vault-tree" className="knote-sidebar-nav">
-        {loading && entries.length === 0 ? (
+        {loading && visibleEntries.length === 0 ? (
           <div className="knote-sidebar-empty">正在读取 Vault…</div>
+        ) : filter === 'all' ? (
+          visibleEntries.length === 0 ? (
+            <div className="knote-sidebar-empty">当前 Vault 为空</div>
+          ) : (
+            <div className="knote-nav-section-body">
+              {visibleEntries.map((entry) => (
+                <TreeNode
+                  key={entry.path}
+                  entry={entry}
+                  depth={0}
+                  activePath={activePath}
+                  dirtyPaths={dirtyPaths}
+                  expandedDirs={expandedDirs}
+                  spaceByDirKey={spaceByDirKey}
+                  onToggleDir={handleToggleDir}
+                  onSelectNote={onSelectNote}
+                  onToggleSpace={onToggleSpace}
+                />
+              ))}
+            </div>
+          )
+        ) : projects.length === 0 ? (
+          <div className="knote-sidebar-empty" data-testid="sidebar-spaces-empty">
+            暂无已标记的沉淀空间。
+            <br />
+            在「全部文件」中右键任意文件夹即可设为特殊文件夹。
+          </div>
         ) : (
-          <>
-            {/* 1. 项目空间 */}
-            <section className="knote-nav-section" data-testid="sidebar-section-projects">
-              <div className="knote-nav-section-header">
-                <button
-                  type="button"
-                  className="knote-nav-section-toggle"
-                  onClick={() => handleToggleSection('projects')}
-                >
-                  <FolderKanban size={12.5} strokeWidth={2} />
-                  <span>项目空间</span>
-                </button>
-                <button
-                  type="button"
-                  className="knote-sidebar-add-btn"
-                  data-testid="add-project-binding-btn"
-                  title="绑定新项目与只读代码仓"
-                  aria-label="绑定项目"
-                  onClick={() => onOpenProjectSettings(null)}
-                >
-                  <Plus size={13} strokeWidth={2.2} />
-                </button>
-              </div>
+          <div className="knote-nav-section-body" data-testid="sidebar-spaces-list">
+            {projects.map((space) => {
+              const isExpanded = !collapsedSpaces.has(space.id);
+              const isSelected = activeProjectId === space.id;
+              const isMissing = space.dir_status === 'missing';
+              const dirEntry = isMissing
+                ? null
+                : findNestedEntry(visibleEntries, space.vault_dir);
+              const repoCount = space.repos.length;
+              const warn = hasSpaceWarning(space);
+              const syntheticEntry: TreeEntry = dirEntry ?? {
+                name: space.display_name,
+                path: space.vault_dir,
+                kind: 'dir',
+              };
+              const parentHint = space.vault_dir.includes('/')
+                ? space.vault_dir
+                : null;
 
-              {!collapsedSections.has('projects') && (
-                <div className="knote-nav-section-body">
-                  {projects.length === 0 ? (
-                    <div className="knote-sidebar-empty">暂无项目目录</div>
-                  ) : (
-                    projects.map((proj) => {
-                      const isExpanded = !collapsedProjects.has(proj.id);
-                      const isSelected = activeProjectId === proj.id;
-                      const projDirEntry = findNestedEntry(entries, proj.vault_dir);
-                      const repoBadgeLabel =
-                        proj.repo_status === 'connected'
-                          ? '只读'
-                          : proj.repo_status === 'missing'
-                            ? '失效'
-                            : proj.repo_status === 'not_git_repo'
-                              ? '非Git'
-                              : '未绑';
-                      return (
-                        <div key={proj.id} className="knote-project-group">
-                          <button
-                            type="button"
-                            className="knote-tree-row knote-project-row"
-                            data-active={isSelected && !activePath}
-                            data-testid={`project-row-${proj.id}`}
-                            onClick={() => {
-                              onSelectProject(proj.id);
-                              handleToggleProject(proj.id);
-                            }}
-                          >
-                            <ChevronRight
-                              size={12}
-                              strokeWidth={2}
-                              style={{
-                                flexShrink: 0,
-                                color: 'var(--text-tertiary)',
-                                transform: isExpanded ? 'rotate(90deg)' : 'rotate(0deg)',
-                              }}
-                            />
-                            <Folder
-                              size={14}
-                              strokeWidth={1.8}
-                              style={{ flexShrink: 0, color: 'var(--accent)' }}
-                            />
-                            <span className="knote-ellipsis" style={{ flex: 1, fontWeight: 540 }}>
-                              {proj.display_name}
-                            </span>
-                            {proj.repo_status === 'connected' && (
-                              <span className="knote-sidebar-mini-dot is-ok" title="已绑定只读代码仓" />
-                            )}
-                            {(proj.repo_status === 'missing' ||
-                              proj.repo_status === 'not_git_repo') && (
-                              <span
-                                className="knote-sidebar-mini-dot is-warn"
-                                title={
-                                  proj.repo_status === 'missing'
-                                    ? '代码仓路径已失效'
-                                    : '目标目录不是 Git 仓库'
-                                }
-                              />
-                            )}
-                          </button>
+              return (
+                <div key={space.id} className="knote-space-group">
+                  <FileContextMenu
+                    entry={syntheticEntry}
+                    space={space}
+                    onToggleSpace={(_e, cur) => {
+                      if (cur) onRemoveSpaceById(cur.id);
+                    }}
+                    onOpenNote={onSelectNote}
+                  >
+                    <button
+                      type="button"
+                      className="knote-tree-row"
+                      data-active={isSelected && !activePath}
+                      data-space="true"
+                      data-testid={`space-item-${space.vault_dir}`}
+                      title={
+                        isMissing
+                          ? `${space.vault_dir}（原目录已失联）`
+                          : space.vault_dir
+                      }
+                      onClick={() => {
+                        onSelectProject(space.id);
+                        handleToggleSpaceExpand(space.id);
+                      }}
+                    >
+                      <ChevronRight
+                        size={12}
+                        strokeWidth={2}
+                        style={{
+                          flexShrink: 0,
+                          color: 'var(--text-tertiary)',
+                          transform: isExpanded ? 'rotate(90deg)' : 'rotate(0deg)',
+                        }}
+                      />
+                      {isMissing ? (
+                        <AlertTriangle
+                          size={13.5}
+                          strokeWidth={1.9}
+                          style={{ flexShrink: 0, color: 'var(--semantic-orange)' }}
+                        />
+                      ) : (
+                        <Folder
+                          size={14}
+                          strokeWidth={1.8}
+                          style={{ flexShrink: 0, color: 'var(--accent)' }}
+                        />
+                      )}
+                      <div className="knote-space-row-label">
+                        <span className="knote-ellipsis" style={{ fontWeight: 540 }}>
+                          {space.display_name}
+                        </span>
+                        {parentHint && (
+                          <span className="knote-space-path-hint knote-ellipsis">
+                            {parentHint}
+                          </span>
+                        )}
+                      </div>
+                      <span className="knote-space-indicators">
+                        {repoCount > 0 && (
+                          <span className="knote-space-repo-count">{repoCount}仓</span>
+                        )}
+                        {warn && (
+                          <span
+                            className="knote-sidebar-mini-dot is-warn"
+                            title={isMissing ? '原目录已失联' : '关联代码仓状态异常'}
+                          />
+                        )}
+                        <Star
+                          size={11}
+                          strokeWidth={2}
+                          fill="currentColor"
+                          className="knote-space-star"
+                          aria-label="沉淀空间"
+                        />
+                      </span>
+                    </button>
+                  </FileContextMenu>
 
-                          {isExpanded && (
-                            <div className="knote-project-children">
-                              {/* Docs */}
-                              <div className="knote-project-sublabel">
-                                <FileText size={11} />
-                                <span>文档</span>
-                                <span className="knote-rail-count">{proj.doc_count}</span>
-                              </div>
-                              {projDirEntry?.children
-                                ? projDirEntry.children
-                                    .filter((child) => child.kind === 'dir' || !isAudioName(child.name))
-                                    .map((child) => (
-                                      <TreeNode
-                                        key={child.path}
-                                        entry={child}
-                                        depth={1}
-                                        activePath={activePath}
-                                        dirtyPaths={dirtyPaths}
-                                        expandedDirs={expandedDirs}
-                                        onToggleDir={handleToggleDir}
-                                        onSelectNote={onSelectNote}
-                                      />
-                                    ))
-                                : proj.docs.map((docPath) => (
-                                    <button
-                                      key={docPath}
-                                      type="button"
-                                      className="knote-tree-row"
-                                      data-active={activePath === docPath}
-                                      data-testid={`tree-item-${docPath}`}
-                                      style={{ paddingLeft: 26 }}
-                                      onClick={() => onSelectNote(docPath)}
-                                    >
-                                      <span style={{ width: 12, flexShrink: 0 }} />
-                                      {fileIcon(docPath, activePath === docPath)}
-                                      <span className="knote-ellipsis" style={{ flex: 1 }}>
-                                        {(docPath.split('/').pop() ?? docPath).replace(/\.md$/i, '')}
-                                      </span>
-                                    </button>
-                                  ))}
-
-                              {/* Audio summary row (when present) */}
-                              {proj.audio_count > 0 && (
-                                <div className="knote-project-audio-group">
-                                  <div
-                                    className="knote-project-meta-row"
-                                    title={`项目内共 ${proj.audio_count} 个录音文件（受 .gitignore 保护）`}
-                                  >
-                                    <FileAudio size={12} style={{ color: 'var(--semantic-red)', flexShrink: 0 }} />
-                                    <span>录音</span>
-                                    <span className="knote-rail-count">{proj.audio_count}</span>
-                                  </div>
-                                  {proj.audio_files.slice(0, 5).map((audioPath) => (
-                                    <div
-                                      key={audioPath}
-                                      className="knote-project-meta-row"
-                                      style={{ paddingLeft: 42, fontSize: 11.5, color: 'var(--text-tertiary)' }}
-                                      title={`${audioPath}（受 .gitignore 保护）`}
-                                    >
-                                      <span className="knote-ellipsis">
-                                        {audioPath.split('/').pop()}
-                                      </span>
-                                    </div>
-                                  ))}
-                                </div>
-                              )}
-
-                              {/* Repo status badge row */}
-                              <button
-                                type="button"
-                                className="knote-project-meta-row is-clickable"
-                                data-testid={`project-repo-btn-${proj.id}`}
-                                onClick={() => {
-                                  onSelectProject(proj.id);
-                                  onOpenProjectSettings(proj);
-                                }}
-                                title={
-                                  proj.repo_path
-                                    ? `外部代码仓：${proj.repo_path}`
-                                    : '点击绑定外部只读代码仓'
-                                }
-                              >
-                                <FolderGit2
-                                  size={12}
-                                  style={{
-                                    color:
-                                      proj.repo_status === 'connected'
-                                        ? 'var(--accent)'
-                                        : proj.repo_status === 'missing'
-                                          ? 'var(--semantic-orange)'
-                                          : 'var(--text-tertiary)',
-                                    flexShrink: 0,
-                                  }}
-                                />
-                                <span>代码仓</span>
-                                <span
-                                  className={`knote-mini-badge${
-                                    proj.repo_status === 'connected'
-                                      ? ' is-ok'
-                                      : proj.repo_status === 'missing' ||
-                                          proj.repo_status === 'not_git_repo'
-                                        ? ' is-warn'
-                                        : ''
-                                  }`}
-                                >
-                                  {repoBadgeLabel}
-                                </span>
-                              </button>
-
-                              {/* Linked Wiki row */}
-                              {proj.wiki_page && (
-                                <button
-                                  type="button"
-                                  className="knote-project-meta-row is-clickable"
-                                  disabled={!proj.wiki_exists}
-                                  onClick={() => proj.wiki_page && onSelectNote(proj.wiki_page)}
-                                  title={proj.wiki_page}
-                                >
-                                  <BookOpen size={12} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-                                  <span className="knote-ellipsis" style={{ flex: 1 }}>
-                                    Wiki
-                                  </span>
-                                  <span className="knote-mini-badge">
-                                    {proj.wiki_exists ? '↗' : '待建'}
-                                  </span>
-                                </button>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })
+                  {isExpanded && !isMissing && dirEntry?.children && (
+                    <div className="knote-space-children">
+                      {dirEntry.children.map((child) => (
+                        <TreeNode
+                          key={child.path}
+                          entry={child}
+                          depth={1}
+                          activePath={activePath}
+                          dirtyPaths={dirtyPaths}
+                          expandedDirs={expandedDirs}
+                          spaceByDirKey={spaceByDirKey}
+                          onToggleDir={handleToggleDir}
+                          onSelectNote={onSelectNote}
+                          onToggleSpace={onToggleSpace}
+                        />
+                      ))}
+                    </div>
                   )}
                 </div>
-              )}
-            </section>
-
-            {/* 2. 学习区 */}
-            <section className="knote-nav-section" data-testid="sidebar-section-learning">
-              <button
-                type="button"
-                className="knote-nav-section-header knote-nav-section-toggle"
-                onClick={() => handleToggleSection('learning')}
-              >
-                <BookOpen size={12.5} strokeWidth={2} />
-                <span>学习区</span>
-              </button>
-              {!collapsedSections.has('learning') && (
-                <div className="knote-nav-section-body">
-                  {learningDir?.children && learningDir.children.length > 0 ? (
-                    learningDir.children.map((child) => (
-                      <TreeNode
-                        key={child.path}
-                        entry={child}
-                        depth={0}
-                        activePath={activePath}
-                        dirtyPaths={dirtyPaths}
-                        expandedDirs={expandedDirs}
-                        onToggleDir={handleToggleDir}
-                        onSelectNote={onSelectNote}
-                      />
-                    ))
-                  ) : (
-                    <div className="knote-sidebar-empty-inline">学习/ 暂无资料</div>
-                  )}
-                </div>
-              )}
-            </section>
-
-            {/* 3. Wiki 沉淀 */}
-            <section className="knote-nav-section" data-testid="sidebar-section-wiki">
-              <button
-                type="button"
-                className="knote-nav-section-header knote-nav-section-toggle"
-                onClick={() => handleToggleSection('wiki')}
-              >
-                <Brain size={12.5} strokeWidth={2} />
-                <span>Wiki 沉淀</span>
-              </button>
-              {!collapsedSections.has('wiki') && (
-                <div className="knote-nav-section-body">
-                  {wikiDir?.children && wikiDir.children.length > 0 ? (
-                    wikiDir.children.map((child) => (
-                      <TreeNode
-                        key={child.path}
-                        entry={child}
-                        depth={0}
-                        activePath={activePath}
-                        dirtyPaths={dirtyPaths}
-                        expandedDirs={expandedDirs}
-                        onToggleDir={handleToggleDir}
-                        onSelectNote={onSelectNote}
-                      />
-                    ))
-                  ) : (
-                    <div className="knote-sidebar-empty-inline">wiki/ 暂无沉淀页</div>
-                  )}
-                </div>
-              )}
-            </section>
-
-            {/* 4. 归档 */}
-            <section className="knote-nav-section" data-testid="sidebar-section-archive">
-              <button
-                type="button"
-                className="knote-nav-section-header knote-nav-section-toggle"
-                onClick={() => handleToggleSection('archive')}
-              >
-                <Archive size={12.5} strokeWidth={2} />
-                <span>归档</span>
-              </button>
-              {!collapsedSections.has('archive') && (
-                <div className="knote-nav-section-body">
-                  {archiveDir?.children && archiveDir.children.length > 0 ? (
-                    archiveDir.children.map((child) => (
-                      <TreeNode
-                        key={child.path}
-                        entry={child}
-                        depth={0}
-                        activePath={activePath}
-                        dirtyPaths={dirtyPaths}
-                        expandedDirs={expandedDirs}
-                        onToggleDir={handleToggleDir}
-                        onSelectNote={onSelectNote}
-                      />
-                    ))
-                  ) : (
-                    <div className="knote-sidebar-empty-inline">归档/ 为空</div>
-                  )}
-                </div>
-              )}
-            </section>
-
-            {/* Remaining root entries (notes/, private/, Attachments/, root notes) */}
-            {otherEntries.length > 0 && (
-              <section className="knote-nav-section">
-                <button
-                  type="button"
-                  className="knote-nav-section-header knote-nav-section-toggle"
-                  onClick={() => handleToggleSection('other')}
-                >
-                  <Folder size={12.5} strokeWidth={2} />
-                  <span>其他文档</span>
-                </button>
-                {!collapsedSections.has('other') && (
-                  <div className="knote-nav-section-body">
-                    {otherEntries.map((entry) => (
-                      <TreeNode
-                        key={entry.path}
-                        entry={entry}
-                        depth={0}
-                        activePath={activePath}
-                        dirtyPaths={dirtyPaths}
-                        expandedDirs={expandedDirs}
-                        onToggleDir={handleToggleDir}
-                        onSelectNote={onSelectNote}
-                      />
-                    ))}
-                  </div>
-                )}
-              </section>
-            )}
-
-            {/* 5. 术语纠偏表 */}
-            <div className="knote-sidebar-divider" />
-            <button
-              type="button"
-              className="knote-tree-row knote-glossary-nav-btn"
-              data-active={glossaryOpen}
-              data-testid="open-glossary-btn"
-              onClick={onOpenGlossary}
-            >
-              <Tag size={14} strokeWidth={1.85} style={{ flexShrink: 0, color: 'var(--accent)' }} />
-              <span className="knote-ellipsis" style={{ flex: 1, fontWeight: 520 }}>
-                术语纠偏表
-              </span>
-            </button>
-          </>
+              );
+            })}
+          </div>
         )}
+
+        <div className="knote-sidebar-divider" />
+        <button
+          type="button"
+          className="knote-tree-row knote-glossary-nav-btn"
+          data-active={glossaryOpen}
+          data-testid="open-glossary-btn"
+          onClick={onOpenGlossary}
+        >
+          <Tag size={14} strokeWidth={1.85} style={{ flexShrink: 0, color: 'var(--accent)' }} />
+          <span className="knote-ellipsis" style={{ flex: 1, fontWeight: 520 }}>
+            术语纠偏表
+          </span>
+        </button>
       </nav>
 
       {/* Bottom Status Footer */}
@@ -799,9 +679,6 @@ export function Sidebar({
           />
           <span>{connected ? 'Local-First · 已连接' : '未连接 Core'}</span>
         </div>
-        <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5, color: 'var(--text-tertiary)' }}>
-          V0.1
-        </span>
       </div>
     </aside>
   );

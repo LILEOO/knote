@@ -9,7 +9,7 @@ use crate::capture::audio_host::CaptureMode;
 use crate::capture::orchestrator::{CaptureOrchestrator, ImportTranscriptReq};
 use crate::error::{CoreError, CoreResult};
 use crate::project::glossary::GlossaryService;
-use crate::project::registry::{ProjectRegistry, UpsertProjectBindingReq};
+use crate::project::registry::{ProjectRegistry, UpsertProjectBindingReq, UpsertSpaceReq};
 use crate::proposal::service::ProposalService;
 use crate::proposal::types::{CallerRole, CreateProposalReq, ProposalStatus};
 use crate::semantic::memsearch::{MemsearchBridge, SearchMode};
@@ -299,6 +299,18 @@ impl ToolRegistry {
                 }
                 Ok(serde_json::to_value(doc)?)
             }
+            "space.upsert" => {
+                require_human(caller, tool)?;
+                let req: UpsertSpaceReq = parse_args(tool, args)?;
+                let manifest = self.projects.upsert_space(caller, req)?;
+                Ok(serde_json::to_value(manifest)?)
+            }
+            "space.remove" => {
+                require_human(caller, tool)?;
+                let req: SpaceIdArgs = parse_args(tool, args)?;
+                self.projects.remove_space(caller, &req.space_id)?;
+                Ok(json!({ "ok": true }))
+            }
             "project.upsert_binding" => {
                 require_human(caller, tool)?;
                 let req: UpsertBindingArgs = parse_args(tool, args)?;
@@ -442,6 +454,11 @@ struct UpsertBindingArgs {
 #[derive(Deserialize)]
 struct ProjectIdArgs {
     id: String,
+}
+
+#[derive(Deserialize)]
+struct SpaceIdArgs {
+    space_id: String,
 }
 
 #[derive(Deserialize)]

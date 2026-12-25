@@ -213,7 +213,19 @@ export function RightContextRail({
 
               {!project ? (
                 <div className="knote-rail-card">
-                  <div className="knote-rail-empty">选择项目笔记以查看关联代码仓与沉淀状态</div>
+                  <div className="knote-rail-empty">
+                    当前在普通文件夹，右键文件夹可设为 ★沉淀空间
+                  </div>
+                </div>
+              ) : project.dir_status === 'missing' ? (
+                <div className="knote-rail-card knote-rail-card-warn" data-testid="context-space-missing">
+                  <div className="knote-rail-warn-head">
+                    <AlertTriangle size={14} style={{ color: 'var(--semantic-orange)', flexShrink: 0 }} />
+                    <span>原目录已移动或不存在</span>
+                  </div>
+                  <div className="knote-rail-path-muted knote-ellipsis" title={project.vault_dir}>
+                    {project.vault_dir}
+                  </div>
                 </div>
               ) : project.repo_status === 'connected' && project.repo_path ? (
                 <div className="knote-rail-card" data-testid="context-repo-card">

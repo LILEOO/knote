@@ -96,6 +96,51 @@ pub struct GlossaryFile {
     pub entries: Vec<GlossaryEntry>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoKind {
+    External,
+    Embedded,
+}
+
+fn default_repo_kind() -> RepoKind {
+    RepoKind::External
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RepoBindingEntry {
+    pub id: String,
+    #[serde(default = "default_repo_kind")]
+    pub kind: RepoKind,
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub allow_source_egress: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub focus_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpaceEntry {
+    pub vault_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default = "default_true")]
+    pub sleep_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wiki_page: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<RepoBindingEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored_embedded_repos: Vec<String>,
+}
+
+/// Legacy V1 project binding shape retained for smooth deserialization migration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProjectBindingEntry {
     pub repo_path: PathBuf,
@@ -109,10 +154,111 @@ pub struct ProjectBindingEntry {
     pub wiki_page: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "RawProjectsFile")]
 pub struct ProjectsFile {
+    pub version: u32,
+    #[serde(default, alias = "projects")]
+    pub spaces: BTreeMap<String, SpaceEntry>,
+}
+
+impl Default for ProjectsFile {
+    fn default() -> Self {
+        Self {
+            version: 2,
+            spaces: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawSpaceOrLegacyEntry {
+    // V2 fields
     #[serde(default)]
-    pub projects: BTreeMap<String, ProjectBindingEntry>,
+    vault_dir: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    sleep_enabled: Option<bool>,
+    #[serde(default)]
+    wiki_page: Option<String>,
+    #[serde(default)]
+    repos: Option<Vec<RepoBindingEntry>>,
+    #[serde(default)]
+    ignored_embedded_repos: Option<Vec<String>>,
+    // V1 legacy fields
+    #[serde(default)]
+    repo_path: Option<PathBuf>,
+    #[serde(default)]
+    allow_source_egress: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct RawProjectsFile {
+    #[serde(default)]
+    #[allow(dead_code)]
+    version: Option<u32>,
+    #[serde(default, alias = "projects")]
+    spaces: BTreeMap<String, RawSpaceOrLegacyEntry>,
+}
+
+impl TryFrom<RawProjectsFile> for ProjectsFile {
+    type Error = String;
+
+    fn try_from(raw: RawProjectsFile) -> Result<Self, Self::Error> {
+        let mut spaces = BTreeMap::new();
+        for (id, entry) in raw.spaces {
+            if let Some(legacy_repo_path) = entry.repo_path {
+                let vault_dir = entry
+                    .vault_dir
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| id.clone());
+                let mut repos = entry.repos.unwrap_or_default();
+                if repos.is_empty() {
+                    repos.push(RepoBindingEntry {
+                        id: "default".to_string(),
+                        kind: RepoKind::External,
+                        path: legacy_repo_path,
+                        label: None,
+                        allow_source_egress: entry.allow_source_egress.unwrap_or(false),
+                        focus_paths: Vec::new(),
+                    });
+                }
+                spaces.insert(
+                    id,
+                    SpaceEntry {
+                        vault_dir,
+                        display_name: entry.display_name,
+                        sleep_enabled: entry.sleep_enabled.unwrap_or(true),
+                        wiki_page: entry.wiki_page,
+                        repos,
+                        ignored_embedded_repos: entry.ignored_embedded_repos.unwrap_or_default(),
+                    },
+                );
+            } else {
+                let vault_dir = entry
+                    .vault_dir
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        format!("space '{id}' in projects.yaml is missing required 'vault_dir'")
+                    })?;
+                spaces.insert(
+                    id,
+                    SpaceEntry {
+                        vault_dir,
+                        display_name: entry.display_name,
+                        sleep_enabled: entry.sleep_enabled.unwrap_or(true),
+                        wiki_page: entry.wiki_page,
+                        repos: entry.repos.unwrap_or_default(),
+                        ignored_embedded_repos: entry.ignored_embedded_repos.unwrap_or_default(),
+                    },
+                );
+            }
+        }
+        Ok(Self { version: 2, spaces })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

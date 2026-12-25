@@ -13,7 +13,7 @@ use knote_core::{
     PermissionStatus, ProjectManifest, Proposal, ProposalStatus, RecordingSession, RecordingState,
     RecordingStatus, ReindexResult, RelatedNoteHit, RepoFileContent, RepoTreeEntry, RuntimeHandle,
     SearchHit, SearchMode, SleepRunReport, SleepState, SleepTrigger, TranscriptPreview, TreeEntry,
-    UpdateSleepConfigReq, UpsertProjectBindingReq, WatcherHandle,
+    UpdateSleepConfigReq, UpsertProjectBindingReq, UpsertSpaceReq, WatcherHandle,
 };
 use serde::Serialize;
 use tauri::{Emitter, Manager, RunEvent, State};
@@ -498,6 +498,30 @@ async fn project_get(
 }
 
 #[tauri::command]
+async fn space_upsert(
+    state: State<'_, AppState>,
+    req: UpsertSpaceReq,
+) -> Result<ProjectManifest, CoreErrorPayload> {
+    let projects = state.core.projects().clone();
+    tauri::async_runtime::spawn_blocking(move || projects.upsert_space(CallerRole::HumanUI, req))
+        .await
+        .map_err(|e| CoreError::Internal(format!("space_upsert task failed: {e}")).to_payload())?
+        .map_err(|e| e.to_payload())
+}
+
+#[tauri::command]
+async fn space_remove(
+    state: State<'_, AppState>,
+    space_id: String,
+) -> Result<(), CoreErrorPayload> {
+    let projects = state.core.projects().clone();
+    tauri::async_runtime::spawn_blocking(move || projects.remove_space(CallerRole::HumanUI, &space_id))
+        .await
+        .map_err(|e| CoreError::Internal(format!("space_remove task failed: {e}")).to_payload())?
+        .map_err(|e| e.to_payload())
+}
+
+#[tauri::command]
 async fn project_upsert_binding(
     state: State<'_, AppState>,
     req: UpsertProjectBindingReq,
@@ -965,6 +989,8 @@ pub fn run() {
             proposal_reject,
             project_list,
             project_get,
+            space_upsert,
+            space_remove,
             project_upsert_binding,
             project_git_summary,
             project_list_repo_tree,

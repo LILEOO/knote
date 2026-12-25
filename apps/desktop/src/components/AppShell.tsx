@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Group,
+  Panel,
+  Separator,
+  useDefaultLayout,
+  usePanelRef,
+} from 'react-resizable-panels';
+import {
   Check,
   Columns2,
   FileText,
@@ -40,6 +47,7 @@ import { ImageViewer } from './ImageViewer';
 import { PdfViewer } from './PdfViewer';
 import { ProposalWorkbench } from './ProposalWorkbench';
 import { RightContextRail } from './RightContextRail';
+import { WelcomePane } from './WelcomePane';
 import { GlossaryView } from './GlossaryView';
 import { ProjectSettingsSheet } from './ProjectSettingsSheet';
 import { CaptureModal } from './CaptureModal';
@@ -64,26 +72,46 @@ function isImagePath(path: string): boolean {
   return /\.(png|jpe?g|gif|webp|svg|bmp|ico)$/i.test(path);
 }
 
-function findFirstFileMatching(
-  entries: TreeEntry[],
-  predicate: (path: string) => boolean,
-): string | null {
-  for (const entry of entries) {
-    if (entry.name === '.agent-kb') continue;
-    if (entry.kind === 'file' && predicate(entry.path)) return entry.path;
-    if (entry.kind === 'dir' && entry.children) {
-      const nested = findFirstFileMatching(entry.children, predicate);
-      if (nested) return nested;
-    }
-  }
-  return null;
+function normRelKey(s: string): string {
+  return s
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter((seg) => seg.length > 0 && seg !== '.')
+    .map((seg) => seg.normalize('NFC').toLowerCase())
+    .join('/');
 }
 
-function findFirstFile(entries: TreeEntry[]): string | null {
-  return (
-    findFirstFileMatching(entries, (p) => /\.md$/i.test(p)) ??
-    findFirstFileMatching(entries, () => true)
-  );
+function tabsStorageKey(vaultName: string): string {
+  return `knote.tabs.${vaultName || 'default'}`;
+}
+
+function readPersistedTabs(vaultName: string): { tabs: string[]; activePath: string | null } {
+  try {
+    const raw = window.localStorage.getItem(tabsStorageKey(vaultName));
+    if (!raw) return { tabs: [], activePath: null };
+    const parsed = JSON.parse(raw) as { tabs?: unknown; activePath?: unknown };
+    const tabs = Array.isArray(parsed.tabs)
+      ? parsed.tabs.filter((t): t is string => typeof t === 'string' && t.length > 0)
+      : [];
+    const activePath =
+      typeof parsed.activePath === 'string' && parsed.activePath.length > 0
+        ? parsed.activePath
+        : null;
+    return { tabs, activePath };
+  } catch {
+    return { tabs: [], activePath: null };
+  }
+}
+
+function writePersistedTabs(vaultName: string, tabs: string[], activePath: string | null): void {
+  try {
+    window.localStorage.setItem(
+      tabsStorageKey(vaultName),
+      JSON.stringify({ tabs, activePath }),
+    );
+  } catch {
+    // Ignore storage quota / privacy failures.
+  }
 }
 
 function treeContainsPath(entries: TreeEntry[], target: string): boolean {
@@ -182,6 +210,15 @@ export function AppShell() {
   const [conflictMessage, setConflictMessage] = useState<string | null>(null);
 
   const initialAutoSelectedRef = useRef(false);
+  const vaultNameRef = useRef('Vault');
+  const tabsHydratedRef = useRef(false);
+  const leftPanelRef = usePanelRef();
+  const rightPanelRef = usePanelRef();
+  const { defaultLayout, onLayoutChanged } = useDefaultLayout({
+    id: 'knote-workbench-v2',
+    panelIds: ['sidebar', 'main', 'right-rail'],
+    storage: typeof window !== 'undefined' ? window.localStorage : undefined,
+  });
   const activeDocRef = useRef<NoteDocument | null>(null);
   const draftRef = useRef('');
   const eolRef = useRef<'\r\n' | '\n'>('\n');
@@ -209,13 +246,21 @@ export function AppShell() {
   const activeProject = useMemo(() => {
     if (projects.length === 0 || glossaryViewOpen) return null;
     if (currentDisplayPath) {
+      const targetKey = normRelKey(currentDisplayPath);
+      let best: { len: number; proj: ProjectManifest } | null = null;
+      for (const p of projects) {
+        if (p.dir_status !== 'ok') continue;
+        const dirKey = normRelKey(p.vault_dir);
+        if (!dirKey) continue;
+        if (targetKey === dirKey || targetKey.startsWith(`${dirKey}/`)) {
+          if (!best || dirKey.length > best.len) {
+            best = { len: dirKey.length, proj: p };
+          }
+        }
+      }
+      if (best) return best.proj;
       return (
-        projects.find(
-          (p) =>
-            currentDisplayPath === p.vault_dir ||
-            currentDisplayPath.startsWith(`${p.vault_dir}/`) ||
-            (p.wiki_page && currentDisplayPath === p.wiki_page),
-        ) ?? null
+        projects.find((p) => p.wiki_page && normRelKey(p.wiki_page) === targetKey) ?? null
       );
     }
     if (selectedProjectId) {
@@ -249,6 +294,11 @@ export function AppShell() {
       // Ignore storage error.
     }
   }, [theme]);
+
+  useEffect(() => {
+    if (!tabsHydratedRef.current) return;
+    writePersistedTabs(vaultNameRef.current, tabs, activePath);
+  }, [tabs, activePath]);
 
   useEffect(() => {
     if (isTauriRuntime()) {
@@ -606,6 +656,7 @@ export function AppShell() {
         ]);
         setConnected(health.ok);
         setVaultName(health.vault_name);
+        vaultNameRef.current = health.vault_name;
         setEntries(tree);
         setErrorBanner(null);
         void refreshProposals();
@@ -615,37 +666,25 @@ export function AppShell() {
 
         if (autoSelect && !initialAutoSelectedRef.current) {
           initialAutoSelectedRef.current = true;
-          let preferred: string | null = null;
-          try {
-            preferred = window.sessionStorage.getItem('knote.last_note');
-          } catch {
-            preferred = null;
+          const persisted = readPersistedTabs(health.vault_name);
+          const validTabs = persisted.tabs.filter((p) => treeContainsPath(tree, p));
+          const preferred =
+            persisted.activePath && validTabs.includes(persisted.activePath)
+              ? persisted.activePath
+              : (validTabs[validTabs.length - 1] ?? null);
+
+          if (validTabs.length > 0) {
+            setTabs(validTabs);
           }
-          const firstFile = findFirstFile(tree);
-          if (preferred && treeContainsPath(tree, preferred)) {
+
+          if (preferred) {
             const opened = await openNote(preferred, { suppressNotFoundBanner: true });
             if (!opened) {
-              try {
-                window.sessionStorage.removeItem('knote.last_note');
-              } catch {
-                // Ignore storage error.
-              }
-              if (firstFile && firstFile !== preferred) {
-                await openNote(firstFile);
-              }
-            }
-          } else {
-            if (preferred) {
-              try {
-                window.sessionStorage.removeItem('knote.last_note');
-              } catch {
-                // Ignore storage error.
-              }
-            }
-            if (firstFile) {
-              await openNote(firstFile);
+              setTabs((prev) => prev.filter((p) => p !== preferred));
             }
           }
+          // Never auto-open the alphabetically first file on fresh cold start — show WelcomePane.
+          tabsHydratedRef.current = true;
         }
       } catch (err) {
         setConnected(false);
@@ -744,6 +783,32 @@ export function AppShell() {
     [refreshTree, openNote],
   );
 
+  const toggleLeftSidebar = useCallback(() => {
+    const panel = leftPanelRef.current;
+    if (!panel) {
+      setSidebarCollapsed((prev) => !prev);
+      return;
+    }
+    if (panel.isCollapsed()) {
+      panel.expand();
+    } else {
+      panel.collapse();
+    }
+  }, [leftPanelRef]);
+
+  const toggleRightRail = useCallback(() => {
+    const panel = rightPanelRef.current;
+    if (!panel) {
+      setRightRailOpen((prev) => !prev);
+      return;
+    }
+    if (panel.isCollapsed()) {
+      panel.expand();
+    } else {
+      panel.collapse();
+    }
+  }, [rightPanelRef]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && proposalsOpen && !paletteOpen) {
@@ -759,7 +824,10 @@ export function AppShell() {
       if (e.defaultPrevented) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
         e.preventDefault();
-        setSidebarCollapsed((prev) => !prev);
+        toggleLeftSidebar();
+      } else if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
+        e.preventDefault();
+        toggleRightRail();
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
         void handleSave();
@@ -767,7 +835,7 @@ export function AppShell() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleSave, proposalsOpen, paletteOpen]);
+  }, [handleSave, proposalsOpen, paletteOpen, toggleLeftSidebar, toggleRightRail]);
 
   const handleApproveProposal = useCallback(
     async (id: string) => {
@@ -860,6 +928,45 @@ export function AppShell() {
     [refreshProjects, refreshGitSummary],
   );
 
+  const handleToggleSpace = useCallback(
+    async (entry: TreeEntry, currentSpace: ProjectManifest | null) => {
+      try {
+        if (currentSpace) {
+          await coreClient.removeSpace(currentSpace.id);
+          if (selectedProjectId === currentSpace.id) {
+            setSelectedProjectId(null);
+          }
+        } else {
+          const created = await coreClient.upsertSpace({
+            vault_dir: entry.path,
+            display_name: entry.name,
+            sleep_enabled: true,
+          });
+          setSelectedProjectId(created.id);
+        }
+        await refreshProjects();
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : '更新特殊文件夹失败');
+      }
+    },
+    [refreshProjects, selectedProjectId],
+  );
+
+  const handleRemoveSpaceById = useCallback(
+    async (spaceId: string) => {
+      try {
+        await coreClient.removeSpace(spaceId);
+        if (selectedProjectId === spaceId) {
+          setSelectedProjectId(null);
+        }
+        await refreshProjects();
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : '取消特殊文件夹失败');
+      }
+    },
+    [refreshProjects, selectedProjectId],
+  );
+
   const breadcrumbParts = glossaryViewOpen
     ? ['术语纠偏表']
     : currentDisplayPath
@@ -868,32 +975,69 @@ export function AppShell() {
 
   return (
     <div className="knote-shell">
-      <Sidebar
-        vaultName={vaultName}
-        entries={entries}
-        projects={projects}
-        activePath={glossaryViewOpen ? null : currentDisplayPath}
-        activeProjectId={activeProject?.id ?? null}
-        glossaryOpen={glossaryViewOpen}
-        dirtyPaths={dirtyPaths}
-        connected={connected}
-        loading={loadingTree}
-        collapsed={sidebarCollapsed}
-        onSelectNote={(path) => {
-          setGlossaryViewOpen(false);
-          void openNote(path);
-        }}
-        onSelectProject={(projectId) => setSelectedProjectId(projectId)}
-        onOpenProjectSettings={(project) => {
-          setEditingProject(project);
-          setProjectSheetOpen(true);
-        }}
-        onOpenGlossary={() => setGlossaryViewOpen(true)}
-        onRefresh={() => void refreshTree(false)}
-        onCollapse={() => setSidebarCollapsed(true)}
-      />
+      <Group
+        orientation="horizontal"
+        id="knote-workbench-v2"
+        className="knote-panel-group"
+        defaultLayout={defaultLayout}
+        onLayoutChanged={onLayoutChanged}
+        resizeTargetMinimumSize={{ coarse: 20, fine: 10 }}
+      >
+        <Panel
+          id="sidebar"
+          panelRef={leftPanelRef}
+          defaultSize="260px"
+          minSize="180px"
+          maxSize="420px"
+          collapsedSize="0px"
+          collapsible
+          groupResizeBehavior="preserve-pixel-size"
+          className="knote-panel-sidebar"
+          onResize={(panelSize) => {
+            setSidebarCollapsed(panelSize.inPixels <= 1);
+          }}
+        >
+          <Sidebar
+            vaultName={vaultName}
+            entries={entries}
+            projects={projects}
+            activePath={glossaryViewOpen ? null : currentDisplayPath}
+            activeProjectId={activeProject?.id ?? null}
+            glossaryOpen={glossaryViewOpen}
+            dirtyPaths={dirtyPaths}
+            connected={connected}
+            loading={loadingTree}
+            collapsed={sidebarCollapsed}
+            onSelectNote={(path, opts) => {
+              setGlossaryViewOpen(false);
+              void openNote(path, opts);
+            }}
+            onSelectProject={(projectId) => setSelectedProjectId(projectId)}
+            onToggleSpace={(entry, currentSpace) => void handleToggleSpace(entry, currentSpace)}
+            onRemoveSpaceById={(spaceId) => void handleRemoveSpaceById(spaceId)}
+            onOpenProjectSettings={(project) => {
+              setEditingProject(project);
+              setProjectSheetOpen(true);
+            }}
+            onOpenGlossary={() => setGlossaryViewOpen(true)}
+            onRefresh={() => void refreshTree(false)}
+            onCollapse={toggleLeftSidebar}
+          />
+        </Panel>
 
-      <main className="knote-main">
+        <Separator
+          id="sep-left"
+          className="knote-resize-handle"
+          data-testid="resize-handle-left"
+          aria-label="调整左侧文件树宽度"
+        />
+
+        <Panel
+          id="main"
+          minSize="360px"
+          className="knote-panel-main"
+        >
+          <main className="knote-main">
         <header className="knote-toolbar" data-tauri-drag-region>
           <div
             style={{
@@ -911,7 +1055,7 @@ export function AppShell() {
                 className="knote-btn knote-btn-icon"
                 title="展开侧栏 (⌘B)"
                 aria-label="展开侧栏"
-                onClick={() => setSidebarCollapsed(false)}
+                onClick={toggleLeftSidebar}
               >
                 <PanelLeftOpen size={15} strokeWidth={1.75} />
               </button>
@@ -1110,9 +1254,9 @@ export function AppShell() {
               type="button"
               className={`knote-btn knote-btn-icon${rightRailOpen ? ' knote-btn-icon-active' : ''}`}
               data-testid="context-rail-toggle"
-              title={rightRailOpen ? '收起右侧关联栏' : '展开右侧关联栏'}
+              title={rightRailOpen ? '收起右侧关联栏 (⌘\\)' : '展开右侧关联栏 (⌘\\)'}
               aria-label={rightRailOpen ? '收起右侧关联栏' : '展开右侧关联栏'}
-              onClick={() => setRightRailOpen((prev) => !prev)}
+              onClick={toggleRightRail}
             >
               {rightRailOpen ? (
                 <PanelRightClose size={15} strokeWidth={1.75} />
@@ -1207,6 +1351,21 @@ export function AppShell() {
               />
             ) : activePdfPath ? (
               <PdfViewer path={activePdfPath} />
+            ) : !activeDoc ? (
+              <WelcomePane
+                vaultName={vaultName}
+                entries={entries}
+                spaceCount={projects.length}
+                onOpenNote={(p) => {
+                  setGlossaryViewOpen(false);
+                  void openNote(p);
+                }}
+                onOpenSearch={() => setPaletteOpen(true)}
+                onOpenCapture={() => {
+                  setCaptureInitialTab('doubao');
+                  setCaptureOpen(true);
+                }}
+              />
             ) : (
               <EditorPane
                 doc={activeDoc}
@@ -1292,34 +1451,58 @@ export function AppShell() {
           )}
         </div>
       </main>
+      </Panel>
 
-      <RightContextRail
-        open={rightRailOpen}
-        entries={entries}
-        activePath={glossaryViewOpen ? null : activeDoc?.path ?? activePdfPath}
-        activeSha256={activeDoc?.sha256 ?? null}
-        refreshLinksTick={refreshLinksTick}
-        project={activeProject}
-        gitSummary={gitSummary}
-        loadingGit={loadingGit}
-        togglingEgress={togglingEgress}
-        onOpenNote={(path, opts) => {
-          setGlossaryViewOpen(false);
-          void openNote(path, opts);
-        }}
-        onOpenProjectSettings={(project) => {
-          setEditingProject(project);
-          setProjectSheetOpen(true);
-        }}
-        onToggleSourceEgress={(project, nextAllow) => void handleToggleSourceEgress(project, nextAllow)}
-        onOpenProposal={(proposalId) => {
-          setFocusedProposalId(proposalId);
-          setProposalsOpen(true);
-          void refreshProposals();
-        }}
-        onOpenSettings={() => setSettingsOpen(true)}
-        onProposalCreated={() => void refreshProposals()}
+      <Separator
+        id="sep-right"
+        className="knote-resize-handle"
+        data-testid="resize-handle-right"
+        aria-label="调整右侧关联栏宽度"
       />
+
+      <Panel
+        id="right-rail"
+        panelRef={rightPanelRef}
+        defaultSize="296px"
+        minSize="220px"
+        maxSize="480px"
+        collapsedSize="0px"
+        collapsible
+        groupResizeBehavior="preserve-pixel-size"
+        className="knote-panel-right-rail"
+        onResize={(panelSize) => {
+          setRightRailOpen(panelSize.inPixels > 1);
+        }}
+      >
+        <RightContextRail
+          open={rightRailOpen}
+          entries={entries}
+          activePath={glossaryViewOpen ? null : activeDoc?.path ?? activePdfPath}
+          activeSha256={activeDoc?.sha256 ?? null}
+          refreshLinksTick={refreshLinksTick}
+          project={activeProject}
+          gitSummary={gitSummary}
+          loadingGit={loadingGit}
+          togglingEgress={togglingEgress}
+          onOpenNote={(path, opts) => {
+            setGlossaryViewOpen(false);
+            void openNote(path, opts);
+          }}
+          onOpenProjectSettings={(project) => {
+            setEditingProject(project);
+            setProjectSheetOpen(true);
+          }}
+          onToggleSourceEgress={(project, nextAllow) => void handleToggleSourceEgress(project, nextAllow)}
+          onOpenProposal={(proposalId) => {
+            setFocusedProposalId(proposalId);
+            setProposalsOpen(true);
+            void refreshProposals();
+          }}
+          onOpenSettings={() => setSettingsOpen(true)}
+          onProposalCreated={() => void refreshProposals()}
+        />
+      </Panel>
+      </Group>
 
       <CommandPalette
         open={paletteOpen}

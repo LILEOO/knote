@@ -120,27 +120,70 @@ html.is-tauri .knote-shell {
   background: transparent;
 }
 
-/* Translucent sidebar */
+/* Translucent sidebar (sized by react-resizable-panels) */
+.knote-panel-group {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.knote-panel-sidebar,
+.knote-panel-main,
+.knote-panel-right-rail {
+  height: 100%;
+  overflow: hidden;
+}
+
+.knote-resize-handle {
+  position: relative;
+  width: 4px;
+  min-width: 4px;
+  margin-left: -2px;
+  margin-right: -2px;
+  z-index: 20;
+  cursor: col-resize;
+  background: transparent;
+  outline: none;
+  flex-shrink: 0;
+}
+
+.knote-resize-handle::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-50%);
+  background: var(--hairline);
+  transition: background-color 120ms var(--ease-out), width 120ms var(--ease-out);
+}
+
+.knote-resize-handle[data-separator="hover"]::after,
+.knote-resize-handle[data-separator="active"]::after,
+.knote-resize-handle:focus-visible::after {
+  width: 2px;
+  background: var(--accent);
+}
+
 .knote-sidebar {
-  width: 280px;
-  min-width: 280px;
+  width: 100%;
+  min-width: 0;
   height: 100%;
   display: flex;
   flex-direction: column;
   background: var(--bg-sidebar);
   backdrop-filter: blur(28px) saturate(180%);
   -webkit-backdrop-filter: blur(28px) saturate(180%);
-  border-right: 1px solid var(--hairline);
   box-shadow: inset 0 1px 0 var(--specular-top);
   user-select: none;
   -webkit-user-select: none;
+  overflow: hidden;
 }
 
 .knote-sidebar-collapsed {
-  width: 0;
-  min-width: 0;
-  border-right: none;
-  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
 }
 
 /* Main reading column */
@@ -2241,46 +2284,23 @@ html:not(.is-tauri) .knote-titlebar-drag {
   margin-top: 2px;
 }
 
-/* Right Collapsible Context Rail (interruptible critically damped spring) */
+/* Right Collapsible Context Rail (sized/collapsed by react-resizable-panels) */
 .knote-context-rail {
-  width: 296px;
-  min-width: 296px;
+  width: 100%;
+  min-width: 0;
   height: 100%;
   background: var(--bg-sidebar);
   backdrop-filter: blur(26px) saturate(180%);
   -webkit-backdrop-filter: blur(26px) saturate(180%);
-  border-left: 1px solid var(--hairline);
   box-shadow: inset 0 1px 0 var(--specular-top);
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  transform: translate3d(0, 0, 0);
-  opacity: 1;
-  transition:
-    transform 320ms cubic-bezier(0.22, 1, 0.36, 1),
-    margin-right 320ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 220ms var(--ease-out);
 }
 
 .knote-context-rail[data-open="false"] {
-  margin-right: -296px;
-  transform: translate3d(100%, 0, 0);
   opacity: 0;
   pointer-events: none;
-}
-
-@media (max-width: 1080px) {
-  .knote-context-rail {
-    position: fixed;
-    top: 46px;
-    right: 0;
-    bottom: 0;
-    z-index: 900;
-    box-shadow: -12px 0 36px rgba(0, 0, 0, 0.14);
-  }
-  .knote-context-rail[data-open="false"] {
-    margin-right: 0;
-  }
 }
 
 .knote-context-header {
@@ -4146,7 +4166,306 @@ html:not(.is-tauri) .knote-titlebar-drag {
   .knote-settings-overlay,
   .knote-settings-backdrop,
   .knote-settings-card,
-  .knote-agent-proposal-card {
+  .knote-agent-proposal-card,
+  .knote-resize-handle::after {
     transition: none;
   }
+}
+
+/* ============================================================================
+ * V0.2 Phase 1: Single Obsidian Tree, Special Folders, ContextMenu & Welcome
+ * ============================================================================ */
+
+/* 0ms instant sidebar filter capsule */
+.knote-sidebar-filter-wrap {
+  padding: 2px 10px 8px;
+}
+
+.knote-sidebar-filter {
+  display: grid;
+  grid-template-columns: 1fr 1.25fr;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--bg-active-neutral);
+  border: 1px solid var(--hairline);
+}
+
+.knote-sidebar-filter-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 4px 6px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: none;
+}
+
+.knote-sidebar-filter-btn[data-active="true"] {
+  background: var(--bg-surface-elevated);
+  color: var(--text-primary);
+  font-weight: 560;
+  box-shadow: var(--shadow-pill);
+}
+
+.knote-sidebar-filter-btn:active {
+  transform: scale(0.97);
+}
+
+/* Special Folder indicators inside single file tree */
+.knote-space-indicators {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  margin-left: 4px;
+}
+
+.knote-space-star {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.knote-space-repo-count {
+  font-size: 10px;
+  font-weight: 580;
+  padding: 1px 5px;
+  border-radius: 9999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  line-height: 1.3;
+}
+
+.knote-space-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.knote-space-children {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.knote-space-row-label {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.knote-space-path-hint {
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+  line-height: 1.25;
+}
+
+/* Radix Context Menu (Apple frosted popover) */
+.knote-context-menu {
+  z-index: 2200;
+  min-width: 196px;
+  padding: 5px;
+  border-radius: 12px;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.16), 0 1px 3px rgba(0, 0, 0, 0.08);
+  backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.knote-context-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  color: var(--text-primary);
+  cursor: pointer;
+  outline: none;
+  transition: none;
+}
+
+.knote-context-menu-item[data-highlighted] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* Clean cold-start WelcomePane */
+.knote-welcome {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 36px 28px 60px;
+  background: var(--bg-canvas);
+}
+
+.knote-welcome-inner {
+  width: 100%;
+  max-width: 560px;
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+
+.knote-welcome-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+}
+
+.knote-welcome-mark {
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  background: linear-gradient(180deg, #1890ff 0%, #0066f5 100%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 6px 20px rgba(0, 122, 255, 0.24);
+  margin-bottom: 4px;
+}
+
+.knote-welcome-mark-page {
+  width: 22px;
+  height: 26px;
+  border-radius: 4px;
+  background: #ffffff;
+  display: block;
+}
+
+.knote-welcome-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 24px;
+  font-weight: 680;
+  letter-spacing: -0.025em;
+  color: var(--text-primary);
+}
+
+.knote-welcome-subtitle {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--text-secondary);
+  line-height: 1.55;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 3px;
+}
+
+.knote-welcome-inline-star {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--accent);
+  font-weight: 560;
+}
+
+.knote-welcome-actions {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.knote-welcome-recent {
+  border-radius: 16px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+  padding: 14px;
+  box-shadow: var(--shadow-card);
+}
+
+.knote-welcome-section-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 6px 10px;
+  font-size: 11.5px;
+  font-weight: 620;
+  color: var(--text-secondary);
+}
+
+.knote-welcome-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.knote-welcome-item {
+  width: 100%;
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  border-radius: 10px;
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+  transition: transform 120ms var(--ease-out);
+}
+
+.knote-welcome-item:active {
+  transform: scale(0.985);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .knote-welcome-item:hover {
+    background: var(--bg-hover);
+  }
+}
+
+.knote-welcome-item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.knote-welcome-item-name {
+  font-size: 13.5px;
+  font-weight: 540;
+}
+
+.knote-welcome-item-folder {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+
+.knote-welcome-item-time {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+}
+
+.knote-welcome-empty {
+  padding: 18px 8px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-tertiary);
 }

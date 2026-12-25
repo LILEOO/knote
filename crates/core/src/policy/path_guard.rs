@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use unicode_normalization::UnicodeNormalization;
 
@@ -34,8 +35,8 @@ pub enum AccessMode {
 #[derive(Debug, Clone)]
 pub struct PathGuard {
     vault_root: PathBuf,
-    extra_deny: Vec<PathBuf>,
-    protected: Vec<PathBuf>,
+    extra_deny: Arc<RwLock<Vec<PathBuf>>>,
+    protected: Arc<RwLock<Vec<PathBuf>>>,
 }
 
 impl PathGuard {
@@ -57,27 +58,45 @@ impl PathGuard {
             )));
         }
 
-        let normalized_extra_deny = extra_deny
-            .into_iter()
-            .map(|p| normalize_policy_path(&canonical_root, &p))
-            .collect();
+        let guard = Self {
+            vault_root: canonical_root,
+            extra_deny: Arc::new(RwLock::new(Vec::new())),
+            protected: Arc::new(RwLock::new(Vec::new())),
+        };
+        guard.update_dynamic_rules(extra_deny, protected);
+        Ok(guard)
+    }
+
+    /// Hot-reloads dynamic extra-deny and read-only protected rules without restarting Core.
+    /// Built-in `DEFAULT_HARD_DENY_NAMES` and `DEFAULT_PROTECTED_REL_PATHS` remain immutable baselines.
+    pub fn update_dynamic_rules(&self, extra_deny: Vec<PathBuf>, protected: Vec<PathBuf>) {
+        let mut normalized_extra_deny: Vec<PathBuf> = Vec::new();
+        for p in extra_deny {
+            if p.as_os_str().is_empty() {
+                continue;
+            }
+            let np = normalize_policy_path(&self.vault_root, &p);
+            if !normalized_extra_deny.contains(&np) {
+                normalized_extra_deny.push(np);
+            }
+        }
 
         let mut normalized_protected: Vec<PathBuf> = DEFAULT_PROTECTED_REL_PATHS
             .iter()
-            .map(|rel| canonical_root.join(rel))
+            .map(|rel| self.vault_root.join(rel))
             .collect();
         for p in protected {
-            let np = normalize_policy_path(&canonical_root, &p);
+            if p.as_os_str().is_empty() {
+                continue;
+            }
+            let np = normalize_policy_path(&self.vault_root, &p);
             if !normalized_protected.contains(&np) {
                 normalized_protected.push(np);
             }
         }
 
-        Ok(Self {
-            vault_root: canonical_root,
-            extra_deny: normalized_extra_deny,
-            protected: normalized_protected,
-        })
+        *self.extra_deny.write().unwrap_or_else(|e| e.into_inner()) = normalized_extra_deny;
+        *self.protected.write().unwrap_or_else(|e| e.into_inner()) = normalized_protected;
     }
 
     pub fn vault_root(&self) -> &Path {
@@ -146,7 +165,8 @@ impl PathGuard {
                 }
             }
         }
-        self.extra_deny
+        let extra = self.extra_deny.read().unwrap_or_else(|e| e.into_inner());
+        extra
             .iter()
             .any(|deny| path_starts_with_normalized(abs_path, deny))
     }
@@ -157,7 +177,8 @@ impl PathGuard {
         } else {
             self.vault_root.join(abs_path)
         };
-        self.protected
+        let protected = self.protected.read().unwrap_or_else(|e| e.into_inner());
+        protected
             .iter()
             .any(|prot| path_starts_with_normalized(&candidate, prot))
     }

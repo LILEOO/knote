@@ -14,7 +14,11 @@ use crate::policy::path_guard::{
     canonicalize_existing_ancestor, normalize_segment_key, path_starts_with_normalized,
     path_to_forward_slashes, AccessMode, OwnedComponent, PathGuard,
 };
-use crate::proposal::types::{CallerRole, ProjectBindingEntry, ProjectsFile};
+use crate::policy::walk_filter::{VaultWalkFilter, WalkPurpose};
+use crate::project::embedded_index::{EmbeddedRepoIndex, EmbeddedRepoRef};
+use crate::proposal::types::{
+    CallerRole, ProjectsFile, RepoBindingEntry, RepoKind, SpaceEntry,
+};
 use crate::server::uds::CoreEvent;
 use crate::vault::graph::MarkdownGraphEngine;
 use crate::vault::service::{atomic_write_bytes, sha256_hex, TreeEntryKind, VaultService};
@@ -23,16 +27,14 @@ pub const PROJECTS_REL_PATH: &str = ".agent-kb/projects.yaml";
 const ABSENT_SHA_SENTINEL: &str = "ABSENT";
 const MAX_REPO_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SYMLINK_DEPTH: usize = 32;
-const RESERVED_TOP_DIRS: &[&str] = &[
-    "学习",
-    "wiki",
-    "归档",
-    "notes",
-    "private",
-    "attachments",
-    ".agent-kb",
-];
 const REPO_SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".DS_Store"];
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SpaceDirStatus {
+    Ok,
+    Missing,
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -44,10 +46,30 @@ pub enum RepoStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RepoManifest {
+    pub id: String,
+    pub kind: RepoKind,
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub allow_source_egress: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub focus_paths: Vec<String>,
+    #[serde(default)]
+    pub auto_detected: bool,
+    pub repo_status: RepoStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProjectManifest {
     pub id: String,
     pub display_name: String,
     pub vault_dir: String,
+    pub dir_status: SpaceDirStatus,
+    pub sleep_enabled: bool,
+    #[serde(default)]
+    pub repos: Vec<RepoManifest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_path: Option<PathBuf>,
     #[serde(default)]
@@ -124,6 +146,19 @@ pub struct UpsertProjectBindingReq {
     pub base_sha256: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertSpaceReq {
+    #[serde(default)]
+    pub space_id: Option<String>,
+    pub vault_dir: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub sleep_enabled: Option<bool>,
+    #[serde(default)]
+    pub wiki_page: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct ProjectRegistry {
     guard: Arc<PathGuard>,
@@ -131,6 +166,7 @@ pub struct ProjectRegistry {
     vault: Arc<VaultService>,
     graph: Arc<MarkdownGraphEngine>,
     events: broadcast::Sender<CoreEvent>,
+    embedded_index: Option<Arc<EmbeddedRepoIndex>>,
 }
 
 impl ProjectRegistry {
@@ -147,41 +183,31 @@ impl ProjectRegistry {
             vault,
             graph,
             events,
+            embedded_index: None,
         }
     }
 
+    pub fn with_embedded_index(mut self, embedded_index: Arc<EmbeddedRepoIndex>) -> Self {
+        self.embedded_index = Some(embedded_index);
+        self
+    }
+
+    pub fn sync_embedded_index(&self) {
+        if let Ok(file) = self.load_projects_file() {
+            self.refresh_embedded_index(&file);
+        }
+    }
+
+    /// Returns only explicitly registered Special Folders ("沉淀空间") from `.agent-kb/projects.yaml`.
+    /// Never auto-promotes unbound top-level directories.
     pub fn list(&self) -> CoreResult<Vec<ProjectManifest>> {
         let projects_file = self.load_projects_file()?;
+        self.refresh_embedded_index(&projects_file);
         let mut manifests = BTreeMap::<String, ProjectManifest>::new();
-        let mut claimed_dirs = BTreeSet::<String>::new();
 
-        for (id, entry) in projects_file.projects {
-            let manifest = self.build_manifest(&id, Some(&entry));
-            claimed_dirs.insert(norm_dir_key(&manifest.vault_dir));
+        for (id, entry) in projects_file.spaces {
+            let manifest = self.build_manifest(&id, &entry);
             manifests.insert(id, manifest);
-        }
-
-        // Automatically surface unbound top-level project folders from the Vault
-        // (excluding reserved sections like 学习/, wiki/, 归档/, notes/, private/, Attachments/).
-        if let Ok(read_dir) = fs::read_dir(self.guard.vault_root()) {
-            for item in read_dir.flatten() {
-                let raw_path = item.path();
-                let Some(safe_path) = self.guard.resolve_for_listing(&raw_path) else {
-                    continue;
-                };
-                if !safe_path.is_dir() {
-                    continue;
-                }
-                let name = item.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') || is_reserved_top_dir(&name) {
-                    continue;
-                }
-                let key = norm_dir_key(&name);
-                if claimed_dirs.contains(&key) || manifests.contains_key(&name) {
-                    continue;
-                }
-                manifests.insert(name.clone(), self.build_manifest(&name, None));
-            }
         }
 
         Ok(manifests.into_values().collect())
@@ -195,37 +221,243 @@ impl ProjectRegistry {
         let target_key = norm_dir_key(clean);
         let projects_file = self.load_projects_file()?;
 
-        // Resolve only the requested project without scanning or running git on siblings.
         if let Some((found_id, entry)) = projects_file
-            .projects
+            .spaces
             .iter()
             .find(|(k, _)| k.as_str() == clean || norm_dir_key(k) == target_key)
         {
-            return Ok(self.build_manifest(found_id, Some(entry)));
+            return Ok(self.build_manifest(found_id, entry));
         }
 
-        // Check direct non-reserved top-level Vault folder matching `clean`.
-        let vault_root = self.guard.vault_root();
-        if let Ok(read_dir) = fs::read_dir(vault_root) {
-            for item in read_dir.flatten() {
-                let name = item.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') || is_reserved_top_dir(&name) {
-                    continue;
+        Err(CoreError::NotFound(format!("space not found: {clean}")))
+    }
+
+    /// Resolves the owning Special Folder for any Vault-relative path using longest-prefix
+    /// matching (NFC + lowercase segment boundary aware). Missing spaces are ignored.
+    pub fn space_for_path(&self, rel: &str) -> CoreResult<Option<ProjectManifest>> {
+        let target_key = norm_rel_dir_key(rel);
+        if target_key.is_empty() {
+            return Ok(None);
+        }
+
+        let matched = self
+            .list()?
+            .into_iter()
+            .filter(|m| m.dir_status == SpaceDirStatus::Ok)
+            .filter_map(|m| {
+                let dir_key = norm_rel_dir_key(&m.vault_dir);
+                if dir_key.is_empty() {
+                    return None;
                 }
-                if name != clean && norm_dir_key(&name) != target_key {
-                    continue;
-                }
-                let raw_path = item.path();
-                let Some(safe_path) = self.guard.resolve_for_listing(&raw_path) else {
-                    continue;
-                };
-                if safe_path.is_dir() {
-                    return Ok(self.build_manifest(&name, None));
-                }
+                let is_match = target_key == dir_key
+                    || target_key
+                        .strip_prefix(&dir_key)
+                        .is_some_and(|rest| rest.starts_with('/'));
+                is_match.then(|| (dir_key.len(), m))
+            })
+            .max_by_key(|(len, _)| *len)
+            .map(|(_, m)| m);
+
+        Ok(matched)
+    }
+
+    /// Registers or updates an explicit Special Folder ("沉淀空间") in `.agent-kb/projects.yaml` (V2).
+    /// Strictly restricted to `CallerRole::HumanUI`.
+    pub fn upsert_space(
+        &self,
+        caller: CallerRole,
+        req: UpsertSpaceReq,
+    ) -> CoreResult<ProjectManifest> {
+        if caller != CallerRole::HumanUI {
+            return Err(CoreError::AccessDenied(format!(
+                "caller '{:?}' is not permitted to invoke 'space.upsert' (HumanUI required)",
+                caller
+            )));
+        }
+
+        let clean_dir = req
+            .vault_dir
+            .trim()
+            .replace('\\', "/")
+            .trim_matches('/')
+            .to_string();
+        if clean_dir.is_empty() || clean_dir == "." {
+            return Err(CoreError::InvalidInput(
+                "vault_dir must not be empty".into(),
+            ));
+        }
+        if let Some(first_seg) = clean_dir.split('/').find(|s| !s.is_empty()) {
+            if normalize_segment_key(first_seg) == ".agent-kb" {
+                return Err(CoreError::AccessDenied(
+                    "cannot register '.agent-kb' as a special folder".into(),
+                ));
             }
         }
 
-        Err(CoreError::NotFound(format!("project not found: {clean}")))
+        let abs_dir = self
+            .guard
+            .resolve_vault_path(&clean_dir, AccessMode::List)?;
+        if !abs_dir.exists() {
+            return Err(CoreError::NotFound(format!(
+                "vault directory does not exist: {clean_dir}"
+            )));
+        }
+        if !abs_dir.is_dir() {
+            return Err(CoreError::InvalidInput(format!(
+                "vault path is not a directory: {clean_dir}"
+            )));
+        }
+
+        if let Some(ref wp) = req.wiki_page {
+            let trimmed = wp.trim();
+            if !trimmed.is_empty() {
+                let _ = self.guard.resolve_vault_path(trimmed, AccessMode::Read)?;
+            }
+        }
+
+        let dir_key = norm_rel_dir_key(&clean_dir);
+        let resolved_id = req
+            .space_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| clean_dir.replace('/', "-"));
+
+        let projects_abs = self
+            .guard
+            .resolve_vault_path(PROJECTS_REL_PATH, AccessMode::WriteHuman)?;
+
+        let updated_file = {
+            let _lock = self.vault.lock_write()?;
+            let existing = match fs::read(&projects_abs) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(CoreError::Io(e)),
+            };
+
+            let mut doc = parse_projects_yaml(&existing)?;
+            doc.version = 2;
+
+            // Enforce APFS NFC/NFD deduplication across distinct space IDs.
+            for (other_id, other_entry) in &doc.spaces {
+                if other_id != &resolved_id && norm_rel_dir_key(&other_entry.vault_dir) == dir_key {
+                    return Err(CoreError::Conflict(format!(
+                        "directory '{clean_dir}' is already registered under space '{other_id}'"
+                    )));
+                }
+            }
+
+            let prev = doc.spaces.get(&resolved_id).cloned();
+            let display_name = match req.display_name.as_deref() {
+                Some(raw) => {
+                    let t = raw.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                }
+                None => prev.as_ref().and_then(|p| p.display_name.clone()),
+            };
+            let wiki_page = match req.wiki_page.as_deref() {
+                Some(raw) => {
+                    let t = raw.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                }
+                None => prev.as_ref().and_then(|p| p.wiki_page.clone()),
+            };
+            let sleep_enabled = req
+                .sleep_enabled
+                .or_else(|| prev.as_ref().map(|p| p.sleep_enabled))
+                .unwrap_or(true);
+
+            doc.spaces.insert(
+                resolved_id.clone(),
+                SpaceEntry {
+                    vault_dir: clean_dir,
+                    display_name,
+                    sleep_enabled,
+                    wiki_page,
+                    repos: prev.as_ref().map(|p| p.repos.clone()).unwrap_or_default(),
+                    ignored_embedded_repos: prev
+                        .as_ref()
+                        .map(|p| p.ignored_embedded_repos.clone())
+                        .unwrap_or_default(),
+                },
+            );
+
+            let yaml = serde_yaml::to_string(&doc).map_err(|e| {
+                CoreError::Internal(format!("failed to serialize projects.yaml: {e}"))
+            })?;
+            let parent = projects_abs
+                .parent()
+                .ok_or_else(|| CoreError::InvalidInput("projects.yaml has no parent dir".into()))?;
+            if !parent.exists() {
+                fs::create_dir_all(parent)?;
+            }
+            atomic_write_bytes(parent, &projects_abs, yaml.as_bytes())?;
+            doc
+        };
+
+        self.refresh_embedded_index(&updated_file);
+        let _ = self.events.send(CoreEvent::VaultChanged);
+        self.get(&resolved_id)
+    }
+
+    /// Removes a Special Folder registration from `.agent-kb/projects.yaml`.
+    /// Does NOT delete any files or folders on disk. Strictly `CallerRole::HumanUI`.
+    pub fn remove_space(&self, caller: CallerRole, space_id: &str) -> CoreResult<()> {
+        if caller != CallerRole::HumanUI {
+            return Err(CoreError::AccessDenied(format!(
+                "caller '{:?}' is not permitted to invoke 'space.remove' (HumanUI required)",
+                caller
+            )));
+        }
+
+        let clean = space_id.trim();
+        if clean.is_empty() {
+            return Err(CoreError::InvalidInput("space_id must not be empty".into()));
+        }
+        let target_key = norm_dir_key(clean);
+
+        let projects_abs = self
+            .guard
+            .resolve_vault_path(PROJECTS_REL_PATH, AccessMode::WriteHuman)?;
+
+        let updated_file = {
+            let _lock = self.vault.lock_write()?;
+            let existing = match fs::read(&projects_abs) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(CoreError::NotFound(format!("space not found: {clean}")));
+                }
+                Err(e) => return Err(CoreError::Io(e)),
+            };
+
+            let mut doc = parse_projects_yaml(&existing)?;
+            doc.version = 2;
+            let found_key = doc
+                .spaces
+                .keys()
+                .find(|k| k.as_str() == clean || norm_dir_key(k) == target_key)
+                .cloned()
+                .ok_or_else(|| CoreError::NotFound(format!("space not found: {clean}")))?;
+
+            doc.spaces.remove(&found_key);
+
+            let yaml = serde_yaml::to_string(&doc).map_err(|e| {
+                CoreError::Internal(format!("failed to serialize projects.yaml: {e}"))
+            })?;
+            let parent = projects_abs
+                .parent()
+                .ok_or_else(|| CoreError::InvalidInput("projects.yaml has no parent dir".into()))?;
+            if !parent.exists() {
+                fs::create_dir_all(parent)?;
+            }
+            atomic_write_bytes(parent, &projects_abs, yaml.as_bytes())?;
+            doc
+        };
+
+        self.refresh_embedded_index(&updated_file);
+        let _ = self.events.send(CoreEvent::VaultChanged);
+        Ok(())
     }
 
     /// Writes or updates a project binding directly in `.agent-kb/projects.yaml`.
@@ -335,6 +567,7 @@ impl ProjectRegistry {
         }
 
         let _ = self.graph.index_file(&rel);
+        self.sync_embedded_index();
         let _ = self.events.send(CoreEvent::VaultChanged);
         self.get(clean_id)
     }
@@ -590,23 +823,51 @@ impl ProjectRegistry {
         }
     }
 
-    fn build_manifest(&self, id: &str, entry: Option<&ProjectBindingEntry>) -> ProjectManifest {
+    fn refresh_embedded_index(&self, file: &ProjectsFile) {
+        let Some(ref idx) = self.embedded_index else {
+            return;
+        };
+        let mut refs = Vec::new();
+        for (space_id, entry) in &file.spaces {
+            for repo in &entry.repos {
+                if repo.kind == RepoKind::Embedded {
+                    refs.push(EmbeddedRepoRef {
+                        space_id: space_id.clone(),
+                        repo_id: repo.id.clone(),
+                        root_rel: path_to_forward_slashes(&repo.path),
+                        allow_source_egress: repo.allow_source_egress,
+                    });
+                }
+            }
+        }
+        idx.replace_entries(refs);
+    }
+
+    fn build_manifest(&self, id: &str, entry: &SpaceEntry) -> ProjectManifest {
         let display_name = entry
-            .and_then(|e| e.display_name.as_deref())
+            .display_name
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(id)
+            .unwrap_or_else(|| {
+                entry
+                    .vault_dir
+                    .rsplit('/')
+                    .find(|s| !s.is_empty())
+                    .unwrap_or(id)
+            })
             .to_string();
 
-        let vault_dir = entry
-            .and_then(|e| e.vault_dir.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(id)
-            .to_string();
+        let vault_dir = entry.vault_dir.trim().to_string();
+
+        let dir_status = match self.guard.resolve_vault_path(&vault_dir, AccessMode::List) {
+            Ok(abs) if abs.is_dir() => SpaceDirStatus::Ok,
+            _ => SpaceDirStatus::Missing,
+        };
 
         let wiki_page = entry
-            .and_then(|e| e.wiki_page.as_deref())
+            .wiki_page
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
@@ -617,13 +878,39 @@ impl ProjectRegistry {
             .map(|p| p.is_file())
             .unwrap_or(false);
 
-        let (docs, audio_files) = self.scan_project_vault_dir(&vault_dir);
+        let (docs, audio_files) = if dir_status == SpaceDirStatus::Ok {
+            self.scan_project_vault_dir(&vault_dir)
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
-        let (repo_path, allow_source_egress, repo_status) = match entry {
-            Some(e) => (
-                Some(e.repo_path.clone()),
-                e.allow_source_egress,
-                inspect_repo_status(&e.repo_path),
+        let repos: Vec<RepoManifest> = entry
+            .repos
+            .iter()
+            .map(|r| {
+                let abs_repo_path = if r.kind == RepoKind::Embedded && r.path.is_relative() {
+                    self.guard.vault_root().join(&r.path)
+                } else {
+                    r.path.clone()
+                };
+                RepoManifest {
+                    id: r.id.clone(),
+                    kind: r.kind,
+                    path: r.path.clone(),
+                    label: r.label.clone(),
+                    allow_source_egress: r.allow_source_egress,
+                    focus_paths: r.focus_paths.clone(),
+                    auto_detected: false,
+                    repo_status: inspect_repo_status(&abs_repo_path),
+                }
+            })
+            .collect();
+
+        let (repo_path, allow_source_egress, repo_status) = match repos.first() {
+            Some(first) => (
+                Some(first.path.clone()),
+                first.allow_source_egress,
+                first.repo_status,
             ),
             None => (None, false, RepoStatus::Unbound),
         };
@@ -632,6 +919,9 @@ impl ProjectRegistry {
             id: id.to_string(),
             display_name,
             vault_dir,
+            dir_status,
+            sleep_enabled: entry.sleep_enabled,
+            repos,
             repo_path,
             allow_source_egress,
             repo_status,
@@ -677,14 +967,19 @@ impl ProjectRegistry {
         };
         for item in rd.flatten() {
             let name = item.file_name().to_string_lossy().into_owned();
-            if name == ".DS_Store" || name.starts_with(".knote.tmp.") {
-                continue;
-            }
             let raw = item.path();
             let Ok(smeta) = fs::symlink_metadata(&raw) else {
                 continue;
             };
             let is_symlink = smeta.file_type().is_symlink();
+            if VaultWalkFilter::should_skip_entry(
+                &name,
+                smeta.file_type().is_dir(),
+                WalkPurpose::IndexAndSleep,
+                false,
+            ) {
+                continue;
+            }
             let Some(safe) = self.guard.resolve_for_listing(&raw) else {
                 continue;
             };
@@ -694,8 +989,22 @@ impl ProjectRegistry {
             let Ok(rel) = self.guard.relative_path(&raw) else {
                 continue;
             };
+            if self
+                .embedded_index
+                .as_ref()
+                .is_some_and(|idx| idx.is_embedded_repo_path(&rel))
+            {
+                continue;
+            }
             if meta.is_dir() {
-                if !is_symlink {
+                if !is_symlink
+                    && !VaultWalkFilter::should_skip_entry(
+                        &name,
+                        true,
+                        WalkPurpose::IndexAndSleep,
+                        false,
+                    )
+                {
                     self.walk_project_dir(&safe, visited, docs, audio_files);
                 }
             } else if meta.is_file() {
@@ -787,7 +1096,8 @@ pub(crate) fn merge_projects_yaml_with_metadata(
     }
 
     let mut doc = parse_projects_yaml(existing)?;
-    let prev = doc.projects.get(clean_id).cloned();
+    doc.version = 2;
+    let prev = doc.spaces.get(clean_id).cloned();
 
     let clean_opt = |opt: Option<&str>, fallback: Option<String>| -> Option<String> {
         match opt {
@@ -799,14 +1109,45 @@ pub(crate) fn merge_projects_yaml_with_metadata(
         }
     };
 
-    doc.projects.insert(
+    let vault_dir = clean_opt(
+        vault_dir,
+        prev.as_ref().map(|p| p.vault_dir.clone()),
+    )
+    .unwrap_or_else(|| clean_id.to_string());
+
+    let mut repos = prev.as_ref().map(|p| p.repos.clone()).unwrap_or_default();
+    if let Some(slot) = repos.iter_mut().find(|r| r.kind == RepoKind::External) {
+        slot.path = repo_path.to_path_buf();
+        slot.allow_source_egress = allow_source_egress;
+    } else {
+        repos.insert(
+            0,
+            RepoBindingEntry {
+                id: "default".to_string(),
+                kind: RepoKind::External,
+                path: repo_path.to_path_buf(),
+                label: None,
+                allow_source_egress,
+                focus_paths: Vec::new(),
+            },
+        );
+    }
+
+    doc.spaces.insert(
         clean_id.to_string(),
-        ProjectBindingEntry {
-            repo_path: repo_path.to_path_buf(),
-            allow_source_egress,
-            display_name: clean_opt(display_name, prev.as_ref().and_then(|p| p.display_name.clone())),
-            vault_dir: clean_opt(vault_dir, prev.as_ref().and_then(|p| p.vault_dir.clone())),
+        SpaceEntry {
+            vault_dir,
+            display_name: clean_opt(
+                display_name,
+                prev.as_ref().and_then(|p| p.display_name.clone()),
+            ),
+            sleep_enabled: prev.as_ref().map(|p| p.sleep_enabled).unwrap_or(true),
             wiki_page: clean_opt(wiki_page, prev.as_ref().and_then(|p| p.wiki_page.clone())),
+            repos,
+            ignored_embedded_repos: prev
+                .as_ref()
+                .map(|p| p.ignored_embedded_repos.clone())
+                .unwrap_or_default(),
         },
     );
 
@@ -1040,13 +1381,17 @@ fn should_skip_repo_entry(name: &str) -> bool {
         .any(|skip| key == normalize_segment_key(skip))
 }
 
-fn is_reserved_top_dir(name: &str) -> bool {
-    let key = norm_dir_key(name);
-    RESERVED_TOP_DIRS.iter().any(|r| key == norm_dir_key(r))
-}
-
 fn norm_dir_key(s: &str) -> String {
     s.trim().nfc().flat_map(char::to_lowercase).collect()
+}
+
+fn norm_rel_dir_key(s: &str) -> String {
+    s.replace('\\', "/")
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .map(normalize_segment_key)
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn parse_git_log_stat(raw: &str) -> Vec<GitCommitSummary> {

@@ -43,16 +43,20 @@ pub use capture::asr::{CaptureJob, CaptureJobStatus};
 pub use error::{CoreError, CoreErrorPayload, CoreResult};
 pub use policy::egress::{EgressContext, EgressDecision, EgressPolicy, RepoReadKind};
 pub use policy::path_guard::{parse_env_path_list, AccessMode, PathGuard};
+pub use policy::settings::{VaultSettings, VaultSettingsService, SETTINGS_REL_PATH};
+pub use policy::walk_filter::{VaultWalkFilter, WalkPurpose, HEAVY_BUILD_DIRS};
+pub use project::embedded_index::{EmbeddedRepoIndex, EmbeddedRepoRef};
 pub use project::glossary::{GlossaryService, GLOSSARY_REL_PATH};
 pub use project::registry::{
-    GitCommitSummary, GitSummary, ProjectManifest, ProjectRegistry, RepoFileContent, RepoStatus,
-    RepoTreeEntry, UpsertProjectBindingReq, PROJECTS_REL_PATH,
+    GitCommitSummary, GitSummary, ProjectManifest, ProjectRegistry, RepoFileContent, RepoManifest,
+    RepoStatus, RepoTreeEntry, SpaceDirStatus, UpsertProjectBindingReq, UpsertSpaceReq,
+    PROJECTS_REL_PATH,
 };
 pub use proposal::service::ProposalService;
 pub use proposal::types::{
     ApproveResult, CallerRole, CreateProposalReq, EditFileOp, GlossaryEntry, GlossaryFile,
     GlossaryPatch, ProjectBindingEntry, ProjectsFile, Proposal, ProposalOp, ProposalStatus,
-    ProposalWarning, SourceRef,
+    ProposalWarning, RepoBindingEntry, RepoKind, SourceRef, SpaceEntry,
 };
 pub use secrets::keychain::{KeychainSecretStore, MemorySecretStore, SecretStore};
 pub use server::uds::{
@@ -70,6 +74,8 @@ pub use vault::service::{
 #[derive(Clone)]
 pub struct CoreApp {
     guard: Arc<PathGuard>,
+    settings: Arc<VaultSettingsService>,
+    embedded_index: Arc<EmbeddedRepoIndex>,
     egress: Arc<EgressPolicy>,
     vault: Arc<VaultService>,
     graph: Arc<MarkdownGraphEngine>,
@@ -148,21 +154,40 @@ impl CoreApp {
         runtime_dir: PathBuf,
         secrets: Arc<dyn SecretStore>,
     ) -> CoreResult<Self> {
-        let guard = Arc::new(PathGuard::new(vault_root, extra_deny, protected)?);
-        let egress = Arc::new(EgressPolicy::new(Arc::clone(&guard)));
+        let guard = Arc::new(PathGuard::new(vault_root, extra_deny.clone(), protected.clone())?);
         let (events, _) = broadcast::channel(256);
-        let vault = Arc::new(VaultService::new(Arc::clone(&guard)).with_events(events.clone()));
+        let settings = Arc::new(
+            VaultSettingsService::new(Arc::clone(&guard), extra_deny, protected)?
+                .with_events(events.clone()),
+        );
+        let embedded_index = Arc::new(EmbeddedRepoIndex::new());
+        let egress = Arc::new(EgressPolicy::new(Arc::clone(&guard)));
+        let vault = Arc::new(
+            VaultService::new(Arc::clone(&guard))
+                .with_events(events.clone())
+                .with_settings(Arc::clone(&settings)),
+        );
         let graph = match shadow_db_path {
-            Some(db_path) => Arc::new(MarkdownGraphEngine::open(db_path, Arc::clone(&guard))?),
-            None => Arc::new(MarkdownGraphEngine::open_in_memory(Arc::clone(&guard))?),
+            Some(db_path) => Arc::new(
+                MarkdownGraphEngine::open(db_path, Arc::clone(&guard))?
+                    .with_embedded_index(Arc::clone(&embedded_index)),
+            ),
+            None => Arc::new(
+                MarkdownGraphEngine::open_in_memory(Arc::clone(&guard))?
+                    .with_embedded_index(Arc::clone(&embedded_index)),
+            ),
         };
-        let projects = Arc::new(ProjectRegistry::new(
-            Arc::clone(&guard),
-            Arc::clone(&egress),
-            Arc::clone(&vault),
-            Arc::clone(&graph),
-            events.clone(),
-        ));
+        let projects = Arc::new(
+            ProjectRegistry::new(
+                Arc::clone(&guard),
+                Arc::clone(&egress),
+                Arc::clone(&vault),
+                Arc::clone(&graph),
+                events.clone(),
+            )
+            .with_embedded_index(Arc::clone(&embedded_index)),
+        );
+        projects.sync_embedded_index();
         let glossary = Arc::new(GlossaryService::new(Arc::clone(&guard)));
         let proposals_dir = shadow_db_path.map(|_| runtime_dir.join("proposals"));
         let proposals = Arc::new(ProposalService::new(
@@ -228,6 +253,8 @@ impl CoreApp {
         let _ = sleep_slot.set(Arc::downgrade(&sleep));
         Ok(Self {
             guard,
+            settings,
+            embedded_index,
             egress,
             vault,
             graph,
@@ -245,6 +272,14 @@ impl CoreApp {
 
     pub fn guard(&self) -> &Arc<PathGuard> {
         &self.guard
+    }
+
+    pub fn settings(&self) -> &Arc<VaultSettingsService> {
+        &self.settings
+    }
+
+    pub fn embedded_index(&self) -> &Arc<EmbeddedRepoIndex> {
+        &self.embedded_index
     }
 
     pub fn egress(&self) -> &Arc<EgressPolicy> {

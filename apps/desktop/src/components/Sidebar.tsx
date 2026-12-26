@@ -672,6 +672,7 @@ export function Sidebar({
   const dropTargetRef = useRef<string | null>(null);
   const dropSurfaceRef = useRef<'vault-row' | 'nav' | 'dir' | null>(null);
   const suppressClickRef = useRef<boolean>(false);
+  const clearSuppressCleanupRef = useRef<(() => void) | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const onMoveEntryRef = useRef(onMoveEntry);
   onMoveEntryRef.current = onMoveEntry;
@@ -682,6 +683,8 @@ export function Sidebar({
     return () => {
       dragCleanupRef.current?.();
       dragCleanupRef.current = null;
+      clearSuppressCleanupRef.current?.();
+      clearSuppressCleanupRef.current = null;
     };
   }, []);
 
@@ -689,11 +692,13 @@ export function Sidebar({
 
   const handleStartPointerDrag = useCallback(
     (entry: TreeEntry, e: React.PointerEvent) => {
-      if (e.button !== 0 || renamingPath !== null || vaultMenuOpen) return;
+      if (e.button !== 0 || e.ctrlKey || renamingPath !== null || vaultMenuOpen) return;
       const targetEl = e.target as HTMLElement | null;
       if (targetEl?.closest('input, button, select, textarea')) return;
 
       dragCleanupRef.current?.();
+      clearSuppressCleanupRef.current?.();
+      clearSuppressCleanupRef.current = null;
       suppressClickRef.current = false;
 
       const initial = {
@@ -708,11 +713,12 @@ export function Sidebar({
       dropTargetRef.current = null;
       const prevUserSelect = document.body.style.userSelect;
 
-      const teardown = (commit: boolean) => {
+      const teardown = (commit: boolean, viaPointerUp: boolean) => {
         window.removeEventListener('pointermove', onPointerMove);
         window.removeEventListener('pointerup', onPointerUp);
         window.removeEventListener('pointercancel', onPointerCancel);
         window.removeEventListener('keydown', onKeyDown);
+        window.removeEventListener('blur', onWindowBlur);
         dragCleanupRef.current = null;
         document.body.style.userSelect = prevUserSelect;
 
@@ -727,9 +733,28 @@ export function Sidebar({
 
         if (cur?.active) {
           suppressClickRef.current = true;
-          window.setTimeout(() => {
-            suppressClickRef.current = false;
-          }, 0);
+          clearSuppressCleanupRef.current?.();
+          if (viaPointerUp) {
+            const timer = window.setTimeout(() => {
+              suppressClickRef.current = false;
+              clearSuppressCleanupRef.current = null;
+            }, 0);
+            clearSuppressCleanupRef.current = () => window.clearTimeout(timer);
+          } else {
+            // Aborted via Escape / blur / pointercancel while button may still be pressed:
+            // keep click suppressed until after the upcoming pointerup completes.
+            const onLateRelease = () => {
+              const timer = window.setTimeout(() => {
+                suppressClickRef.current = false;
+                clearSuppressCleanupRef.current = null;
+              }, 0);
+              clearSuppressCleanupRef.current = () => window.clearTimeout(timer);
+            };
+            window.addEventListener('pointerup', onLateRelease, { once: true });
+            clearSuppressCleanupRef.current = () => {
+              window.removeEventListener('pointerup', onLateRelease);
+            };
+          }
           if (commit && target !== null && canDropIntoDir(cur.entry.path, target)) {
             onMoveEntryRef.current(cur.entry.path, target);
           }
@@ -757,8 +782,15 @@ export function Sidebar({
           rawSurface === 'vault-row' || rawSurface === 'nav' || rawSurface === 'dir'
             ? rawSurface
             : null;
+        const isNavBlank =
+          candidateSurface !== 'nav' ||
+          hit === navRef.current ||
+          Boolean(hit?.classList.contains('knote-nav-section-body')) ||
+          Boolean(hit?.classList.contains('knote-sidebar-empty'));
         const isValidTarget =
-          candidate !== null && canDropIntoDir(cur.entry.path, candidate);
+          isNavBlank &&
+          candidate !== null &&
+          canDropIntoDir(cur.entry.path, candidate);
         const nextTarget = isValidTarget ? candidate : null;
         const nextSurface = isValidTarget ? candidateSurface : null;
         if (dropTargetRef.current !== nextTarget || dropSurfaceRef.current !== nextSurface) {
@@ -781,12 +813,13 @@ export function Sidebar({
         }
       };
 
-      const onPointerUp = () => teardown(true);
-      const onPointerCancel = () => teardown(false);
+      const onPointerUp = () => teardown(true, true);
+      const onPointerCancel = () => teardown(false, false);
+      const onWindowBlur = () => teardown(false, false);
       const onKeyDown = (ev: KeyboardEvent) => {
         if (ev.key === 'Escape') {
           ev.preventDefault();
-          teardown(false);
+          teardown(false, false);
         }
       };
 
@@ -794,7 +827,8 @@ export function Sidebar({
       window.addEventListener('pointerup', onPointerUp);
       window.addEventListener('pointercancel', onPointerCancel);
       window.addEventListener('keydown', onKeyDown);
-      dragCleanupRef.current = () => teardown(false);
+      window.addEventListener('blur', onWindowBlur);
+      dragCleanupRef.current = () => teardown(false, false);
     },
     [renamingPath, vaultMenuOpen],
   );

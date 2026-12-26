@@ -69,6 +69,8 @@ export function FileActionDialog({
   const [selectedMoveDir, setSelectedMoveDir] = useState('');
   const inputRef = useRef<HTMLInputElement | null>(null);
   const moveSelectRef = useRef<HTMLSelectElement | null>(null);
+  const entriesRef = useRef(entries);
+  entriesRef.current = entries;
 
   const rootLabel = `${vaultName || 'Vault'}（根目录）`;
 
@@ -104,7 +106,7 @@ export function FileActionDialog({
       setName('');
       setSelectedParentDir(dialog.parentDir);
     } else if (dialog.kind === 'move_entry') {
-      const targets = collectMoveTargetDirs(entries, dialog.entry.path);
+      const targets = collectMoveTargetDirs(entriesRef.current, dialog.entry.path);
       setSelectedMoveDir(targets.includes('') ? '' : (targets[0] ?? ''));
       requestAnimationFrame(() => {
         moveSelectRef.current?.focus();
@@ -125,7 +127,15 @@ export function FileActionDialog({
         }
       });
     }
-  }, [dialog, entries]);
+  }, [dialog]);
+
+  useEffect(() => {
+    if (dialog?.kind !== 'move_entry') return;
+    setSelectedMoveDir((prev) => {
+      if (moveTargets.includes(prev)) return prev;
+      return moveTargets.includes('') ? '' : (moveTargets[0] ?? '');
+    });
+  }, [dialog?.kind, moveTargets]);
 
   if (!dialog) return null;
 

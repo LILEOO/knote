@@ -1234,18 +1234,76 @@ test.describe('V0.2 Obsidian Workbench Tracer Bullet', () => {
     await expect(page.getByTestId('tree-item-2026网站复刻交接/戴文相关研究')).toHaveCount(0);
 
     // Switch target directory inside dialog to create a subfolder inside 2026网站复刻交接/
+    // Also verify background vault_changed refresh does NOT wipe user input or reset directory selection
     await page.getByTestId('new-folder-btn').click();
     await page.getByTestId('file-dialog-parent-select').selectOption('2026网站复刻交接');
     await page.getByTestId('file-dialog-input').fill('子调研');
+    fs.writeFileSync(
+      path.join(vaultDir, '2026网站复刻交接/外部触发同步.md'),
+      '# 外部同步\n',
+    );
+    await page.waitForTimeout(700);
+    await expect(page.getByTestId('file-dialog-input')).toHaveValue('子调研');
+    await expect(page.getByTestId('file-dialog-parent-select')).toHaveValue('2026网站复刻交接');
     await page.getByTestId('file-dialog-submit').click();
     await expect(page.getByTestId('tree-item-2026网站复刻交接/子调研')).toBeVisible();
 
-    // 3. Pointer-Event drag: pressing Escape mid-drag aborts cleanly without moving
+    // 3. Pointer-Event drag edge cases:
+    // (a) Ctrl+Click + move (macOS secondary click) must NOT start drag
     const nestedDirRow = page.getByTestId('tree-item-2026网站复刻交接/子调研');
     const rootDropzone = page.getByTestId('vault-root-dropzone');
     const srcBox = (await nestedDirRow.boundingBox())!;
     const rootBox = (await rootDropzone.boundingBox())!;
+    await page.keyboard.down('Control');
+    await page.mouse.move(srcBox.x + srcBox.width / 2, srcBox.y + srcBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(srcBox.x + srcBox.width / 2 + 20, srcBox.y + srcBox.height / 2, {
+      steps: 4,
+    });
+    await expect(page.getByTestId('tree-drag-ghost')).toHaveCount(0);
+    await page.mouse.up();
+    await page.keyboard.up('Control');
+    // Dismiss context menu if macOS Chromium opened it on Ctrl+Click
+    await page.keyboard.press('Escape');
 
+    // (b) Dragging over a file row or 术语纠偏表 must NOT fall through to <nav> Vault-root drop
+    const fileRowBox = (await page
+      .getByTestId('tree-item-2026网站复刻交接/焦点笔记.md')
+      .boundingBox())!;
+    const glossaryBox = (await page.getByTestId('open-glossary-btn').boundingBox())!;
+    await page.mouse.move(srcBox.x + srcBox.width / 2, srcBox.y + srcBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(fileRowBox.x + fileRowBox.width / 2, fileRowBox.y + fileRowBox.height / 2, {
+      steps: 6,
+    });
+    await expect(page.getByTestId('tree-drag-ghost')).toBeVisible();
+    // Vault row must keep identical height (no vertical layout shift) when showing root drop hint
+    const dragRootBox = (await rootDropzone.boundingBox())!;
+    expect(Math.abs(dragRootBox.height - rootBox.height)).toBeLessThanOrEqual(0.5);
+    await expect(page.getByTestId('vault-tree')).not.toHaveAttribute('data-drop-target', 'true');
+    await page.mouse.move(glossaryBox.x + glossaryBox.width / 2, glossaryBox.y + glossaryBox.height / 2, {
+      steps: 6,
+    });
+    await expect(page.getByTestId('vault-tree')).not.toHaveAttribute('data-drop-target', 'true');
+    await page.mouse.up();
+    await expect(page.getByTestId('tree-item-2026网站复刻交接/子调研')).toBeVisible();
+    await expect(page.getByTestId('tree-item-子调研')).toHaveCount(0);
+
+    // (c) Pressing Escape mid-drag and releasing 150ms later ON THE SAME ROW must NOT toggle folder
+    const parentFolderRow = page.getByTestId('tree-item-2026网站复刻交接');
+    const parentBox = (await parentFolderRow.boundingBox())!;
+    await page.mouse.move(parentBox.x + 40, parentBox.y + parentBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(parentBox.x + 65, parentBox.y + parentBox.height / 2, { steps: 5 });
+    await expect(page.getByTestId('tree-drag-ghost')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+    await page.mouse.up();
+    await expect(page.getByTestId('tree-drag-ghost')).toHaveCount(0);
+    // Folder must remain expanded (child still visible)
+    await expect(page.getByTestId('tree-item-2026网站复刻交接/子调研')).toBeVisible();
+
+    // (d) Window blur mid-drag must abort drag cleanly (no stuck ghost)
     await page.mouse.move(srcBox.x + srcBox.width / 2, srcBox.y + srcBox.height / 2);
     await page.mouse.down();
     await page.mouse.move(rootBox.x + rootBox.width / 2, rootBox.y + rootBox.height / 2, {
@@ -1253,7 +1311,7 @@ test.describe('V0.2 Obsidian Workbench Tracer Bullet', () => {
     });
     await expect(page.getByTestId('tree-drag-ghost')).toBeVisible();
     await expect(rootDropzone).toHaveAttribute('data-drop-target', 'true');
-    await page.keyboard.press('Escape');
+    await page.evaluate(() => window.dispatchEvent(new Event('blur')));
     await page.mouse.up();
     await expect(page.getByTestId('tree-drag-ghost')).toHaveCount(0);
     await expect(page.getByTestId('tree-item-2026网站复刻交接/子调研')).toBeVisible();

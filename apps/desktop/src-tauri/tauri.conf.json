@@ -32,6 +32,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": ["app", "dmg"],
     "externalBin": ["binaries/knote-audio-capture"],
     "macOS": {
@@ -45,5 +46,13 @@
       "icons/icon.icns",
       "icons/icon.png"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDhEQThBQUQyQzU2ODgyQUYKUldTdmdtakYwcXFvalY3SWxRRW4zcm8rcDZnQTZMTmU3KzgrQ2IrRldSeUIyZEJ2Z0dDVTVQQWoK",
+      "endpoints": [
+        "https://github.com/LILEOO/knote/releases/latest/download/latest.json"
+      ]
+    }
   }
 }

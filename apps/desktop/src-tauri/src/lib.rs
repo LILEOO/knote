@@ -63,6 +63,20 @@ fn core_health(state: State<'_, AppState>) -> HealthInfo {
 }
 
 #[tauri::command]
+fn app_prepare_relaunch(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), CoreErrorPayload> {
+    if state.host.active_app().capture().recording_status().state != RecordingState::Idle {
+        return Err(
+            CoreError::Conflict("录音进行中，请先停止录音后再重启更新".to_string()).to_payload(),
+        );
+    }
+    shutdown_runtime(&app);
+    Ok(())
+}
+
+#[tauri::command]
 fn vault_list_tree(
     state: State<'_, AppState>,
     dir: Option<String>,
@@ -1187,6 +1201,8 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(state)
         .setup(move |app| {
             #[cfg(target_os = "macos")]
@@ -1314,6 +1330,7 @@ pub fn run() {
             settings_app_update,
             app_switch_vault,
             app_pick_vault_folder,
+            app_prepare_relaunch,
             agent_list_sessions,
             agent_get_session,
             agent_chat_turn

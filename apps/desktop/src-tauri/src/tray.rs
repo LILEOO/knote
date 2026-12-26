@@ -3,10 +3,11 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use knote_core::RecordingState;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 
 const TRAY_ID: &str = "knote-tray";
 const MENU_OPEN: &str = "open_main";
+const MENU_CHECK_UPDATE: &str = "check_update";
 const MENU_STOP_RECORDING: &str = "stop_recording";
 const MENU_QUIT: &str = "quit_app";
 
@@ -14,6 +15,7 @@ static LAST_RENDERED_SECOND: AtomicI64 = AtomicI64::new(-1);
 
 fn build_menu(app: &AppHandle, recording: bool) -> tauri::Result<Menu<tauri::Wry>> {
     let open_item = MenuItem::with_id(app, MENU_OPEN, "打开 Knote", true, None::<&str>)?;
+    let update_item = MenuItem::with_id(app, MENU_CHECK_UPDATE, "检查更新…", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, MENU_QUIT, "退出 Knote", true, None::<&str>)?;
     if recording {
         let stop_item = MenuItem::with_id(
@@ -23,9 +25,9 @@ fn build_menu(app: &AppHandle, recording: bool) -> tauri::Result<Menu<tauri::Wry
             true,
             None::<&str>,
         )?;
-        Menu::with_items(app, &[&stop_item, &open_item, &quit_item])
+        Menu::with_items(app, &[&stop_item, &open_item, &update_item, &quit_item])
     } else {
-        Menu::with_items(app, &[&open_item, &quit_item])
+        Menu::with_items(app, &[&open_item, &update_item, &quit_item])
     }
 }
 
@@ -38,6 +40,10 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             MENU_OPEN => show_main_window(app),
+            MENU_CHECK_UPDATE => {
+                show_main_window(app);
+                let _ = app.emit("knote://open-update-check", ());
+            }
             MENU_STOP_RECORDING => {
                 let handle = app.clone();
                 tauri::async_runtime::spawn(async move {

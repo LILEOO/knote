@@ -80,6 +80,11 @@ open /Applications/Knote.app
 
 > 首次启动默认使用 `~/Documents/KnoteVault`，你也可以随时点击左上角 Vault 下拉菜单打开任意已有的 Obsidian / Markdown 文件夹。
 
+### 应用内自动更新
+- 启动后会自动静默检查 GitHub Releases 的 `latest.json`（可在 **设置 → 通用 → 软件更新** 中关闭），发现新版本时在顶部显示轻量提示条，由你点击「立即更新」才下载并重启（录音进行中自动拦截）。
+- 也可以随时从菜单栏托盘点击 **检查更新…** 或在设置页手动检查。
+- 当前开源版采用 ad-hoc 签名（无 Apple Developer ID 公证），原地更新重启后 macOS 可能会重新提示确认 Keychain 或录音权限；所有更新包均经内置 Ed25519 公钥验签。
+
 ---
 
 ## 安全与架构

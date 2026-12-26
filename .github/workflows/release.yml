@@ -1,0 +1,90 @@
+name: Release macOS (DMG & Auto-Updater)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish-macos:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+
+      - name: Build Swift 6 dual-track audio sidecar
+        run: |
+          cd sidecars/audio-capture
+          swift build -c release
+          mkdir -p ../../apps/desktop/src-tauri/binaries
+          cp .build/release/knote-audio-capture ../../apps/desktop/src-tauri/binaries/knote-audio-capture-aarch64-apple-darwin
+          chmod +x ../../apps/desktop/src-tauri/binaries/knote-audio-capture-aarch64-apple-darwin
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run Rust & desktop verification checks
+        run: |
+          cargo test --workspace
+          node --test --experimental-strip-types apps/desktop/src/lib/*.test.ts
+          pnpm --filter @knote/desktop typecheck
+
+      - name: Build and publish signed DMG + updater bundle (latest.json)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Optional Apple Developer ID signing & notarization (zero workflow edits needed once configured)
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        with:
+          projectPath: apps/desktop
+          args: --bundles app,dmg
+          tagName: v__VERSION__
+          releaseName: 'Knote v__VERSION__'
+          releaseBody: |
+            ## Knote v__VERSION__
+
+            macOS Apple Silicon (`aarch64`, macOS 14.2+) 发行版，内置应用内自动更新（`latest.json` + Ed25519 验签）。
+
+            ### 安装方式
+            1. 下载 `Knote___VERSION___aarch64.dmg`，拖入 `Applications`（应用程序）。
+            2. 若未经过 Apple Developer ID 公证，首次打开前请在终端执行一次：
+            ```bash
+            xattr -cr /Applications/Knote.app
+            open /Applications/Knote.app
+            ```
+          releaseDraft: false
+          prerelease: false
+
+      - name: Verify codesign integrity of built macOS app bundle
+        run: |
+          codesign --verify --deep --strict --verbose=2 target/release/bundle/macos/Knote.app

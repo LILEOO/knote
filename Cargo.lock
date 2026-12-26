@@ -2221,7 +2221,7 @@ dependencies = [
 
 [[package]]
 name = "knote-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "dirs 6.0.0",
@@ -2238,7 +2238,7 @@ dependencies = [
 
 [[package]]
 name = "knote-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2269,7 +2269,7 @@ dependencies = [
 
 [[package]]
 name = "knote-desktop"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",

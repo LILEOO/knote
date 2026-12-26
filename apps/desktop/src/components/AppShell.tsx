@@ -256,7 +256,7 @@ export function AppShell() {
   const [vaultName, setVaultName] = useState('Vault');
   const [vaultRoot, setVaultRoot] = useState('');
   const [vaultId, setVaultId] = useState('');
-  const [appVersion, setAppVersion] = useState('0.2.0');
+  const [appVersion, setAppVersion] = useState('0.2.1');
   const [updaterState, setUpdaterState] = useState<UpdaterState>('idle');
   const [pendingUpdate, setPendingUpdate] = useState<UpdateMetadata | null>(null);
   const [updateProgress, setUpdateProgress] = useState<UpdateDownloadProgress | null>(null);

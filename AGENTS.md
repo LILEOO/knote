@@ -15,3 +15,8 @@
 ## UI 工程护栏
 - 前端界面与动效实现优先遵循 `/apple-design` 与 `/emil-design-eng`（高频键盘操作 0ms 零动画、按压 `scale(0.97)` 即时反馈、抽屉/面板阻尼弹簧 100% 可中断），交互成型后使用 `/interrupt-ui` 与 `/break-ui` 验收。
 - 凡涉及核心交互或 UI 改动，必须先在真浏览器边看边改并补充可复跑的 Playwright 测试（内置 0 非预期 4xx/5xx、媒体 DOM 完整、Console 0 报错硬断言）。
+
+## macOS Tauri v2 桌面端与发版硬护栏
+- **应用内拖拽禁依赖原生 HTML5 `draggable`**：Tauri v2 macOS 默认 `dragDropEnabled: true` 会拦截 WKWebView 内 HTML5 拖拽；应用内树/列表拖拽一律使用 Pointer Events，悬浮拖拽胶囊等 `position: fixed` 浮层必须经 `createPortal(..., document.body)` 逃逸分栏 `overflow: hidden` 容器。
+- **Playwright 必验 macOS Overlay 顶栏态**：涉及侧栏/顶栏布局改动时，E2E 必须显式给 `document.documentElement` 加上 `is-tauri`（模拟 80px 交通灯留白）并用 `boundingBox()` 断言关键元素零重叠。
+- **DMG 发布前 `codesign` 硬门禁**：`tauri.conf.json` 无 Apple Developer ID 时必须显式配置 `"signingIdentity": "-"`；上传任何 `.dmg` 前必须先挂载并对其中 `.app` 执行 `codesign --verify --deep --strict` 确认 `valid on disk`，并在 Release 说明中写明未公证应用的 `xattr -cr` 解锁命令。

@@ -299,6 +299,10 @@ export function AppShell() {
   const [proposalsOpen, setProposalsOpen] = useState(false);
   const [focusedProposalId, setFocusedProposalId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSectionReq, setSettingsSectionReq] = useState<{
+    section: 'general';
+    seq: number;
+  } | null>(null);
   const [proposals, setProposals] = useState<Proposal[]>([]);
   const [pendingProposalsCount, setPendingProposalsCount] = useState(0);
   const [loadingProposals, setLoadingProposals] = useState(false);
@@ -2051,8 +2055,10 @@ export function AppShell() {
     }
     updaterBusyRef.current = true;
     setUpdateError(null);
-    setUpdaterState('downloading');
-    setUpdateProgress({ downloadedBytes: 0, totalBytes: null, percent: null });
+    setUpdaterState(handle.downloaded ? 'installing' : 'downloading');
+    if (!handle.downloaded) {
+      setUpdateProgress({ downloadedBytes: 0, totalBytes: null, percent: null });
+    }
     try {
       await installAppUpdate(
         handle,
@@ -2063,12 +2069,23 @@ export function AppShell() {
           }
         },
         async () => {
-          if (recordingStateRef.current !== 'idle') return false;
-          if (activeDocRef.current && (isBufferDirty() || inFlightSaveRef.current?.epoch === docEpochRef.current)) {
-            const ok = await handleSave();
-            if (!ok) return false;
+          if (recordingStateRef.current !== 'idle') {
+            return '录音进行中，请先停止录音后再更新';
           }
-          return true;
+          if (saveBadgeRef.current === 'conflict') {
+            return '当前笔记存在未解决的保存冲突，请先处理后再更新';
+          }
+          if (activeDocRef.current?.in_embedded_repo && isBufferDirty()) {
+            return '本地代码仓文件有未保存更改，请先手动 ⌘S 保存后再更新';
+          }
+          while (
+            activeDocRef.current &&
+            (inFlightSaveRef.current?.epoch === docEpochRef.current || isBufferDirty())
+          ) {
+            const ok = await handleSave();
+            if (!ok) return '当前笔记保存失败，已取消更新';
+          }
+          return null;
         },
       );
       setUpdaterState('idle');
@@ -2106,6 +2123,7 @@ export function AppShell() {
     void import('@tauri-apps/api/event')
       .then(({ listen }) =>
         listen('knote://open-update-check', () => {
+          setSettingsSectionReq({ section: 'general', seq: Date.now() });
           setSettingsOpen(true);
           void handleCheckForUpdate({ silent: false });
         }),
@@ -2768,6 +2786,14 @@ export function AppShell() {
                     ? '（正在安装并重启…）'
                     : ''}
               </span>
+              {updateError && (
+                <span
+                  data-testid="update-banner-error"
+                  style={{ color: 'var(--semantic-red)', fontSize: 12 }}
+                >
+                  · {updateError}
+                </span>
+              )}
             </div>
             <div className="knote-update-banner-actions">
               <button
@@ -2775,7 +2801,10 @@ export function AppShell() {
                 className="knote-btn knote-btn-surface"
                 data-testid="update-banner-details-btn"
                 style={{ padding: '4px 9px', fontSize: 12 }}
-                onClick={() => setSettingsOpen(true)}
+                onClick={() => {
+                  setSettingsSectionReq({ section: 'general', seq: Date.now() });
+                  setSettingsOpen(true);
+                }}
               >
                 查看详情
               </button>
@@ -3044,6 +3073,7 @@ export function AppShell() {
 
       <SettingsModal
         open={settingsOpen}
+        sectionRequest={settingsSectionReq}
         appVersion={appVersion}
         vaultName={vaultName}
         vaultRoot={vaultRoot}

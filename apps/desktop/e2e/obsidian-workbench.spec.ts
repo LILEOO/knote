@@ -1383,15 +1383,23 @@ test.describe('V0.2 Obsidian Workbench Tracer Bullet', () => {
     });
 
     await page.addInitScript(() => {
-      (window as unknown as { __KNOTE_RELAUNCH_COUNT__?: number }).__KNOTE_RELAUNCH_COUNT__ = 0;
-      (window as unknown as { __KNOTE_UPDATER_MODE__?: string }).__KNOTE_UPDATER_MODE__ = 'available';
+      const w = window as unknown as {
+        __KNOTE_RELAUNCH_COUNT__?: number;
+        __KNOTE_CHECK_COUNT__?: number;
+        __KNOTE_UPDATER_MODE__?: string;
+        __KNOTE_FAIL_DOWNLOAD__?: boolean;
+      };
+      w.__KNOTE_RELAUNCH_COUNT__ = 0;
+      w.__KNOTE_CHECK_COUNT__ = 0;
+      w.__KNOTE_UPDATER_MODE__ = 'available';
+      w.__KNOTE_FAIL_DOWNLOAD__ = false;
       window.__KNOTE_UPDATER_MOCK__ = {
         async check() {
-          const mode = (window as unknown as { __KNOTE_UPDATER_MODE__?: string }).__KNOTE_UPDATER_MODE__;
-          if (mode === 'error') {
+          w.__KNOTE_CHECK_COUNT__ = (w.__KNOTE_CHECK_COUNT__ ?? 0) + 1;
+          if (w.__KNOTE_UPDATER_MODE__ === 'error') {
             throw new Error('网络不可达（模拟）');
           }
-          if (mode === 'up_to_date') {
+          if (w.__KNOTE_UPDATER_MODE__ === 'up_to_date') {
             return null;
           }
           return {
@@ -1399,13 +1407,16 @@ test.describe('V0.2 Obsidian Workbench Tracer Bullet', () => {
             currentVersion: '0.2.0',
             date: '2026-12-26T12:00:00Z',
             body: '- 修复侧栏拖拽\n- 新增应用内自动更新',
-            async downloadAndInstall(onProgress) {
+            async download(onProgress) {
+              if (w.__KNOTE_FAIL_DOWNLOAD__) {
+                throw new Error('下载中断（模拟）');
+              }
               onProgress({ downloadedBytes: 2 * 1024 * 1024, totalBytes: 8 * 1024 * 1024, percent: 25 });
-              await new Promise((r) => setTimeout(r, 80));
+              await new Promise((r) => setTimeout(r, 150));
               onProgress({ downloadedBytes: 8 * 1024 * 1024, totalBytes: 8 * 1024 * 1024, percent: 100 });
             },
+            async install() {},
             async relaunch() {
-              const w = window as unknown as { __KNOTE_RELAUNCH_COUNT__?: number };
               w.__KNOTE_RELAUNCH_COUNT__ = (w.__KNOTE_RELAUNCH_COUNT__ ?? 0) + 1;
             },
           };
@@ -1418,26 +1429,46 @@ test.describe('V0.2 Obsidian Workbench Tracer Bullet', () => {
     )}&token=${encodeURIComponent(readHumanToken(runtimeDir))}`;
     await page.goto(appUrl, { waitUntil: 'networkidle' });
 
-    // 1. Silent startup check shows dismissible banner
+    // 1. Silent startup check shows dismissible banner; install failure on banner surfaces error inline
     const banner = page.getByTestId('update-available-banner');
     await expect(banner).toBeVisible();
     await expect(banner).toContainText('v0.2.9');
-    await page.getByTestId('update-banner-dismiss-btn').click();
-    await expect(banner).toHaveCount(0);
 
-    // 2. Open Settings -> updater card shows version, notes, and auto-check toggle persists
+    await page.evaluate(() => {
+      (window as unknown as { __KNOTE_FAIL_DOWNLOAD__?: boolean }).__KNOTE_FAIL_DOWNLOAD__ = true;
+    });
+    await page.getByTestId('update-banner-install-btn').click();
+    await expect(page.getByTestId('update-banner-error')).toContainText('下载中断（模拟）');
+    await page.evaluate(() => {
+      (window as unknown as { __KNOTE_FAIL_DOWNLOAD__?: boolean }).__KNOTE_FAIL_DOWNLOAD__ = false;
+    });
+
+    // Switch Settings to appearance, close it, then click banner "查看详情" -> must switch back to general!
     await page.getByTestId('settings-trigger').click();
+    await page.getByTestId('settings-nav-appearance').click();
+    await expect(page.getByTestId('settings-section-appearance')).toBeVisible();
+    await page.getByTestId('settings-close-btn').click();
+
+    await page.getByTestId('update-banner-details-btn').click();
+    await expect(page.getByTestId('settings-section-general')).toBeVisible();
     await expect(page.getByTestId('settings-updater-card')).toBeVisible();
     await expect(page.getByTestId('settings-update-available')).toContainText('v0.2.9');
     await expect(page.getByTestId('settings-update-notes')).toContainText('新增应用内自动更新');
+    await page.getByTestId('settings-close-btn').click();
 
+    // Dismissing banner hides it for this session
+    await page.getByTestId('update-banner-dismiss-btn').click();
+    await expect(banner).toHaveCount(0);
+
+    // 2. Open Settings -> toggle auto-check off, click install -> observe progress bar + relaunch
+    await page.getByTestId('settings-trigger').click();
     const autoToggle = page.getByTestId('settings-auto-update-toggle');
     await expect(autoToggle).toHaveAttribute('aria-checked', 'true');
     await autoToggle.click();
     await expect(autoToggle).toHaveAttribute('aria-checked', 'false');
 
-    // 3. Install update -> streams progress and invokes relaunch hook
     await page.getByTestId('settings-install-update-btn').click();
+    await expect(page.getByTestId('settings-update-progress')).toBeVisible();
     await expect
       .poll(() =>
         page.evaluate(
@@ -1446,21 +1477,27 @@ test.describe('V0.2 Obsidian Workbench Tracer Bullet', () => {
       )
       .toBe(1);
 
-    // 4. Manual check error surfaces readable error state without console errors
+    // 3. Manual check error surfaces readable error state without console errors
     await page.evaluate(() => {
       (window as unknown as { __KNOTE_UPDATER_MODE__?: string }).__KNOTE_UPDATER_MODE__ = 'error';
     });
     await page.getByTestId('settings-check-update-btn').click();
     await expect(page.getByTestId('settings-update-error')).toContainText('网络不可达（模拟）');
 
-    // Reload -> auto-check toggle persisted as false (no banner)
+    // 4. Clear sessionStorage and reload -> autoCheckUpdates === false truly suppresses check() (count === 0)
+    await page.evaluate(() => window.sessionStorage.clear());
     await page.reload({ waitUntil: 'networkidle' });
+    await page.waitForTimeout(300);
+    const checkCountAfterReload = await page.evaluate(
+      () => (window as unknown as { __KNOTE_CHECK_COUNT__?: number }).__KNOTE_CHECK_COUNT__ ?? 0,
+    );
+    expect(checkCountAfterReload).toBe(0);
+    await expect(page.getByTestId('update-available-banner')).toHaveCount(0);
     await page.getByTestId('settings-trigger').click();
     await expect(page.getByTestId('settings-auto-update-toggle')).toHaveAttribute(
       'aria-checked',
       'false',
     );
-    await expect(page.getByTestId('update-available-banner')).toHaveCount(0);
 
     // Hard-gate assertions
     await assertMediaIntact(page);

@@ -23,9 +23,11 @@ export interface UpdateDownloadProgress {
 
 export interface UpdateInstallHandle {
   meta: UpdateMetadata;
-  downloadAndInstall: (
+  downloaded?: boolean;
+  download: (
     onProgress: (progress: UpdateDownloadProgress) => void,
   ) => Promise<void>;
+  install: () => Promise<void>;
   relaunch: () => Promise<void>;
   close?: () => Promise<void>;
 }
@@ -43,9 +45,10 @@ export interface MockUpdaterBridge {
         currentVersion?: string;
         date?: string;
         body?: string;
-        downloadAndInstall?: (
+        download?: (
           onProgress: (progress: UpdateDownloadProgress) => void,
         ) => Promise<void>;
+        install?: () => Promise<void>;
         relaunch?: () => Promise<void>;
       }
   >;
@@ -107,11 +110,17 @@ export async function checkForAppUpdate(): Promise<UpdaterCheckResult> {
       status: 'available',
       handle: {
         meta,
-        downloadAndInstall: async (onProgress) => {
-          if (found.downloadAndInstall) {
-            await found.downloadAndInstall(onProgress);
+        downloaded: false,
+        download: async (onProgress) => {
+          if (found.download) {
+            await found.download(onProgress);
           } else {
             onProgress({ downloadedBytes: 1024 * 1024, totalBytes: 1024 * 1024, percent: 100 });
+          }
+        },
+        install: async () => {
+          if (found.install) {
+            await found.install();
           }
         },
         relaunch: async () => {
@@ -149,10 +158,11 @@ export async function checkForAppUpdate(): Promise<UpdaterCheckResult> {
     status: 'available',
     handle: {
       meta,
-      downloadAndInstall: async (onProgress) => {
+      downloaded: false,
+      download: async (onProgress) => {
         let downloaded = 0;
         let total: number | null = null;
-        await update.downloadAndInstall((event) => {
+        await update.download((event) => {
           if (event.event === 'Started') {
             total =
               typeof event.data.contentLength === 'number' && event.data.contentLength > 0
@@ -180,8 +190,11 @@ export async function checkForAppUpdate(): Promise<UpdaterCheckResult> {
           }
         });
       },
-      relaunch: async () => {
+      install: async () => {
         await invoke('app_prepare_relaunch');
+        await update.install();
+      },
+      relaunch: async () => {
         await relaunch();
       },
       close: async () => {
@@ -191,19 +204,36 @@ export async function checkForAppUpdate(): Promise<UpdaterCheckResult> {
   };
 }
 
+/**
+ * Separates download from on-disk installation so that if recording starts or a
+ * dirty-save conflict occurs mid-download, the `.app` bundle on disk is NOT
+ * overwritten and a subsequent retry skips re-downloading.
+ * `beforeInstall` returns `null` when safe to proceed, or a human-readable error reason.
+ */
 export async function installAppUpdate(
   handle: UpdateInstallHandle,
   onProgress: (progress: UpdateDownloadProgress) => void,
-  beforeRelaunch: () => Promise<boolean>,
+  beforeInstall: () => Promise<string | null>,
 ): Promise<void> {
-  const readyToInstall = await beforeRelaunch();
-  if (!readyToInstall) {
-    throw new Error('当前文档尚未保存或录音进行中，已取消更新');
+  const preReason = await beforeInstall();
+  if (preReason) {
+    throw new Error(preReason);
   }
-  await handle.downloadAndInstall(onProgress);
-  const readyToRelaunch = await beforeRelaunch();
-  if (!readyToRelaunch) {
-    throw new Error('更新已下载，但当前状态不允许立即重启，请保存并停止录音后重试');
+  if (!handle.downloaded) {
+    await handle.download(onProgress);
+    handle.downloaded = true;
   }
-  await handle.relaunch();
+  const postReason = await beforeInstall();
+  if (postReason) {
+    throw new Error(postReason);
+  }
+  await handle.install();
+  try {
+    await handle.relaunch();
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `更新已安装完成，但自动重启失败（${detail}），请手动退出并重新打开 Knote。`,
+    );
+  }
 }

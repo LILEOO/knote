@@ -52,19 +52,40 @@ jobs:
           node --test --experimental-strip-types apps/desktop/src/lib/*.test.ts
           pnpm --filter @knote/desktop typecheck
 
-      - name: Build and publish signed DMG + updater bundle (latest.json)
+      - name: Configure optional Apple Developer ID signing secrets
+        env:
+          OPT_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          OPT_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          OPT_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          OPT_APPLE_ID: ${{ secrets.APPLE_ID }}
+          OPT_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          OPT_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          for pair in \
+            "APPLE_CERTIFICATE:OPT_APPLE_CERTIFICATE" \
+            "APPLE_CERTIFICATE_PASSWORD:OPT_APPLE_CERTIFICATE_PASSWORD" \
+            "APPLE_SIGNING_IDENTITY:OPT_APPLE_SIGNING_IDENTITY" \
+            "APPLE_ID:OPT_APPLE_ID" \
+            "APPLE_PASSWORD:OPT_APPLE_PASSWORD" \
+            "APPLE_TEAM_ID:OPT_APPLE_TEAM_ID"; do
+            dst="${pair%%:*}"
+            src="${pair##*:}"
+            val="${!src}"
+            if [ -n "$val" ]; then
+              {
+                echo "${dst}<<__KNOTE_EOF__"
+                echo "$val"
+                echo "__KNOTE_EOF__"
+              } >> "$GITHUB_ENV"
+            fi
+          done
+
+      - name: Build and upload draft DMG + updater bundle (latest.json)
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # Optional Apple Developer ID signing & notarization (zero workflow edits needed once configured)
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
           projectPath: apps/desktop
           args: --bundles app,dmg
@@ -82,9 +103,30 @@ jobs:
             xattr -cr /Applications/Knote.app
             open /Applications/Knote.app
             ```
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
 
-      - name: Verify codesign integrity of built macOS app bundle
+      - name: Verify codesign integrity of mounted DMG and updater tarball before publishing
         run: |
-          codesign --verify --deep --strict --verbose=2 target/release/bundle/macos/Knote.app
+          DMG=$(ls target/release/bundle/dmg/Knote_*_aarch64.dmg | head -n 1)
+          test -f "$DMG"
+          MNT=$(mktemp -d /tmp/knote-ci-dmg.XXXXXX)
+          hdiutil attach "$DMG" -mountpoint "$MNT" -nobrowse -readonly -quiet
+          codesign -dv --verbose=2 "$MNT/Knote.app"
+          codesign --verify --deep --strict --verbose=2 "$MNT/Knote.app"
+          hdiutil detach "$MNT" -quiet
+          rmdir "$MNT"
+
+          test -s target/release/bundle/macos/Knote.app.tar.gz
+          test -s target/release/bundle/macos/Knote.app.tar.gz.sig
+          TARDIR=$(mktemp -d /tmp/knote-ci-tar.XXXXXX)
+          tar -xzf target/release/bundle/macos/Knote.app.tar.gz -C "$TARDIR"
+          codesign --verify --deep --strict --verbose=2 "$TARDIR/Knote.app"
+          rm -rf "$TARDIR"
+
+      - name: Publish verified GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")
+          gh release edit "v${VERSION}" --draft=false

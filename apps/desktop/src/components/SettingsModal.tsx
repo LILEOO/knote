@@ -56,6 +56,7 @@ type SettingsSection =
 
 interface SettingsModalProps {
   open: boolean;
+  sectionRequest?: { section: SettingsSection; seq: number } | null;
   appVersion: string;
   vaultName: string;
   vaultRoot: string;
@@ -131,6 +132,7 @@ function collectDirs(entries: TreeEntry[], out: string[] = []): string[] {
 
 export function SettingsModal({
   open,
+  sectionRequest = null,
   appVersion,
   vaultName,
   vaultRoot,
@@ -157,6 +159,12 @@ export function SettingsModal({
   onSleepRan,
 }: SettingsModalProps) {
   const [section, setSection] = useState<SettingsSection>('general');
+
+  useEffect(() => {
+    if (sectionRequest) {
+      setSection(sectionRequest.section);
+    }
+  }, [sectionRequest]);
 
   // General & Vault state
   const [targetVaultPath, setTargetVaultPath] = useState('');

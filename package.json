@@ -1,11 +1,12 @@
 {
   "name": "knote-workspace",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "packageManager": "pnpm@10.0.0",
   "scripts": {
     "dev": "pnpm --filter @knote/desktop dev",
     "build": "pnpm --filter @knote/desktop build",
+    "tauri:build": "pnpm --filter @knote/desktop tauri build",
     "typecheck": "pnpm --filter @knote/desktop typecheck",
     "test:e2e": "pnpm --filter @knote/desktop test:e2e"
   }

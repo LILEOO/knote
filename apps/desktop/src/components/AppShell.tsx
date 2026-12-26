@@ -1570,9 +1570,8 @@ export function AppShell() {
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n') {
         e.preventDefault();
-        const dir = currentDisplayPath ? parentDirOf(currentDisplayPath) : '';
         setFileDialogError(null);
-        setFileDialog({ kind: e.shiftKey ? 'new_folder' : 'new_note', parentDir: dir });
+        setFileDialog({ kind: e.shiftKey ? 'new_folder' : 'new_note', parentDir: '' });
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'w') {
         if (glossaryViewOpen) {
           e.preventDefault();
@@ -1881,14 +1880,14 @@ export function AppShell() {
   );
 
   const handleRenameOrMove = useCallback(
-    async (fromPath: string, toPath: string) => {
-      if (fromPath === toPath) return;
+    async (fromPath: string, toPath: string): Promise<string | null> => {
+      if (fromPath === toPath) return null;
       try {
         // Flush any dirty edit on the active note before moving it (or its parent folder).
         if (activeDocRef.current && isSameOrChildPath(activeDocRef.current.path, fromPath)) {
           while (inFlightSaveRef.current?.epoch === docEpochRef.current || isBufferDirty()) {
             const ok = await handleSave();
-            if (!ok) return;
+            if (!ok) return '当前笔记尚未保存成功，已取消移动';
           }
         }
 
@@ -1953,8 +1952,11 @@ export function AppShell() {
         } else {
           setNoticeBanner(`已重命名 / 移动至 ${res.to}`);
         }
+        return null;
       } catch (err) {
-        setErrorBanner(err instanceof Error ? err.message : '移动或重命名失败');
+        const msg = err instanceof Error ? err.message : '移动或重命名失败';
+        setErrorBanner(msg);
+        return msg;
       }
     },
     [
@@ -1975,6 +1977,30 @@ export function AppShell() {
       const name = sourcePath.split('/').pop() ?? sourcePath;
       const destPath = targetDir ? `${targetDir}/${name}` : name;
       void handleRenameOrMove(sourcePath, destPath);
+    },
+    [handleRenameOrMove],
+  );
+
+  const handleRequestMove = useCallback((entry: TreeEntry) => {
+    setFileDialogError(null);
+    setFileDialog({ kind: 'move_entry', entry });
+  }, []);
+
+  const handleSubmitMove = useCallback(
+    async (entry: TreeEntry, targetDir: string) => {
+      const destPath = targetDir ? `${targetDir}/${entry.name}` : entry.name;
+      setFileDialogBusy(true);
+      setFileDialogError(null);
+      try {
+        const errMsg = await handleRenameOrMove(entry.path, destPath);
+        if (errMsg) {
+          setFileDialogError(errMsg);
+        } else {
+          setFileDialog(null);
+        }
+      } finally {
+        setFileDialogBusy(false);
+      }
     },
     [handleRenameOrMove],
   );
@@ -2205,11 +2231,6 @@ export function AppShell() {
             onSelectProject={(projectId) => setSelectedProjectId(projectId)}
             onToggleSpace={(entry, currentSpace) => void handleToggleSpace(entry, currentSpace)}
             onRemoveSpaceById={(spaceId) => void handleRemoveSpaceById(spaceId)}
-            onOpenProjectSettings={(project) => {
-              setEditingSpaceId(project?.id ?? activeProject?.id ?? projects[0]?.id ?? null);
-              setEditingTargetFolder(null);
-              setSpaceSheetOpen(true);
-            }}
             onBindRepo={openSpaceSheetForEntry}
             onBackfillSleep={(space) => void handleBackfillSleep(space)}
             onToggleEmbeddedCodeDir={(space, entry, enabled) => {
@@ -2227,6 +2248,7 @@ export function AppShell() {
             onNewFile={(dir) => openCreateDialog('new_file', dir)}
             onRenameEntry={(from, to) => void handleRenameOrMove(from, to)}
             onMoveEntry={handleMoveEntry}
+            onRequestMove={handleRequestMove}
             onCopyPath={(p) => void handleCopyText(p, '路径')}
             onCopyWikilink={handleCopyWikilink}
             onRevealInFinder={(p) => void handleRevealInFinder(p)}
@@ -2845,12 +2867,15 @@ export function AppShell() {
 
       <FileActionDialog
         dialog={fileDialog}
+        vaultName={vaultName}
+        entries={entries}
         busy={fileDialogBusy}
         error={fileDialogError}
         onClose={() => {
           if (!fileDialogBusy) setFileDialog(null);
         }}
         onSubmitCreate={(kind, dir, name) => void handleSubmitCreate(kind, dir, name)}
+        onSubmitMove={(entry, targetDir) => void handleSubmitMove(entry, targetDir)}
         onConfirmTrash={(entry) => void handleConfirmTrash(entry)}
       />
 

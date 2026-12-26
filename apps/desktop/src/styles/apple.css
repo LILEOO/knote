@@ -216,10 +216,17 @@ html.is-tauri .knote-shell {
 .knote-titlebar-drag {
   height: 46px;
   min-height: 46px;
-  padding: 0 14px 0 80px; /* space for macOS Overlay traffic lights */
+  padding: 0 12px 0 80px; /* space for macOS Overlay traffic lights */
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.knote-titlebar-brand {
+  min-width: 0;
+  overflow: hidden;
 }
 
 html:not(.is-tauri) .knote-titlebar-drag {
@@ -2079,7 +2086,7 @@ html:not(.is-tauri) .knote-titlebar-drag {
 
 /* Sidebar 5-Section Layout */
 .knote-sidebar-vault-row {
-  padding: 6px 16px 4px;
+  padding: 4px 10px 4px 14px;
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.02em;
@@ -2087,6 +2094,17 @@ html:not(.is-tauri) .knote-titlebar-drag {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  border-radius: 8px;
+  margin: 0 4px;
+}
+
+.knote-sidebar-vault-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex-shrink: 0;
 }
 
 .knote-sidebar-nav {
@@ -4914,6 +4932,26 @@ html:not(.is-tauri) .knote-titlebar-drag {
   border-radius: 8px;
   padding: 6px 10px;
   word-break: break-all;
+}
+
+.knote-file-dialog-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.knote-file-dialog-field-label {
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--text-secondary);
+}
+
+.knote-file-dialog-select {
+  width: 100%;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 7px 10px;
+  cursor: pointer;
 }
 
 .knote-file-dialog-warn {

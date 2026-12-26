@@ -18,7 +18,6 @@ import {
   Lock,
   Moon,
   PanelLeftClose,
-  Plus,
   RefreshCw,
   Settings,
   Star,
@@ -31,6 +30,11 @@ import {
   type RecentVaultEntry,
   type TreeEntry,
 } from '../lib/coreClient';
+import {
+  canDropIntoDir,
+  normRelKey,
+  parentDirOf,
+} from '../lib/treeTargets';
 import { FileContextMenu, VaultBlankContextMenu } from './FileContextMenu';
 
 type SidebarFilter = 'all' | 'spaces';
@@ -62,7 +66,6 @@ interface SidebarProps {
   onSelectProject: (projectId: string) => void;
   onToggleSpace: (entry: TreeEntry, currentSpace: ProjectManifest | null) => void;
   onRemoveSpaceById: (spaceId: string) => void;
-  onOpenProjectSettings: (project: ProjectManifest | null) => void;
   onBindRepo: (entry: TreeEntry, currentSpace: ProjectManifest | null) => void;
   onBackfillSleep: (space: ProjectManifest) => void;
   onToggleEmbeddedCodeDir: (
@@ -80,6 +83,7 @@ interface SidebarProps {
   onNewFile: (parentDir: string) => void;
   onRenameEntry: (fromPath: string, toPath: string) => void;
   onMoveEntry: (sourcePath: string, targetDir: string) => void;
+  onRequestMove: (entry: TreeEntry) => void;
   onCopyPath: (path: string) => void;
   onCopyWikilink: (entry: TreeEntry) => void;
   onRevealInFinder: (path: string) => void;
@@ -95,32 +99,6 @@ function isBuiltinProtectedDir(relPath: string): boolean {
 function isCustomProtectedDir(relPath: string, protectedPaths: string[]): boolean {
   const key = normRelKey(relPath);
   return protectedPaths.some((p) => !p.startsWith('/') && normRelKey(p) === key);
-}
-
-function normRelKey(s: string): string {
-  return s
-    .replace(/\\/g, '/')
-    .split('/')
-    .filter((seg) => seg.length > 0 && seg !== '.')
-    .map((seg) => seg.normalize('NFC').toLowerCase())
-    .join('/');
-}
-
-function parentDirOf(relPath: string): string {
-  const idx = relPath.lastIndexOf('/');
-  return idx === -1 ? '' : relPath.slice(0, idx);
-}
-
-function canDropIntoDir(sourcePath: string | null, targetDir: string): boolean {
-  if (!sourcePath) return false;
-  const normSrc = normRelKey(sourcePath);
-  const normTarget = normRelKey(targetDir);
-  const normSrcParent = normRelKey(parentDirOf(sourcePath));
-  if (!normSrc) return false;
-  if (normTarget === normSrc) return false;
-  if (normTarget && normTarget.startsWith(`${normSrc}/`)) return false;
-  if (normTarget === normSrcParent) return false;
-  return true;
 }
 
 function fileIcon(name: string, isActive: boolean) {
@@ -316,6 +294,7 @@ function TreeNode({
   onCommitRename,
   onCancelRename,
   onMoveEntry,
+  onRequestMove,
   onCopyPath,
   onCopyWikilink,
   onRevealInFinder,
@@ -356,6 +335,7 @@ function TreeNode({
   onCommitRename: (entry: TreeEntry, nextName: string) => void;
   onCancelRename: () => void;
   onMoveEntry: (sourcePath: string, targetDir: string) => void;
+  onRequestMove: (entry: TreeEntry) => void;
   onCopyPath: (path: string) => void;
   onCopyWikilink: (entry: TreeEntry) => void;
   onRevealInFinder: (path: string) => void;
@@ -402,6 +382,7 @@ function TreeNode({
         onNewFolder={onNewFolder}
         onNewFile={onNewFile}
         onRename={onStartRename}
+        onRequestMove={onRequestMove}
         onCopyPath={onCopyPath}
         onCopyWikilink={onCopyWikilink}
         onRevealInFinder={onRevealInFinder}
@@ -626,6 +607,7 @@ function TreeNode({
               onCommitRename={onCommitRename}
               onCancelRename={onCancelRename}
               onMoveEntry={onMoveEntry}
+              onRequestMove={onRequestMove}
               onCopyPath={onCopyPath}
               onCopyWikilink={onCopyWikilink}
               onRevealInFinder={onRevealInFinder}
@@ -666,7 +648,6 @@ export function Sidebar({
   onSelectProject,
   onToggleSpace,
   onRemoveSpaceById,
-  onOpenProjectSettings,
   onBindRepo,
   onBackfillSleep,
   onToggleEmbeddedCodeDir,
@@ -680,6 +661,7 @@ export function Sidebar({
   onNewFile,
   onRenameEntry,
   onMoveEntry,
+  onRequestMove,
   onCopyPath,
   onCopyWikilink,
   onRevealInFinder,
@@ -826,8 +808,6 @@ export function Sidebar({
     }
   };
 
-  const targetCreateDir = activePath ? parentDirOf(activePath) : '';
-
   return (
     <aside
       className={`knote-sidebar${collapsed ? ' knote-sidebar-collapsed' : ''}`}
@@ -835,7 +815,11 @@ export function Sidebar({
     >
       {/* Overlay Titlebar Safe Drag Area */}
       <div className="knote-titlebar-drag" data-tauri-drag-region>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+        <div
+          className="knote-titlebar-brand"
+          data-testid="sidebar-brand"
+          style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}
+        >
           <span
             aria-hidden="true"
             style={{
@@ -861,6 +845,7 @@ export function Sidebar({
             />
           </span>
           <span
+            className="knote-ellipsis"
             style={{
               fontFamily: 'var(--font-display)',
               fontSize: 13.5,
@@ -873,49 +858,20 @@ export function Sidebar({
           </span>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-          <button
-            type="button"
-            className="knote-btn knote-btn-icon"
-            title="新建笔记 (⌘N)"
-            aria-label="新建笔记"
-            data-testid="new-note-btn"
-            onClick={() => onNewNote(targetCreateDir)}
-          >
-            <FilePlus size={14} strokeWidth={1.85} />
-          </button>
-          <button
-            type="button"
-            className="knote-btn knote-btn-icon"
-            title="新建文件夹 (⌘⇧N)"
-            aria-label="新建文件夹"
-            data-testid="new-folder-btn"
-            onClick={() => onNewFolder(targetCreateDir)}
-          >
-            <FolderPlus size={14} strokeWidth={1.85} />
-          </button>
-          <button
-            type="button"
-            className="knote-btn knote-btn-icon"
-            title="刷新目录"
-            aria-label="刷新目录"
-            onClick={onRefresh}
-          >
-            <RefreshCw size={13.5} strokeWidth={1.8} />
-          </button>
-          <button
-            type="button"
-            className="knote-btn knote-btn-icon"
-            title="收起侧栏 (⌘B)"
-            aria-label="收起侧栏"
-            onClick={onCollapse}
-          >
-            <PanelLeftClose size={14.5} strokeWidth={1.75} />
-          </button>
-        </div>
+        <button
+          type="button"
+          className="knote-btn knote-btn-icon"
+          title="收起侧栏 (⌘B)"
+          aria-label="收起侧栏"
+          data-testid="sidebar-collapse-btn"
+          onClick={onCollapse}
+          style={{ flexShrink: 0 }}
+        >
+          <PanelLeftClose size={14.5} strokeWidth={1.75} />
+        </button>
       </div>
 
-      {/* Vault Switcher Dropdown Row */}
+      {/* Vault Switcher Dropdown Row + Tree Actions */}
       <div className="knote-sidebar-vault-row" ref={vaultMenuRef} style={{ position: 'relative' }}>
         <button
           type="button"
@@ -934,16 +890,38 @@ export function Sidebar({
           </span>
           <ChevronDown size={12} strokeWidth={2} style={{ flexShrink: 0, opacity: 0.65 }} />
         </button>
-        <button
-          type="button"
-          className="knote-btn knote-btn-icon knote-sidebar-bind-btn"
-          title="绑定代码仓 / 管理空间"
-          aria-label="绑定项目"
-          data-testid="add-project-binding-btn"
-          onClick={() => onOpenProjectSettings(null)}
-        >
-          <Plus size={12.5} strokeWidth={2.1} />
-        </button>
+
+        <div className="knote-sidebar-vault-actions">
+          <button
+            type="button"
+            className="knote-btn knote-btn-icon"
+            title="新建笔记 (⌘N)"
+            aria-label="新建笔记"
+            data-testid="new-note-btn"
+            onClick={() => onNewNote('')}
+          >
+            <FilePlus size={14} strokeWidth={1.85} />
+          </button>
+          <button
+            type="button"
+            className="knote-btn knote-btn-icon"
+            title="新建文件夹 (⌘⇧N)"
+            aria-label="新建文件夹"
+            data-testid="new-folder-btn"
+            onClick={() => onNewFolder('')}
+          >
+            <FolderPlus size={14} strokeWidth={1.85} />
+          </button>
+          <button
+            type="button"
+            className="knote-btn knote-btn-icon"
+            title="刷新目录"
+            aria-label="刷新目录"
+            onClick={onRefresh}
+          >
+            <RefreshCw size={13.5} strokeWidth={1.8} />
+          </button>
+        </div>
 
         {vaultMenuOpen && (
           <div
@@ -1187,6 +1165,7 @@ export function Sidebar({
                     onCommitRename={handleCommitRename}
                     onCancelRename={() => setRenamingPath(null)}
                     onMoveEntry={onMoveEntry}
+                    onRequestMove={onRequestMove}
                     onCopyPath={onCopyPath}
                     onCopyWikilink={onCopyWikilink}
                     onRevealInFinder={onRevealInFinder}
@@ -1239,6 +1218,7 @@ export function Sidebar({
                       onNewFolder={onNewFolder}
                       onNewFile={onNewFile}
                       onRename={canRename ? (e) => setRenamingPath(e.path) : undefined}
+                      onRequestMove={canRename ? onRequestMove : undefined}
                       onCopyPath={onCopyPath}
                       onRevealInFinder={onRevealInFinder}
                       onTrash={onRequestTrash}
@@ -1370,6 +1350,7 @@ export function Sidebar({
                             onCommitRename={handleCommitRename}
                             onCancelRename={() => setRenamingPath(null)}
                             onMoveEntry={onMoveEntry}
+                            onRequestMove={onRequestMove}
                             onCopyPath={onCopyPath}
                             onCopyWikilink={onCopyWikilink}
                             onRevealInFinder={onRevealInFinder}

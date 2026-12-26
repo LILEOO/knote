@@ -8,6 +8,7 @@ import {
   FileText,
   FolderCode,
   FolderGit2,
+  FolderInput,
   FolderOpen,
   FolderPlus,
   History,
@@ -46,6 +47,7 @@ interface FileContextMenuProps {
   onNewFolder?: (parentDir: string) => void;
   onNewFile?: (parentDir: string) => void;
   onRename?: (entry: TreeEntry) => void;
+  onRequestMove?: (entry: TreeEntry) => void;
   onCopyPath?: (path: string) => void;
   onCopyWikilink?: (entry: TreeEntry) => void;
   onRevealInFinder?: (path: string) => void;
@@ -73,6 +75,7 @@ export function FileContextMenu({
   onNewFolder,
   onNewFile,
   onRename,
+  onRequestMove,
   onCopyPath,
   onCopyWikilink,
   onRevealInFinder,
@@ -224,6 +227,16 @@ export function FileContextMenu({
                   <span>重命名</span>
                 </ContextMenu.Item>
               )}
+              {onRequestMove && (
+                <ContextMenu.Item
+                  className="knote-context-menu-item"
+                  data-testid="ctx-move-entry"
+                  onSelect={() => onRequestMove(entry)}
+                >
+                  <FolderInput size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
+                  <span>移动到…</span>
+                </ContextMenu.Item>
+              )}
               <ContextMenu.Item
                 className="knote-context-menu-item"
                 data-testid="ctx-copy-path"
@@ -297,6 +310,16 @@ export function FileContextMenu({
                 >
                   <Pencil size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
                   <span>重命名</span>
+                </ContextMenu.Item>
+              )}
+              {onRequestMove && (
+                <ContextMenu.Item
+                  className="knote-context-menu-item"
+                  data-testid="ctx-move-entry"
+                  onSelect={() => onRequestMove(entry)}
+                >
+                  <FolderInput size={13.5} strokeWidth={1.85} style={{ color: 'var(--text-secondary)' }} />
+                  <span>移动到…</span>
                 </ContextMenu.Item>
               )}
               <ContextMenu.Item

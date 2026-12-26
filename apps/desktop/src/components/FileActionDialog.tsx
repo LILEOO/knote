@@ -1,6 +1,18 @@
-import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, FilePlus, FileText, FolderPlus, Trash2, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  FilePlus,
+  FileText,
+  FolderInput,
+  FolderPlus,
+  Trash2,
+  X,
+} from 'lucide-react';
 import type { ProjectManifest, TreeEntry } from '../lib/coreClient';
+import {
+  collectCreateTargetDirs,
+  collectMoveTargetDirs,
+} from '../lib/treeTargets';
 
 export type FileActionDialogState =
   | {
@@ -16,6 +28,10 @@ export type FileActionDialogState =
       parentDir: string;
     }
   | {
+      kind: 'move_entry';
+      entry: TreeEntry;
+    }
+  | {
       kind: 'trash_confirm';
       entry: TreeEntry;
       affectedSpaces: ProjectManifest[];
@@ -23,6 +39,8 @@ export type FileActionDialogState =
 
 interface FileActionDialogProps {
   dialog: FileActionDialogState | null;
+  vaultName: string;
+  entries: TreeEntry[];
   busy: boolean;
   error: string | null;
   onClose: () => void;
@@ -31,29 +49,69 @@ interface FileActionDialogProps {
     parentDir: string,
     rawName: string,
   ) => void;
+  onSubmitMove: (entry: TreeEntry, targetDir: string) => void;
   onConfirmTrash: (entry: TreeEntry) => void;
 }
 
 export function FileActionDialog({
   dialog,
+  vaultName,
+  entries,
   busy,
   error,
   onClose,
   onSubmitCreate,
+  onSubmitMove,
   onConfirmTrash,
 }: FileActionDialogProps) {
   const [name, setName] = useState('');
+  const [selectedParentDir, setSelectedParentDir] = useState('');
+  const [selectedMoveDir, setSelectedMoveDir] = useState('');
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const moveSelectRef = useRef<HTMLSelectElement | null>(null);
+
+  const rootLabel = `${vaultName || 'Vault'}（根目录）`;
+
+  const createDirs = useMemo(() => {
+    const dirs = collectCreateTargetDirs(entries);
+    if (
+      dialog &&
+      (dialog.kind === 'new_note' ||
+        dialog.kind === 'new_folder' ||
+        dialog.kind === 'new_file') &&
+      dialog.parentDir &&
+      !dirs.includes(dialog.parentDir)
+    ) {
+      return [...dirs, dialog.parentDir];
+    }
+    return dirs;
+  }, [entries, dialog]);
+
+  const moveTargets = useMemo(() => {
+    if (!dialog || dialog.kind !== 'move_entry') return [];
+    return collectMoveTargetDirs(entries, dialog.entry.path);
+  }, [entries, dialog]);
 
   useEffect(() => {
     if (!dialog) return;
     if (dialog.kind === 'new_note') {
       setName('未命名笔记.md');
+      setSelectedParentDir(dialog.parentDir);
     } else if (dialog.kind === 'new_folder') {
       setName('新建文件夹');
+      setSelectedParentDir(dialog.parentDir);
     } else if (dialog.kind === 'new_file') {
       setName('');
+      setSelectedParentDir(dialog.parentDir);
+    } else if (dialog.kind === 'move_entry') {
+      const targets = collectMoveTargetDirs(entries, dialog.entry.path);
+      setSelectedMoveDir(targets.includes('') ? '' : (targets[0] ?? ''));
+      requestAnimationFrame(() => {
+        moveSelectRef.current?.focus();
+      });
+      return;
     }
+
     if (dialog.kind !== 'trash_confirm') {
       requestAnimationFrame(() => {
         const el = inputRef.current;
@@ -67,7 +125,7 @@ export function FileActionDialog({
         }
       });
     }
-  }, [dialog]);
+  }, [dialog, entries]);
 
   if (!dialog) return null;
 
@@ -148,6 +206,100 @@ export function FileActionDialog({
     );
   }
 
+  if (dialog.kind === 'move_entry') {
+    const isDir = dialog.entry.kind === 'dir';
+    const hasTargets = moveTargets.length > 0;
+    return (
+      <div
+        className="knote-modal-backdrop"
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget && !busy) onClose();
+        }}
+      >
+        <form
+          className="knote-file-dialog"
+          role="dialog"
+          aria-modal="true"
+          data-testid="file-dialog-move_entry"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!hasTargets || busy) return;
+            onSubmitMove(dialog.entry, selectedMoveDir);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && !busy) {
+              e.preventDefault();
+              onClose();
+            }
+          }}
+        >
+          <div className="knote-file-dialog-header">
+            <div className="knote-file-dialog-title">
+              <FolderInput size={15} strokeWidth={1.95} style={{ color: 'var(--accent)' }} />
+              <span>移动{isDir ? '文件夹' : '文件'}</span>
+            </div>
+            <button
+              type="button"
+              className="knote-btn knote-btn-icon"
+              aria-label="取消"
+              disabled={busy}
+              onClick={onClose}
+            >
+              <X size={14} />
+            </button>
+          </div>
+
+          <div className="knote-file-dialog-path">当前：{dialog.entry.path}</div>
+
+          {hasTargets ? (
+            <label className="knote-file-dialog-field">
+              <span className="knote-file-dialog-field-label">移动到</span>
+              <select
+                ref={moveSelectRef}
+                className="knote-input knote-file-dialog-select"
+                data-testid="file-dialog-move-select"
+                value={selectedMoveDir}
+                disabled={busy}
+                onChange={(e) => setSelectedMoveDir(e.target.value)}
+              >
+                {moveTargets.map((dir) => (
+                  <option key={dir || '__root__'} value={dir}>
+                    {dir ? `${dir}/` : rootLabel}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : (
+            <div className="knote-file-dialog-desc" style={{ color: 'var(--text-secondary)' }}>
+              当前没有其他可移动的目标目录。
+            </div>
+          )}
+
+          {error && <div className="knote-file-dialog-error">{error}</div>}
+
+          <div className="knote-file-dialog-footer">
+            <button
+              type="button"
+              className="knote-btn knote-btn-surface"
+              disabled={busy}
+              onClick={onClose}
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              className="knote-btn knote-btn-primary"
+              data-testid="file-dialog-submit"
+              disabled={!hasTargets || busy}
+            >
+              {busy ? '移动中…' : '移动'}
+            </button>
+          </div>
+        </form>
+      </div>
+    );
+  }
+
   const titleMap = {
     new_note: '新建笔记',
     new_folder: '新建文件夹',
@@ -180,7 +332,7 @@ export function FileActionDialog({
         onSubmit={(e) => {
           e.preventDefault();
           if (!name.trim() || busy) return;
-          onSubmitCreate(dialog.kind, dialog.parentDir, name.trim());
+          onSubmitCreate(dialog.kind, selectedParentDir, name.trim());
         }}
         onKeyDown={(e) => {
           if (e.key === 'Escape' && !busy) {
@@ -205,9 +357,22 @@ export function FileActionDialog({
           </button>
         </div>
 
-        <div className="knote-file-dialog-path">
-          位置：{dialog.parentDir ? `${dialog.parentDir}/` : 'Vault 根目录 /'}
-        </div>
+        <label className="knote-file-dialog-field">
+          <span className="knote-file-dialog-field-label">位置</span>
+          <select
+            className="knote-input knote-file-dialog-select"
+            data-testid="file-dialog-parent-select"
+            value={selectedParentDir}
+            disabled={busy}
+            onChange={(e) => setSelectedParentDir(e.target.value)}
+          >
+            {createDirs.map((dir) => (
+              <option key={dir || '__root__'} value={dir}>
+                {dir ? `${dir}/` : rootLabel}
+              </option>
+            ))}
+          </select>
+        </label>
 
         <input
           ref={inputRef}

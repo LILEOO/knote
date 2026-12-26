@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   Check,
@@ -32,6 +33,7 @@ import {
 } from '../lib/coreClient';
 import {
   canDropIntoDir,
+  hasParentDir,
   normRelKey,
   parentDirOf,
 } from '../lib/treeTargets';
@@ -276,9 +278,10 @@ function TreeNode({
   inboxDirKey,
   protectedPaths,
   renamingPath,
-  dragSourceRef,
+  activeDragPath,
   dropTargetDir,
-  setDropTargetDir,
+  onStartPointerDrag,
+  shouldSuppressClick,
   onToggleDir,
   onSelectNote,
   onToggleSpace,
@@ -313,9 +316,10 @@ function TreeNode({
   inboxDirKey: string | null;
   protectedPaths: string[];
   renamingPath: string | null;
-  dragSourceRef: React.MutableRefObject<string | null>;
+  activeDragPath: string | null;
   dropTargetDir: string | null;
-  setDropTargetDir: (dir: string | null) => void;
+  onStartPointerDrag: (entry: TreeEntry, e: React.PointerEvent) => void;
+  shouldSuppressClick: () => boolean;
   onToggleDir: (path: string) => void;
   onSelectNote: (path: string, opts?: { split?: boolean }) => void;
   onToggleSpace: (entry: TreeEntry, currentSpace: ProjectManifest | null) => void;
@@ -357,6 +361,7 @@ function TreeNode({
   const repoCount = directSpace?.repos.length ?? 0;
   const warn = directSpace ? hasSpaceWarning(directSpace) : false;
   const isDropTarget = isDir && dropTargetDir === entry.path;
+  const isDragging = activeDragPath === entry.path;
 
   const displayName =
     entry.kind === 'file' ? entry.name.replace(/\.md$/i, '') : entry.name;
@@ -392,12 +397,14 @@ function TreeNode({
         <div
           role="button"
           tabIndex={0}
-          draggable={!isRenaming}
           className="knote-tree-row"
           data-active={isActive}
           data-space={directSpace ? 'true' : undefined}
           data-revealed={revealedPath === entry.path ? 'true' : undefined}
+          data-drop-dir={isDir ? entry.path : undefined}
+          data-drop-surface={isDir ? 'dir' : undefined}
           data-drop-target={isDropTarget ? 'true' : undefined}
+          data-dragging={isDragging ? 'true' : undefined}
           data-testid={`tree-item-${entry.path}`}
           style={{ paddingLeft: `${8 + depth * 12}px` }}
           title={
@@ -407,8 +414,12 @@ function TreeNode({
                 ? `${entry.path}（只读保护区：仅人类编辑器保存）`
                 : entry.path
           }
-          onClick={() => {
+          onPointerDown={(e) => {
             if (isRenaming) return;
+            onStartPointerDrag(entry, e);
+          }}
+          onClick={() => {
+            if (isRenaming || shouldSuppressClick()) return;
             if (isDir) {
               onToggleDir(entry.path);
             } else {
@@ -425,43 +436,6 @@ function TreeNode({
               if (isDir) onToggleDir(entry.path);
               else onSelectNote(entry.path);
             }
-          }}
-          onDragStart={(e) => {
-            dragSourceRef.current = entry.path;
-            e.dataTransfer.setData('text/plain', entry.path);
-            e.dataTransfer.effectAllowed = 'move';
-          }}
-          onDragEnd={() => {
-            dragSourceRef.current = null;
-            setDropTargetDir(null);
-          }}
-          onDragOver={(e) => {
-            if (!isDir) return;
-            const src = dragSourceRef.current;
-            if (!canDropIntoDir(src, entry.path)) return;
-            e.preventDefault();
-            e.stopPropagation();
-            e.dataTransfer.dropEffect = 'move';
-            if (dropTargetDir !== entry.path) {
-              setDropTargetDir(entry.path);
-            }
-          }}
-          onDragLeave={(e) => {
-            if (!isDir) return;
-            if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
-            if (dropTargetDir === entry.path) {
-              setDropTargetDir(null);
-            }
-          }}
-          onDrop={(e) => {
-            if (!isDir) return;
-            const src = dragSourceRef.current || e.dataTransfer.getData('text/plain');
-            setDropTargetDir(null);
-            dragSourceRef.current = null;
-            if (!canDropIntoDir(src, entry.path)) return;
-            e.preventDefault();
-            e.stopPropagation();
-            onMoveEntry(src, entry.path);
           }}
         >
           {isDir ? (
@@ -589,9 +563,10 @@ function TreeNode({
               inboxDirKey={inboxDirKey}
               protectedPaths={protectedPaths}
               renamingPath={renamingPath}
-              dragSourceRef={dragSourceRef}
+              activeDragPath={activeDragPath}
               dropTargetDir={dropTargetDir}
-              setDropTargetDir={setDropTargetDir}
+              onStartPointerDrag={onStartPointerDrag}
+              shouldSuppressClick={shouldSuppressClick}
               onToggleDir={onToggleDir}
               onSelectNote={onSelectNote}
               onToggleSpace={onToggleSpace}
@@ -673,12 +648,160 @@ export function Sidebar({
   const [collapsedSpaces, setCollapsedSpaces] = useState<Set<string>>(new Set());
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [dropTargetDir, setDropTargetDir] = useState<string | null>(null);
+  const [dropTargetSurface, setDropTargetSurface] = useState<'vault-row' | 'nav' | 'dir' | null>(null);
+  const [pointerDrag, setPointerDrag] = useState<{
+    entry: TreeEntry;
+    startX: number;
+    startY: number;
+    x: number;
+    y: number;
+    active: boolean;
+  } | null>(null);
   const [revealedPath, setRevealedPath] = useState<string | null>(null);
   const [vaultMenuOpen, setVaultMenuOpen] = useState(false);
   const [manualVaultPathOpen, setManualVaultPathOpen] = useState(false);
   const [manualVaultPath, setManualVaultPath] = useState('');
-  const dragSourceRef = useRef<string | null>(null);
+  const pointerDragRef = useRef<{
+    entry: TreeEntry;
+    startX: number;
+    startY: number;
+    x: number;
+    y: number;
+    active: boolean;
+  } | null>(null);
+  const dropTargetRef = useRef<string | null>(null);
+  const dropSurfaceRef = useRef<'vault-row' | 'nav' | 'dir' | null>(null);
+  const suppressClickRef = useRef<boolean>(false);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const onMoveEntryRef = useRef(onMoveEntry);
+  onMoveEntryRef.current = onMoveEntry;
+  const navRef = useRef<HTMLElement | null>(null);
   const vaultMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
+  const shouldSuppressClick = useCallback(() => suppressClickRef.current, []);
+
+  const handleStartPointerDrag = useCallback(
+    (entry: TreeEntry, e: React.PointerEvent) => {
+      if (e.button !== 0 || renamingPath !== null || vaultMenuOpen) return;
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl?.closest('input, button, select, textarea')) return;
+
+      dragCleanupRef.current?.();
+      suppressClickRef.current = false;
+
+      const initial = {
+        entry,
+        startX: e.clientX,
+        startY: e.clientY,
+        x: e.clientX,
+        y: e.clientY,
+        active: false,
+      };
+      pointerDragRef.current = initial;
+      dropTargetRef.current = null;
+      const prevUserSelect = document.body.style.userSelect;
+
+      const teardown = (commit: boolean) => {
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerUp);
+        window.removeEventListener('pointercancel', onPointerCancel);
+        window.removeEventListener('keydown', onKeyDown);
+        dragCleanupRef.current = null;
+        document.body.style.userSelect = prevUserSelect;
+
+        const cur = pointerDragRef.current;
+        const target = dropTargetRef.current;
+        pointerDragRef.current = null;
+        dropTargetRef.current = null;
+        dropSurfaceRef.current = null;
+        setPointerDrag(null);
+        setDropTargetDir(null);
+        setDropTargetSurface(null);
+
+        if (cur?.active) {
+          suppressClickRef.current = true;
+          window.setTimeout(() => {
+            suppressClickRef.current = false;
+          }, 0);
+          if (commit && target !== null && canDropIntoDir(cur.entry.path, target)) {
+            onMoveEntryRef.current(cur.entry.path, target);
+          }
+        }
+      };
+
+      const onPointerMove = (ev: PointerEvent) => {
+        const cur = pointerDragRef.current;
+        if (!cur) return;
+        const dist = Math.hypot(ev.clientX - cur.startX, ev.clientY - cur.startY);
+        if (!cur.active) {
+          if (dist < 5) return;
+          cur.active = true;
+          document.body.style.userSelect = 'none';
+        }
+        cur.x = ev.clientX;
+        cur.y = ev.clientY;
+        setPointerDrag({ ...cur });
+
+        const hit = document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null;
+        const dropHost = hit?.closest<HTMLElement>('[data-drop-dir]') ?? null;
+        const candidate = dropHost?.dataset.dropDir ?? null;
+        const rawSurface = dropHost?.dataset.dropSurface;
+        const candidateSurface: 'vault-row' | 'nav' | 'dir' | null =
+          rawSurface === 'vault-row' || rawSurface === 'nav' || rawSurface === 'dir'
+            ? rawSurface
+            : null;
+        const isValidTarget =
+          candidate !== null && canDropIntoDir(cur.entry.path, candidate);
+        const nextTarget = isValidTarget ? candidate : null;
+        const nextSurface = isValidTarget ? candidateSurface : null;
+        if (dropTargetRef.current !== nextTarget || dropSurfaceRef.current !== nextSurface) {
+          dropTargetRef.current = nextTarget;
+          dropSurfaceRef.current = nextSurface;
+          setDropTargetDir(nextTarget);
+          setDropTargetSurface(nextSurface);
+        }
+
+        const navEl = navRef.current;
+        if (navEl) {
+          const rect = navEl.getBoundingClientRect();
+          if (ev.clientX >= rect.left && ev.clientX <= rect.right) {
+            if (ev.clientY >= rect.top && ev.clientY < rect.top + 32) {
+              navEl.scrollTop -= 12;
+            } else if (ev.clientY <= rect.bottom && ev.clientY > rect.bottom - 32) {
+              navEl.scrollTop += 12;
+            }
+          }
+        }
+      };
+
+      const onPointerUp = () => teardown(true);
+      const onPointerCancel = () => teardown(false);
+      const onKeyDown = (ev: KeyboardEvent) => {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          teardown(false);
+        }
+      };
+
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', onPointerUp);
+      window.addEventListener('pointercancel', onPointerCancel);
+      window.addEventListener('keydown', onKeyDown);
+      dragCleanupRef.current = () => teardown(false);
+    },
+    [renamingPath, vaultMenuOpen],
+  );
+
+  const activeDragEntry = pointerDrag?.active ? pointerDrag.entry : null;
+  const activeDragPath = activeDragEntry?.path ?? null;
+  const isDraggingNested = activeDragEntry !== null && hasParentDir(activeDragEntry.path);
 
   useEffect(() => {
     if (!vaultMenuOpen) return;
@@ -871,8 +994,21 @@ export function Sidebar({
         </button>
       </div>
 
-      {/* Vault Switcher Dropdown Row + Tree Actions */}
-      <div className="knote-sidebar-vault-row" ref={vaultMenuRef} style={{ position: 'relative' }}>
+      {/* Vault Switcher Dropdown Row + Tree Actions + Explicit Root Dropzone */}
+      <div
+        className="knote-sidebar-vault-row"
+        ref={vaultMenuRef}
+        data-testid="vault-root-dropzone"
+        data-drop-dir=""
+        data-drop-surface="vault-row"
+        data-drop-ready={isDraggingNested ? 'true' : undefined}
+        data-drop-target={
+          isDraggingNested && dropTargetDir === '' && dropTargetSurface === 'vault-row'
+            ? 'true'
+            : undefined
+        }
+        style={{ position: 'relative' }}
+      >
         <button
           type="button"
           className="knote-vault-switcher-btn"
@@ -891,37 +1027,43 @@ export function Sidebar({
           <ChevronDown size={12} strokeWidth={2} style={{ flexShrink: 0, opacity: 0.65 }} />
         </button>
 
-        <div className="knote-sidebar-vault-actions">
-          <button
-            type="button"
-            className="knote-btn knote-btn-icon"
-            title="新建笔记 (⌘N)"
-            aria-label="新建笔记"
-            data-testid="new-note-btn"
-            onClick={() => onNewNote('')}
-          >
-            <FilePlus size={14} strokeWidth={1.85} />
-          </button>
-          <button
-            type="button"
-            className="knote-btn knote-btn-icon"
-            title="新建文件夹 (⌘⇧N)"
-            aria-label="新建文件夹"
-            data-testid="new-folder-btn"
-            onClick={() => onNewFolder('')}
-          >
-            <FolderPlus size={14} strokeWidth={1.85} />
-          </button>
-          <button
-            type="button"
-            className="knote-btn knote-btn-icon"
-            title="刷新目录"
-            aria-label="刷新目录"
-            onClick={onRefresh}
-          >
-            <RefreshCw size={13.5} strokeWidth={1.8} />
-          </button>
-        </div>
+        {isDraggingNested ? (
+          <span className="knote-root-drop-hint" data-testid="vault-root-drop-hint">
+            放回根目录
+          </span>
+        ) : (
+          <div className="knote-sidebar-vault-actions">
+            <button
+              type="button"
+              className="knote-btn knote-btn-icon"
+              title="新建笔记 (⌘N)"
+              aria-label="新建笔记"
+              data-testid="new-note-btn"
+              onClick={() => onNewNote('')}
+            >
+              <FilePlus size={14} strokeWidth={1.85} />
+            </button>
+            <button
+              type="button"
+              className="knote-btn knote-btn-icon"
+              title="新建文件夹 (⌘⇧N)"
+              aria-label="新建文件夹"
+              data-testid="new-folder-btn"
+              onClick={() => onNewFolder('')}
+            >
+              <FolderPlus size={14} strokeWidth={1.85} />
+            </button>
+            <button
+              type="button"
+              className="knote-btn knote-btn-icon"
+              title="刷新目录"
+              aria-label="刷新目录"
+              onClick={onRefresh}
+            >
+              <RefreshCw size={13.5} strokeWidth={1.8} />
+            </button>
+          </div>
+        )}
 
         {vaultMenuOpen && (
           <div
@@ -1098,32 +1240,16 @@ export function Sidebar({
         onRevealVault={() => onRevealInFinder('')}
       >
         <nav
+          ref={navRef}
           data-testid="vault-tree"
           className="knote-sidebar-nav"
-          data-drop-target={dropTargetDir === '' ? 'true' : undefined}
-          onDragOver={(e) => {
-            const src = dragSourceRef.current;
-            if (!canDropIntoDir(src, '')) return;
-            e.preventDefault();
-            e.dataTransfer.dropEffect = 'move';
-            if (dropTargetDir !== '') {
-              setDropTargetDir('');
-            }
-          }}
-          onDragLeave={(e) => {
-            if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
-            if (dropTargetDir === '') {
-              setDropTargetDir(null);
-            }
-          }}
-          onDrop={(e) => {
-            const src = dragSourceRef.current || e.dataTransfer.getData('text/plain');
-            setDropTargetDir(null);
-            dragSourceRef.current = null;
-            if (!canDropIntoDir(src, '')) return;
-            e.preventDefault();
-            onMoveEntry(src, '');
-          }}
+          data-drop-dir=""
+          data-drop-surface="nav"
+          data-drop-target={
+            isDraggingNested && dropTargetDir === '' && dropTargetSurface === 'nav'
+              ? 'true'
+              : undefined
+          }
         >
           {loading && visibleEntries.length === 0 ? (
             <div className="knote-sidebar-empty">正在读取 Vault…</div>
@@ -1147,9 +1273,10 @@ export function Sidebar({
                     inboxDirKey={inboxDirKey}
                     protectedPaths={protectedPaths}
                     renamingPath={renamingPath}
-                    dragSourceRef={dragSourceRef}
+                    activeDragPath={activeDragPath}
                     dropTargetDir={dropTargetDir}
-                    setDropTargetDir={setDropTargetDir}
+                    onStartPointerDrag={handleStartPointerDrag}
+                    shouldSuppressClick={shouldSuppressClick}
                     onToggleDir={handleToggleDir}
                     onSelectNote={onSelectNote}
                     onToggleSpace={onToggleSpace}
@@ -1229,14 +1356,22 @@ export function Sidebar({
                         className="knote-tree-row"
                         data-active={isSelected && !activePath}
                         data-space="true"
+                        data-drop-dir={!isMissing ? space.vault_dir : undefined}
+                        data-drop-surface={!isMissing ? 'dir' : undefined}
+                        data-drop-target={!isMissing && dropTargetDir === space.vault_dir ? 'true' : undefined}
+                        data-dragging={activeDragPath === space.vault_dir ? 'true' : undefined}
                         data-testid={`space-item-${space.vault_dir}`}
                         title={
                           isMissing
                             ? `${space.vault_dir}（原目录已失联）`
                             : space.vault_dir
                         }
+                        onPointerDown={(e) => {
+                          if (!canRename || isRenaming) return;
+                          handleStartPointerDrag(syntheticEntry, e);
+                        }}
                         onClick={() => {
-                          if (isRenaming) return;
+                          if (isRenaming || shouldSuppressClick()) return;
                           onSelectProject(space.id);
                           handleToggleSpaceExpand(space.id);
                         }}
@@ -1332,9 +1467,10 @@ export function Sidebar({
                             inboxDirKey={inboxDirKey}
                             protectedPaths={protectedPaths}
                             renamingPath={renamingPath}
-                            dragSourceRef={dragSourceRef}
+                            activeDragPath={activeDragPath}
                             dropTargetDir={dropTargetDir}
-                            setDropTargetDir={setDropTargetDir}
+                            onStartPointerDrag={handleStartPointerDrag}
+                            shouldSuppressClick={shouldSuppressClick}
                             onToggleDir={handleToggleDir}
                             onSelectNote={onSelectNote}
                             onToggleSpace={onToggleSpace}
@@ -1427,6 +1563,42 @@ export function Sidebar({
           </button>
         </div>
       </div>
+
+      {pointerDrag?.active &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="knote-tree-drag-ghost"
+            data-testid="tree-drag-ghost"
+            style={{
+              transform: `translate3d(${pointerDrag.x + 12}px, ${pointerDrag.y + 12}px, 0)`,
+            }}
+          >
+            {pointerDrag.entry.kind === 'dir' ? (
+              <Folder
+                size={13.5}
+                strokeWidth={1.85}
+                style={{ color: 'var(--accent)', flexShrink: 0 }}
+              />
+            ) : (
+              fileIcon(pointerDrag.entry.name, true)
+            )}
+            <span className="knote-ellipsis" style={{ maxWidth: 160 }}>
+              {pointerDrag.entry.kind === 'file'
+                ? pointerDrag.entry.name.replace(/\.md$/i, '')
+                : pointerDrag.entry.name}
+            </span>
+            {dropTargetDir !== null && (
+              <span className="knote-tree-drag-ghost-target">
+                →{' '}
+                {dropTargetDir === ''
+                  ? `${vaultName || 'Vault'} 根目录`
+                  : dropTargetDir.split('/').pop()}
+              </span>
+            )}
+          </div>,
+          document.body,
+        )}
     </aside>
   );
 }

@@ -1172,4 +1172,138 @@ test.describe('V0.2 Obsidian Workbench Tracer Bullet', () => {
       await localCleanup();
     }
   });
+
+  test('macOS titlebar non-overlap, root-default create dialog, pointer drag to root dropzone, and context-menu move', async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    const unexpectedHttpErrors: string[] = [];
+
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('response', (res) => {
+      if (res.status() >= 400) {
+        unexpectedHttpErrors.push(`${res.status()} ${res.url()}`);
+      }
+    });
+
+    const nestedNotePath = path.join(vaultDir, '2026网站复刻交接/焦点笔记.md');
+    fs.writeFileSync(nestedNotePath, '# 焦点笔记\n\n用于验证顶栏新建目录默认落在根目录。\n');
+
+    const appUrl = `${viteUrl}/?api=${encodeURIComponent(
+      `http://127.0.0.1:${coreReady.http_port}`,
+    )}&token=${encodeURIComponent(readHumanToken(runtimeDir))}`;
+    await page.goto(appUrl, { waitUntil: 'networkidle' });
+
+    // 1. Simulate macOS Tauri Overlay titlebar (`html.is-tauri` adds 80px traffic-light padding)
+    await page.evaluate(() => {
+      document.documentElement.classList.add('is-tauri');
+    });
+    const brandBox = await page.getByTestId('sidebar-brand').boundingBox();
+    const collapseBox = await page.getByTestId('sidebar-collapse-btn').boundingBox();
+    const newNoteBox = await page.getByTestId('new-note-btn').boundingBox();
+    const newFolderBox = await page.getByTestId('new-folder-btn').boundingBox();
+    const vaultRowBox = await page.getByTestId('vault-root-dropzone').boundingBox();
+    expect(brandBox).not.toBeNull();
+    expect(collapseBox).not.toBeNull();
+    expect(newNoteBox).not.toBeNull();
+    expect(newFolderBox).not.toBeNull();
+    expect(vaultRowBox).not.toBeNull();
+    // Brand text and collapse button must never intersect on the top overlay bar
+    expect(brandBox!.x + brandBox!.width).toBeLessThanOrEqual(collapseBox!.x + 1);
+    // Create buttons live below the titlebar inside the Vault row and never overlap Knote brand
+    expect(newNoteBox!.y).toBeGreaterThanOrEqual(brandBox!.y + brandBox!.height - 1);
+    expect(newFolderBox!.y).toBeGreaterThanOrEqual(vaultRowBox!.y - 2);
+    expect(newFolderBox!.x + newFolderBox!.width).toBeLessThanOrEqual(
+      vaultRowBox!.x + vaultRowBox!.width + 2,
+    );
+
+    // 2. Open a nested note inside 2026网站复刻交接/, click top [+文件夹], verify default is Vault root ("")
+    await page.getByTestId('tree-item-2026网站复刻交接/焦点笔记.md').click();
+    await expect(page.getByTestId('note-title')).toContainText('焦点笔记');
+
+    await page.getByTestId('new-folder-btn').click();
+    await expect(page.getByTestId('file-dialog-new_folder')).toBeVisible();
+    await expect(page.getByTestId('file-dialog-parent-select')).toHaveValue('');
+    await page.getByTestId('file-dialog-input').fill('戴文相关研究');
+    await page.getByTestId('file-dialog-submit').click();
+    await expect(page.getByTestId('tree-item-戴文相关研究')).toBeVisible();
+    await expect(page.getByTestId('tree-item-2026网站复刻交接/戴文相关研究')).toHaveCount(0);
+
+    // Switch target directory inside dialog to create a subfolder inside 2026网站复刻交接/
+    await page.getByTestId('new-folder-btn').click();
+    await page.getByTestId('file-dialog-parent-select').selectOption('2026网站复刻交接');
+    await page.getByTestId('file-dialog-input').fill('子调研');
+    await page.getByTestId('file-dialog-submit').click();
+    await expect(page.getByTestId('tree-item-2026网站复刻交接/子调研')).toBeVisible();
+
+    // 3. Pointer-Event drag: pressing Escape mid-drag aborts cleanly without moving
+    const nestedDirRow = page.getByTestId('tree-item-2026网站复刻交接/子调研');
+    const rootDropzone = page.getByTestId('vault-root-dropzone');
+    const srcBox = (await nestedDirRow.boundingBox())!;
+    const rootBox = (await rootDropzone.boundingBox())!;
+
+    await page.mouse.move(srcBox.x + srcBox.width / 2, srcBox.y + srcBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(rootBox.x + rootBox.width / 2, rootBox.y + rootBox.height / 2, {
+      steps: 8,
+    });
+    await expect(page.getByTestId('tree-drag-ghost')).toBeVisible();
+    await expect(rootDropzone).toHaveAttribute('data-drop-target', 'true');
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    await expect(page.getByTestId('tree-drag-ghost')).toHaveCount(0);
+    await expect(page.getByTestId('tree-item-2026网站复刻交接/子调研')).toBeVisible();
+    await expect(page.getByTestId('tree-item-子调研')).toHaveCount(0);
+
+    // 4. Pointer-Event drag nested folder out to LEO_NOTE root dropzone -> moves to root & persists
+    await page.mouse.move(srcBox.x + srcBox.width / 2, srcBox.y + srcBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(rootBox.x + rootBox.width / 2, rootBox.y + rootBox.height / 2, {
+      steps: 8,
+    });
+    await expect(rootDropzone).toHaveAttribute('data-drop-target', 'true');
+    await page.mouse.up();
+    await expect(page.getByTestId('tree-item-子调研')).toBeVisible();
+    await expect(page.getByTestId('tree-item-2026网站复刻交接/子调研')).toHaveCount(0);
+    await page.reload({ waitUntil: 'networkidle' });
+    await expect(page.getByTestId('tree-item-子调研')).toBeVisible();
+
+    // Dragging a root-level folder over root dropzone must NOT highlight root dropzone or move
+    const rootDirRow = page.getByTestId('tree-item-戴文相关研究');
+    const rootDirBox = (await rootDirRow.boundingBox())!;
+    const reloadedRootBox = (await page.getByTestId('vault-root-dropzone').boundingBox())!;
+    await page.mouse.move(rootDirBox.x + rootDirBox.width / 2, rootDirBox.y + rootDirBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(
+      reloadedRootBox.x + reloadedRootBox.width / 2,
+      reloadedRootBox.y + reloadedRootBox.height / 2,
+      { steps: 8 },
+    );
+    await expect(page.getByTestId('vault-root-dropzone')).not.toHaveAttribute(
+      'data-drop-target',
+      'true',
+    );
+    await page.mouse.up();
+    await expect(page.getByTestId('tree-item-戴文相关研究')).toBeVisible();
+
+    // 5. Context menu 「移动到…」 moves folder into 2026网站复刻交接/ and persists across reload
+    await page.getByTestId('tree-item-戴文相关研究').click({ button: 'right' });
+    await page.getByTestId('ctx-move-entry').click();
+    await expect(page.getByTestId('file-dialog-move_entry')).toBeVisible();
+    await page.getByTestId('file-dialog-move-select').selectOption('2026网站复刻交接');
+    await page.getByTestId('file-dialog-submit').click();
+    await expect(page.getByTestId('tree-item-2026网站复刻交接/戴文相关研究')).toBeVisible();
+    await page.reload({ waitUntil: 'networkidle' });
+    await expect(page.getByTestId('tree-item-2026网站复刻交接/戴文相关研究')).toBeVisible();
+
+    // Hard-gate assertions
+    await assertMediaIntact(page);
+    expect(unexpectedHttpErrors, `unexpected HTTP >= 400: ${unexpectedHttpErrors.join(', ')}`).toEqual([]);
+    expect(consoleErrors, `console errors: ${consoleErrors.join('\n')}`).toEqual([]);
+    expect(pageErrors, `page errors: ${pageErrors.join('\n')}`).toEqual([]);
+  });
 });

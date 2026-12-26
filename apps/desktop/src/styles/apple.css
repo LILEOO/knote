@@ -4896,6 +4896,82 @@ html:not(.is-tauri) .knote-titlebar-drag {
   flex-shrink: 0;
 }
 
+/* Auto-updater banner & Settings card details */
+.knote-update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px;
+  margin: 10px 18px 0;
+  border-radius: 12px;
+  background: var(--accent-soft);
+  border: 1px solid rgba(0, 122, 255, 0.25);
+  color: var(--text-primary);
+  font-size: 12.5px;
+}
+
+.knote-update-banner-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.knote-update-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.knote-update-detail-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--hairline);
+}
+
+.knote-update-notes {
+  margin: 0;
+  max-height: 140px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  background: var(--bg-canvas);
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.knote-update-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.knote-update-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--hairline-strong);
+  overflow: hidden;
+}
+
+.knote-update-progress-fill {
+  height: 100%;
+  border-radius: 9999px;
+  background: var(--accent);
+  transition: width 160ms var(--ease-out);
+}
+
 .knote-sidebar-nav[data-drop-target="true"] {
   outline: 1.5px dashed var(--accent);
   outline-offset: -4px;

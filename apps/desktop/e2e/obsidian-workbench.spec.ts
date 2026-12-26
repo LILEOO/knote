@@ -1364,4 +1364,108 @@ test.describe('V0.2 Obsidian Workbench Tracer Bullet', () => {
     expect(consoleErrors, `console errors: ${consoleErrors.join('\n')}`).toEqual([]);
     expect(pageErrors, `page errors: ${pageErrors.join('\n')}`).toEqual([]);
   });
+
+  test('auto-updater: silent startup banner, dismiss persistence, settings toggle, progress install, and error handling', async ({
+    page,
+  }) => {
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    const unexpectedHttpErrors: string[] = [];
+
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('response', (res) => {
+      if (res.status() >= 400) {
+        unexpectedHttpErrors.push(`${res.status()} ${res.url()}`);
+      }
+    });
+
+    await page.addInitScript(() => {
+      (window as unknown as { __KNOTE_RELAUNCH_COUNT__?: number }).__KNOTE_RELAUNCH_COUNT__ = 0;
+      (window as unknown as { __KNOTE_UPDATER_MODE__?: string }).__KNOTE_UPDATER_MODE__ = 'available';
+      window.__KNOTE_UPDATER_MOCK__ = {
+        async check() {
+          const mode = (window as unknown as { __KNOTE_UPDATER_MODE__?: string }).__KNOTE_UPDATER_MODE__;
+          if (mode === 'error') {
+            throw new Error('网络不可达（模拟）');
+          }
+          if (mode === 'up_to_date') {
+            return null;
+          }
+          return {
+            version: '0.2.9',
+            currentVersion: '0.2.0',
+            date: '2026-12-26T12:00:00Z',
+            body: '- 修复侧栏拖拽\n- 新增应用内自动更新',
+            async downloadAndInstall(onProgress) {
+              onProgress({ downloadedBytes: 2 * 1024 * 1024, totalBytes: 8 * 1024 * 1024, percent: 25 });
+              await new Promise((r) => setTimeout(r, 80));
+              onProgress({ downloadedBytes: 8 * 1024 * 1024, totalBytes: 8 * 1024 * 1024, percent: 100 });
+            },
+            async relaunch() {
+              const w = window as unknown as { __KNOTE_RELAUNCH_COUNT__?: number };
+              w.__KNOTE_RELAUNCH_COUNT__ = (w.__KNOTE_RELAUNCH_COUNT__ ?? 0) + 1;
+            },
+          };
+        },
+      };
+    });
+
+    const appUrl = `${viteUrl}/?api=${encodeURIComponent(
+      `http://127.0.0.1:${coreReady.http_port}`,
+    )}&token=${encodeURIComponent(readHumanToken(runtimeDir))}`;
+    await page.goto(appUrl, { waitUntil: 'networkidle' });
+
+    // 1. Silent startup check shows dismissible banner
+    const banner = page.getByTestId('update-available-banner');
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText('v0.2.9');
+    await page.getByTestId('update-banner-dismiss-btn').click();
+    await expect(banner).toHaveCount(0);
+
+    // 2. Open Settings -> updater card shows version, notes, and auto-check toggle persists
+    await page.getByTestId('settings-trigger').click();
+    await expect(page.getByTestId('settings-updater-card')).toBeVisible();
+    await expect(page.getByTestId('settings-update-available')).toContainText('v0.2.9');
+    await expect(page.getByTestId('settings-update-notes')).toContainText('新增应用内自动更新');
+
+    const autoToggle = page.getByTestId('settings-auto-update-toggle');
+    await expect(autoToggle).toHaveAttribute('aria-checked', 'true');
+    await autoToggle.click();
+    await expect(autoToggle).toHaveAttribute('aria-checked', 'false');
+
+    // 3. Install update -> streams progress and invokes relaunch hook
+    await page.getByTestId('settings-install-update-btn').click();
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () => (window as unknown as { __KNOTE_RELAUNCH_COUNT__?: number }).__KNOTE_RELAUNCH_COUNT__ ?? 0,
+        ),
+      )
+      .toBe(1);
+
+    // 4. Manual check error surfaces readable error state without console errors
+    await page.evaluate(() => {
+      (window as unknown as { __KNOTE_UPDATER_MODE__?: string }).__KNOTE_UPDATER_MODE__ = 'error';
+    });
+    await page.getByTestId('settings-check-update-btn').click();
+    await expect(page.getByTestId('settings-update-error')).toContainText('网络不可达（模拟）');
+
+    // Reload -> auto-check toggle persisted as false (no banner)
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.getByTestId('settings-trigger').click();
+    await expect(page.getByTestId('settings-auto-update-toggle')).toHaveAttribute(
+      'aria-checked',
+      'false',
+    );
+    await expect(page.getByTestId('update-available-banner')).toHaveCount(0);
+
+    // Hard-gate assertions
+    await assertMediaIntact(page);
+    expect(unexpectedHttpErrors, `unexpected HTTP >= 400: ${unexpectedHttpErrors.join(', ')}`).toEqual([]);
+    expect(consoleErrors, `console errors: ${consoleErrors.join('\n')}`).toEqual([]);
+    expect(pageErrors, `page errors: ${pageErrors.join('\n')}`).toEqual([]);
+  });
 });

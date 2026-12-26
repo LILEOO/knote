@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowUpCircle,
   Check,
   Copy,
   Database,
+  ExternalLink,
   FolderOpen,
   History,
   KeyRound,
@@ -34,6 +36,13 @@ import {
   type VaultSettings,
 } from '../lib/coreClient';
 import type { EditorPreferences, ThemePreference } from '../lib/preferences';
+import {
+  formatBytes,
+  KNOTE_RELEASES_URL,
+  type UpdateDownloadProgress,
+  type UpdateMetadata,
+  type UpdaterState,
+} from '../lib/updater';
 
 type SettingsSection =
   | 'general'
@@ -47,6 +56,7 @@ type SettingsSection =
 
 interface SettingsModalProps {
   open: boolean;
+  appVersion: string;
   vaultName: string;
   vaultRoot: string;
   vaultId: string;
@@ -56,6 +66,12 @@ interface SettingsModalProps {
   vaultSettings: VaultSettings;
   prefs: EditorPreferences;
   recordingStatus: RecordingStatus | null;
+  updaterState: UpdaterState;
+  pendingUpdate: UpdateMetadata | null;
+  updateProgress: UpdateDownloadProgress | null;
+  updateError: string | null;
+  onCheckForUpdate: () => void;
+  onInstallUpdate: () => void;
   onClose: () => void;
   onUpdatePrefs: (patch: Partial<EditorPreferences>) => void;
   onUpdateVaultSettings: (next: VaultSettings) => Promise<VaultSettings>;
@@ -115,6 +131,7 @@ function collectDirs(entries: TreeEntry[], out: string[] = []): string[] {
 
 export function SettingsModal({
   open,
+  appVersion,
   vaultName,
   vaultRoot,
   vaultId,
@@ -124,6 +141,12 @@ export function SettingsModal({
   vaultSettings,
   prefs,
   recordingStatus,
+  updaterState,
+  pendingUpdate,
+  updateProgress,
+  updateError,
+  onCheckForUpdate,
+  onInstallUpdate,
   onClose,
   onUpdatePrefs,
   onUpdateVaultSettings,
@@ -884,6 +907,165 @@ export function SettingsModal({
 
                 {generalMsg && <div className="knote-form-feedback is-ok">{generalMsg}</div>}
                 {generalErr && <div className="knote-form-feedback is-err">{generalErr}</div>}
+
+                <div className="knote-settings-group" data-testid="settings-updater-card">
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div className="knote-switch-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <ArrowUpCircle size={14} strokeWidth={2} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                        <span>软件更新</span>
+                        <span className="knote-mini-badge" data-testid="settings-app-version">
+                          v{appVersion}
+                        </span>
+                      </div>
+                      <div className="knote-settings-desc">
+                        从 GitHub Releases 自动检查并验签安装最新版本（不会在写作或录音时强行重启）。
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="knote-btn knote-btn-surface"
+                      data-testid="settings-check-update-btn"
+                      disabled={
+                        updaterState === 'checking' ||
+                        updaterState === 'downloading' ||
+                        updaterState === 'installing'
+                      }
+                      onClick={onCheckForUpdate}
+                    >
+                      <RefreshCw
+                        size={13}
+                        className={updaterState === 'checking' ? 'knote-spin' : undefined}
+                      />
+                      <span>{updaterState === 'checking' ? '检查中…' : '检查更新'}</span>
+                    </button>
+                  </div>
+
+                  <div className="knote-switch-card is-compact">
+                    <div style={{ minWidth: 0 }}>
+                      <div className="knote-switch-title">启动时自动检查更新</div>
+                      <div className="knote-switch-desc">
+                        发现新版本时在顶部显示轻量提示条，由你决定何时下载并重启。
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={prefs.autoCheckUpdates}
+                      data-testid="settings-auto-update-toggle"
+                      className={`knote-ios-switch${prefs.autoCheckUpdates ? ' is-on' : ''}`}
+                      onClick={() =>
+                        onUpdatePrefs({ autoCheckUpdates: !prefs.autoCheckUpdates })
+                      }
+                    >
+                      <span className="knote-ios-switch-thumb" />
+                    </button>
+                  </div>
+
+                  {updaterState === 'up_to_date' && (
+                    <div className="knote-form-feedback is-ok" data-testid="settings-update-status">
+                      当前已是最新版本（v{appVersion}）。
+                    </div>
+                  )}
+
+                  {updaterState === 'unsupported' && (
+                    <div className="knote-settings-desc" data-testid="settings-update-status">
+                      应用内自动更新仅在 macOS 桌面端可用，可前往{' '}
+                      <a
+                        href={KNOTE_RELEASES_URL}
+                        target="_blank"
+                        rel="noreferrer"
+                        style={{ color: 'var(--accent)', display: 'inline-flex', alignItems: 'center', gap: 3 }}
+                      >
+                        GitHub Releases
+                        <ExternalLink size={11} />
+                      </a>{' '}
+                      查看最新版。
+                    </div>
+                  )}
+
+                  {pendingUpdate && (
+                    <div className="knote-update-detail-box" data-testid="settings-update-available">
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                        <strong style={{ fontSize: 13 }}>
+                          发现新版本 v{pendingUpdate.version}
+                        </strong>
+                        {pendingUpdate.date && (
+                          <span style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
+                            {pendingUpdate.date.slice(0, 10)}
+                          </span>
+                        )}
+                      </div>
+                      {pendingUpdate.body && (
+                        <pre className="knote-update-notes" data-testid="settings-update-notes">
+                          {pendingUpdate.body}
+                        </pre>
+                      )}
+
+                      {(updaterState === 'downloading' || updaterState === 'installing') && (
+                        <div className="knote-update-progress-wrap" data-testid="settings-update-progress">
+                          <div className="knote-update-progress-track">
+                            <div
+                              className="knote-update-progress-fill"
+                              style={{
+                                width: `${updateProgress?.percent ?? 15}%`,
+                              }}
+                            />
+                          </div>
+                          <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                            {updaterState === 'installing'
+                              ? '正在安装并准备重启…'
+                              : updateProgress?.totalBytes
+                                ? `已下载 ${formatBytes(updateProgress.downloadedBytes)} / ${formatBytes(updateProgress.totalBytes)}（${updateProgress.percent ?? 0}%）`
+                                : `已下载 ${formatBytes(updateProgress?.downloadedBytes ?? 0)}…`}
+                          </div>
+                        </div>
+                      )}
+
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 4 }}>
+                        <button
+                          type="button"
+                          className="knote-btn knote-btn-primary"
+                          data-testid="settings-install-update-btn"
+                          disabled={
+                            recordingActive ||
+                            updaterState === 'downloading' ||
+                            updaterState === 'installing'
+                          }
+                          onClick={onInstallUpdate}
+                        >
+                          {updaterState === 'downloading'
+                            ? '下载中…'
+                            : updaterState === 'installing'
+                              ? '安装并重启中…'
+                              : '立即下载并重启'}
+                        </button>
+                        {recordingActive && (
+                          <span style={{ fontSize: 12, color: 'var(--semantic-orange)' }}>
+                            录音进行中，请停止录音后再更新
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {updateError && (
+                    <div className="knote-form-feedback is-err" data-testid="settings-update-error">
+                      {updateError}
+                    </div>
+                  )}
+
+                  <div className="knote-settings-desc" style={{ fontSize: 11.5 }}>
+                    提示：当前开源版采用 ad-hoc 签名（无 Apple Developer ID 公证），更新重启后 macOS 可能会重新提示确认 Keychain 或录音权限。
+                  </div>
+                </div>
               </div>
             )}
 

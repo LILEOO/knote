@@ -55,6 +55,7 @@ test('loadPreferences returns defaults and migrates legacy knote.theme', () => {
   assert.equal(DEFAULT_EDITOR_PREFERENCES.autoSaveEnabled, true);
   assert.equal(DEFAULT_EDITOR_PREFERENCES.autoSaveDelayMs, 1500);
   assert.equal(DEFAULT_EDITOR_PREFERENCES.showTechMeta, false);
+  assert.equal(DEFAULT_EDITOR_PREFERENCES.autoCheckUpdates, true);
 
   const legacyDark = makeStorage({ 'knote.theme': 'dark' });
   assert.equal(loadPreferences(legacyDark).theme, 'dark');
@@ -73,6 +74,7 @@ test('loadPreferences clamps invalid values and recovers from corrupt JSON', () 
       autoSaveEnabled: 'yes',
       autoSaveDelayMs: 10,
       showTechMeta: true,
+      autoCheckUpdates: 'nope',
     }),
   });
   const loaded = loadPreferences(outOfRange);
@@ -83,11 +85,16 @@ test('loadPreferences clamps invalid values and recovers from corrupt JSON', () 
   assert.equal(loaded.autoSaveEnabled, true);
   assert.equal(loaded.autoSaveDelayMs, 300);
   assert.equal(loaded.showTechMeta, true);
+  assert.equal(loaded.autoCheckUpdates, true);
 
   const fullWidth = makeStorage();
-  savePreferences({ ...DEFAULT_EDITOR_PREFERENCES, maxWidthCh: 0, fontSize: 16 }, fullWidth);
+  savePreferences(
+    { ...DEFAULT_EDITOR_PREFERENCES, maxWidthCh: 0, fontSize: 16, autoCheckUpdates: false },
+    fullWidth,
+  );
   assert.equal(loadPreferences(fullWidth).maxWidthCh, 0);
   assert.equal(loadPreferences(fullWidth).fontSize, 16);
+  assert.equal(loadPreferences(fullWidth).autoCheckUpdates, false);
 });
 
 test('resolveEffectiveTheme and applyPreferencesToDom apply CSS vars and theme dataset', () => {

@@ -11,6 +11,7 @@ export interface EditorPreferences {
   autoSaveEnabled: boolean;
   autoSaveDelayMs: number;
   showTechMeta: boolean;
+  autoCheckUpdates: boolean;
 }
 
 export interface StorageLike {
@@ -56,6 +57,7 @@ export const DEFAULT_EDITOR_PREFERENCES: EditorPreferences = {
   autoSaveEnabled: true,
   autoSaveDelayMs: 1500,
   showTechMeta: false,
+  autoCheckUpdates: true,
 };
 
 function clampNumber(raw: unknown, fallback: number, min: number, max: number): number {
@@ -93,6 +95,10 @@ function normalizePreferences(raw: Partial<Record<keyof EditorPreferences, unkno
       typeof raw.showTechMeta === 'boolean'
         ? raw.showTechMeta
         : DEFAULT_EDITOR_PREFERENCES.showTechMeta,
+    autoCheckUpdates:
+      typeof raw.autoCheckUpdates === 'boolean'
+        ? raw.autoCheckUpdates
+        : DEFAULT_EDITOR_PREFERENCES.autoCheckUpdates,
   };
 }
 

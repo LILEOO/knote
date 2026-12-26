@@ -8,6 +8,7 @@ import {
 } from 'react-resizable-panels';
 import {
   AlertTriangle,
+  ArrowUpCircle,
   Check,
   Columns2,
   FileText,
@@ -51,6 +52,15 @@ import { ImageViewer } from './ImageViewer';
 import { PdfViewer } from './PdfViewer';
 import { BinaryFileView } from './BinaryFileView';
 import { FileActionDialog, type FileActionDialogState } from './FileActionDialog';
+import {
+  checkForAppUpdate,
+  installAppUpdate,
+  isUpdaterSupported,
+  type UpdateDownloadProgress,
+  type UpdateInstallHandle,
+  type UpdateMetadata,
+  type UpdaterState,
+} from '../lib/updater';
 import { ProposalWorkbench } from './ProposalWorkbench';
 import { RightContextRail } from './RightContextRail';
 import { WelcomePane } from './WelcomePane';
@@ -246,6 +256,21 @@ export function AppShell() {
   const [vaultName, setVaultName] = useState('Vault');
   const [vaultRoot, setVaultRoot] = useState('');
   const [vaultId, setVaultId] = useState('');
+  const [appVersion, setAppVersion] = useState('0.2.0');
+  const [updaterState, setUpdaterState] = useState<UpdaterState>('idle');
+  const [pendingUpdate, setPendingUpdate] = useState<UpdateMetadata | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateDownloadProgress | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(() => {
+    try {
+      return window.sessionStorage.getItem('knote.dismissed_update_version');
+    } catch {
+      return null;
+    }
+  });
+  const pendingUpdateHandleRef = useRef<UpdateInstallHandle | null>(null);
+  const updaterBusyRef = useRef<boolean>(false);
+  const recordingStateRef = useRef<RecordingState>('idle');
   const [recentVaults, setRecentVaults] = useState<RecentVaultEntry[]>([]);
   const [vaultSettings, setVaultSettings] = useState<VaultSettings>({
     protected_paths: [],
@@ -298,6 +323,7 @@ export function AppShell() {
   const [captureOpen, setCaptureOpen] = useState(false);
   const [captureInitialTab, setCaptureInitialTab] = useState<'doubao' | 'record'>('doubao');
   const [recordingState, setRecordingState] = useState<RecordingState>('idle');
+  recordingStateRef.current = recordingState;
   const [recordingSession, setRecordingSession] = useState<RecordingSession | null>(null);
   const [recordingStatus, setRecordingStatus] = useState<RecordingStatus | null>(null);
   const [captureJobs, setCaptureJobs] = useState<CaptureJob[]>([]);
@@ -1123,6 +1149,7 @@ export function AppShell() {
         if (vaultSwitchEpochRef.current !== epoch) return;
         const nextVaultKey = health.vault_id || health.vault_name;
         setConnected(health.ok);
+        if (health.version) setAppVersion(health.version);
         setVaultName(health.vault_name);
         vaultNameRef.current = health.vault_name;
         if (health.vault_root) setVaultRoot(health.vault_root);
@@ -1972,6 +1999,130 @@ export function AppShell() {
     ],
   );
 
+  const handleCheckForUpdate = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      if (updaterBusyRef.current) return;
+      const silent = opts?.silent ?? false;
+      updaterBusyRef.current = true;
+      if (!silent) {
+        setUpdaterState('checking');
+        setUpdateError(null);
+      }
+      try {
+        const res = await checkForAppUpdate();
+        if (res.status === 'unsupported') {
+          if (!silent) setUpdaterState('unsupported');
+          return;
+        }
+        if (res.status === 'up_to_date') {
+          await pendingUpdateHandleRef.current?.close?.().catch(() => {});
+          pendingUpdateHandleRef.current = null;
+          setPendingUpdate(null);
+          setUpdateProgress(null);
+          if (!silent) setUpdaterState('up_to_date');
+          return;
+        }
+        if (pendingUpdateHandleRef.current && pendingUpdateHandleRef.current !== res.handle) {
+          await pendingUpdateHandleRef.current.close?.().catch(() => {});
+        }
+        pendingUpdateHandleRef.current = res.handle;
+        setPendingUpdate(res.handle.meta);
+        setUpdateProgress(null);
+        setUpdateError(null);
+        setUpdaterState('available');
+      } catch (err) {
+        if (!silent) {
+          setUpdaterState('error');
+          setUpdateError(err instanceof Error ? err.message : '检查更新失败，请稍后重试');
+        }
+      } finally {
+        updaterBusyRef.current = false;
+      }
+    },
+    [],
+  );
+
+  const handleInstallUpdate = useCallback(async () => {
+    const handle = pendingUpdateHandleRef.current;
+    if (!handle || updaterBusyRef.current) return;
+    if (recordingStateRef.current !== 'idle') {
+      setUpdateError('录音进行中，请先停止录音后再更新');
+      return;
+    }
+    updaterBusyRef.current = true;
+    setUpdateError(null);
+    setUpdaterState('downloading');
+    setUpdateProgress({ downloadedBytes: 0, totalBytes: null, percent: null });
+    try {
+      await installAppUpdate(
+        handle,
+        (progress) => {
+          setUpdateProgress(progress);
+          if (progress.percent === 100) {
+            setUpdaterState('installing');
+          }
+        },
+        async () => {
+          if (recordingStateRef.current !== 'idle') return false;
+          if (activeDocRef.current && (isBufferDirty() || inFlightSaveRef.current?.epoch === docEpochRef.current)) {
+            const ok = await handleSave();
+            if (!ok) return false;
+          }
+          return true;
+        },
+      );
+      setUpdaterState('idle');
+    } catch (err) {
+      setUpdaterState('error');
+      setUpdateError(err instanceof Error ? err.message : '下载或安装更新失败');
+    } finally {
+      updaterBusyRef.current = false;
+    }
+  }, [handleSave, isBufferDirty]);
+
+  const handleDismissUpdateBanner = useCallback((version: string) => {
+    setDismissedUpdateVersion(version);
+    try {
+      window.sessionStorage.setItem('knote.dismissed_update_version', version);
+    } catch {
+      // Ignore storage error.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!prefs.autoCheckUpdates || !isUpdaterSupported()) return;
+    const delayMs =
+      typeof window !== 'undefined' && window.__KNOTE_UPDATER_MOCK__ ? 120 : 3000;
+    const timer = window.setTimeout(() => {
+      void handleCheckForUpdate({ silent: true });
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [prefs.autoCheckUpdates, handleCheckForUpdate]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+    void import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen('knote://open-update-check', () => {
+          setSettingsOpen(true);
+          void handleCheckForUpdate({ silent: false });
+        }),
+      )
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {
+        // Ignore event registration failure outside Tauri.
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [handleCheckForUpdate]);
+
   const handleMoveEntry = useCallback(
     (sourcePath: string, targetDir: string) => {
       const name = sourcePath.split('/').pop() ?? sourcePath;
@@ -2601,6 +2752,64 @@ export function AppShell() {
           </div>
         )}
 
+        {pendingUpdate && dismissedUpdateVersion !== pendingUpdate.version && (
+          <div
+            role="status"
+            data-testid="update-available-banner"
+            className="knote-update-banner"
+          >
+            <div className="knote-update-banner-main">
+              <ArrowUpCircle size={15} strokeWidth={2} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+              <span>
+                发现新版本 <strong>v{pendingUpdate.version}</strong>
+                {updaterState === 'downloading' && updateProgress?.percent !== null && updateProgress?.percent !== undefined
+                  ? `（正在下载 ${updateProgress.percent}%…）`
+                  : updaterState === 'installing'
+                    ? '（正在安装并重启…）'
+                    : ''}
+              </span>
+            </div>
+            <div className="knote-update-banner-actions">
+              <button
+                type="button"
+                className="knote-btn knote-btn-surface"
+                data-testid="update-banner-details-btn"
+                style={{ padding: '4px 9px', fontSize: 12 }}
+                onClick={() => setSettingsOpen(true)}
+              >
+                查看详情
+              </button>
+              <button
+                type="button"
+                className="knote-btn knote-btn-primary"
+                data-testid="update-banner-install-btn"
+                style={{ padding: '4px 10px', fontSize: 12 }}
+                disabled={
+                  recordingState !== 'idle' ||
+                  updaterState === 'downloading' ||
+                  updaterState === 'installing'
+                }
+                onClick={() => void handleInstallUpdate()}
+              >
+                {updaterState === 'downloading'
+                  ? '下载中…'
+                  : updaterState === 'installing'
+                    ? '安装中…'
+                    : '立即更新'}
+              </button>
+              <button
+                type="button"
+                className="knote-btn knote-btn-icon"
+                data-testid="update-banner-dismiss-btn"
+                aria-label="稍后提醒"
+                onClick={() => handleDismissUpdateBanner(pendingUpdate.version)}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          </div>
+        )}
+
         {noticeBanner && (
           <div
             role="status"
@@ -2835,6 +3044,7 @@ export function AppShell() {
 
       <SettingsModal
         open={settingsOpen}
+        appVersion={appVersion}
         vaultName={vaultName}
         vaultRoot={vaultRoot}
         vaultId={vaultId}
@@ -2844,6 +3054,12 @@ export function AppShell() {
         vaultSettings={vaultSettings}
         prefs={prefs}
         recordingStatus={recordingStatus}
+        updaterState={updaterState}
+        pendingUpdate={pendingUpdate}
+        updateProgress={updateProgress}
+        updateError={updateError}
+        onCheckForUpdate={() => void handleCheckForUpdate({ silent: false })}
+        onInstallUpdate={() => void handleInstallUpdate()}
         onClose={() => setSettingsOpen(false)}
         onUpdatePrefs={(patch) => setPrefs((prev) => ({ ...prev, ...patch }))}
         onUpdateVaultSettings={handleUpdateVaultSettings}

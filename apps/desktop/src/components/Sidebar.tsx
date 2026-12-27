@@ -975,10 +975,12 @@ export function Sidebar({
         <div
           className="knote-titlebar-brand"
           data-testid="sidebar-brand"
+          data-tauri-drag-region
           style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}
         >
           <span
             aria-hidden="true"
+            data-tauri-drag-region
             style={{
               width: 20,
               height: 20,
@@ -988,6 +990,7 @@ export function Sidebar({
               alignItems: 'center',
               justifyContent: 'center',
               flexShrink: 0,
+              pointerEvents: 'none',
               boxShadow: '0 1px 2px rgba(0, 122, 255, 0.25)',
             }}
           >
@@ -1003,12 +1006,14 @@ export function Sidebar({
           </span>
           <span
             className="knote-ellipsis"
+            data-tauri-drag-region
             style={{
               fontFamily: 'var(--font-display)',
               fontSize: 13.5,
               fontWeight: 600,
               letterSpacing: '-0.01em',
               color: 'var(--text-primary)',
+              pointerEvents: 'none',
             }}
           >
             Knote

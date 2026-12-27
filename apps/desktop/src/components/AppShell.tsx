@@ -2441,6 +2441,7 @@ export function AppShell() {
           <main className="knote-main">
         <header className="knote-toolbar" data-tauri-drag-region>
           <div
+            data-tauri-drag-region
             style={{
               display: 'flex',
               alignItems: 'center',
@@ -2465,15 +2466,16 @@ export function AppShell() {
             <div
               data-testid="breadcrumb"
               className="knote-breadcrumb"
+              data-tauri-drag-region
             >
               {glossaryViewOpen ? (
-                <span className="knote-breadcrumb-current">术语纠偏表</span>
+                <span className="knote-breadcrumb-current" data-tauri-drag-region>术语纠偏表</span>
               ) : breadcrumbItems.length === 0 ? (
-                <span>工作台</span>
+                <span data-tauri-drag-region>工作台</span>
               ) : (
                 breadcrumbItems.map((item, idx) => (
-                  <span key={`${item.kind}-${idx}`} className="knote-breadcrumb-node">
-                    {idx > 0 && <span className="knote-breadcrumb-sep">/</span>}
+                  <span key={`${item.kind}-${idx}`} className="knote-breadcrumb-node" data-tauri-drag-region>
+                    {idx > 0 && <span className="knote-breadcrumb-sep" data-tauri-drag-region>/</span>}
                     {item.kind === 'ellipsis' ? (
                       <div className="knote-breadcrumb-ellipsis-wrap" ref={ellipsisRef}>
                         <button
@@ -2513,7 +2515,7 @@ export function AppShell() {
                         {item.label}
                       </button>
                     ) : (
-                      <span className="knote-breadcrumb-current">{item.label}</span>
+                      <span className="knote-breadcrumb-current" data-tauri-drag-region>{item.label}</span>
                     )}
                   </span>
                 ))
@@ -2528,7 +2530,7 @@ export function AppShell() {
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+          <div data-tauri-drag-region style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
             <button
               type="button"
               className="knote-btn knote-btn-surface"

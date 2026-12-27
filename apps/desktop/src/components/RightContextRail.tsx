@@ -126,7 +126,7 @@ export function RightContextRail({
       aria-hidden={!open}
       inert={open ? undefined : true}
     >
-      <div className="knote-context-header">
+      <div className="knote-context-header" data-tauri-drag-region>
         <div className="knote-segmented" role="tablist" aria-label="右侧栏视图">
           <button
             type="button"

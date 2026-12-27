@@ -1221,6 +1221,20 @@ test.describe('V0.2 Obsidian Workbench Tracer Bullet', () => {
       vaultRowBox!.x + vaultRowBox!.width + 2,
     );
 
+    // Top bar across all 3 columns must expose data-tauri-drag-region and Tauri capabilities must allow window dragging
+    await expect(page.getByTestId('sidebar-brand')).toHaveAttribute('data-tauri-drag-region', 'true');
+    await expect(page.locator('.knote-toolbar')).toHaveAttribute('data-tauri-drag-region', 'true');
+    await expect(page.getByTestId('breadcrumb')).toHaveAttribute('data-tauri-drag-region', 'true');
+    await expect(page.locator('.knote-context-header')).toHaveAttribute('data-tauri-drag-region', 'true');
+    const capJson = JSON.parse(
+      fs.readFileSync(
+        path.resolve(process.cwd(), 'src-tauri/capabilities/default.json'),
+        'utf8',
+      ),
+    ) as { permissions: string[] };
+    expect(capJson.permissions).toContain('core:window:allow-start-dragging');
+    expect(capJson.permissions).toContain('core:window:allow-toggle-maximize');
+
     // 2. Open a nested note inside 2026网站复刻交接/, click top [+文件夹], verify default is Vault root ("")
     await page.getByTestId('tree-item-2026网站复刻交接/焦点笔记.md').click();
     await expect(page.getByTestId('note-title')).toContainText('焦点笔记');
